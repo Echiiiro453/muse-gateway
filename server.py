@@ -151,7 +151,8 @@ async def lifespan(_app: FastAPI):
     print(f"[startup] mode={state.get('session')} "
           f"max_conns={state['pool'].max_conns} "
           f"idle_close={os.environ.get('MUSE_IDLE_CLOSE', '900')}s "
-          f"prewarm={os.environ.get('MUSE_PREWARM', '1')} "
+          f"prewarm={os.environ.get('MUSE_PREWARM', '1')}"
+          f"(N={state['pool'].standby_n}) "
           f"cached_sessions={len(state['sessions'])} "
           f"agent_discipline={AGENT_DISCIPLINE_ENABLED}", flush=True)
     try:
@@ -1211,7 +1212,10 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                   f"(marker_no_texto={had_marker}); "
                                   f"entregando SEM filtro; t={time.time():.0f}",
                                   flush=True)
-                            yield ("text", best)
+                            # "\n\n": o preambulo curto ja foi streamado ao
+                            # cliente (SSE nao tem unsend) — separa o
+                            # entregavel do nudge em vez de colar
+                            yield ("text", "\n\n" + best)
                             full = best
                             print(f"[round] nudge texto ENVIADO ao cliente "
                                   f"(generator sobreviveu ao yield); "
@@ -1383,6 +1387,9 @@ async def oa_chat(request: Request):
         body = await request.json()
     except Exception:
         return _oa_err(400, "invalid JSON", "invalid_request_error")
+    if not body.get("messages"):
+        return _oa_err(400, "messages array is required",
+                       "invalid_request_error")
     model = body.get("model") or "muse"
     stream = bool(body.get("stream"))
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
@@ -1519,6 +1526,9 @@ async def anthropic_messages(request: Request):
         body = await request.json()
     except Exception:
         return _anth_err(400, "invalid JSON", "invalid_request_error")
+    if not body.get("messages"):
+        return _anth_err(400, "messages array is required",
+                         "invalid_request_error")
     model = body.get("model") or "muse"
     stream = bool(body.get("stream"))
     mid = f"msg_{uuid.uuid4().hex[:24]}"

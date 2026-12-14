@@ -554,3 +554,45 @@ def test_unknown_route_returns_404(gateway_env):
             assert resp.status_code == 404
 
     asyncio.run(run())
+
+
+def test_empty_messages_rejected_openai(gateway_env):
+    # adversarial 14/12: messages:[] ia pro Muse e voltava 200 com texto
+    # aleatorio — nao-spec (OpenAI exige messages nao vazio)
+    hx = _import_httpx()
+
+    async def run():
+        async with hx.AsyncClient(
+            transport=hx.ASGITransport(app=server.app),
+            base_url=TEST_BASE,
+            headers={"Authorization": f"Bearer {TEST_API_KEY}"},
+        ) as http:
+            resp = await http.post(
+                "/v1/chat/completions",
+                json={"model": "muse", "messages": [], "max_tokens": 10})
+            assert resp.status_code == 400
+            assert "messages" in resp.json()["error"]["message"]
+            # nada chegou ao Muse
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
+
+
+def test_empty_messages_rejected_anthropic(gateway_env):
+    hx = _import_httpx()
+
+    async def run():
+        async with hx.AsyncClient(
+            transport=hx.ASGITransport(app=server.app),
+            base_url=TEST_BASE,
+            headers={"x-api-key": TEST_API_KEY,
+                     "anthropic-version": "2023-06-01"},
+        ) as http:
+            resp = await http.post(
+                "/v1/messages",
+                json={"model": "muse", "max_tokens": 10, "messages": []})
+            assert resp.status_code == 400
+            assert "messages" in resp.json()["error"]["message"]
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
