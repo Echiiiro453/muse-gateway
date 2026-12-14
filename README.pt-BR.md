@@ -83,6 +83,31 @@ persiste em `gateway-api-key.txt`. Todo request precisa envia-la como
 `Authorization: Bearer <key>` (estilo OpenAI) ou `x-api-key: <key>`
 (estilo Anthropic).
 
+### 2b. Iniciar automaticamente no Windows (opcional)
+
+`scripts/start_gateway.cmd` roda o gateway com a saida redirecionada para
+`%LOCALAPPDATA%\muse-gateway\gateway.log` (rotaciona em ~10 MB), pronto
+para o Agendador de Tarefas. Ele espera o venv um diretorio acima do repo;
+sobrescreva com a variavel de ambiente `MUSE_GW_PYTHON`. Registre a tarefa
+de logon:
+
+```powershell
+$action    = New-ScheduledTaskAction -Execute "<repo>\scripts\start_gateway.cmd" `
+                                      -WorkingDirectory "<repo>"
+$trigger   = New-ScheduledTaskTrigger -AtLogOn
+$principal = New-ScheduledTaskPrincipal -UserId "<usuario>" -LogonType Interactive
+$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+              -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) `
+              -MultipleInstances IgnoreNew -RestartCount 3 `
+              -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName "muse-gateway" -Action $action -Trigger $trigger `
+                       -Principal $principal -Settings $settings -Force
+```
+
+`ExecutionTimeLimit ([TimeSpan]::Zero)` importa: o default do Agendador
+(72 h) mataria um gateway de longa vida. `MultipleInstances IgnoreNew`
+evita colisao entre um run manual e o agendado.
+
 ### 3. Use
 
 SDK OpenAI (Python):

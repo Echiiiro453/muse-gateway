@@ -82,6 +82,30 @@ it to `gateway-api-key.txt`. All requests must send it as
 `Authorization: Bearer <key>` (OpenAI style) or `x-api-key: <key>`
 (Anthropic style).
 
+### 2b. Autostart on Windows (optional)
+
+`scripts/start_gateway.cmd` runs the gateway with output redirected to
+`%LOCALAPPDATA%\muse-gateway\gateway.log` (rotated at ~10 MB), suitable for
+Task Scheduler. It expects the venv one directory above the repo; override
+with the `MUSE_GW_PYTHON` environment variable. Register a logon task:
+
+```powershell
+$action    = New-ScheduledTaskAction -Execute "<repo>\scripts\start_gateway.cmd" `
+                                      -WorkingDirectory "<repo>"
+$trigger   = New-ScheduledTaskTrigger -AtLogOn
+$principal = New-ScheduledTaskPrincipal -UserId "<user>" -LogonType Interactive
+$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+              -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) `
+              -MultipleInstances IgnoreNew -RestartCount 3 `
+              -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName "muse-gateway" -Action $action -Trigger $trigger `
+                       -Principal $principal -Settings $settings -Force
+```
+
+`ExecutionTimeLimit ([TimeSpan]::Zero)` matters: the Task Scheduler default
+(72 h) would kill a long-lived gateway. `MultipleInstances IgnoreNew` keeps
+a manual run from colliding with the scheduled one.
+
 ### 3. Use it
 
 OpenAI SDK (Python):
