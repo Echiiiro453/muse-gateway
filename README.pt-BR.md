@@ -7,6 +7,8 @@ extensão Chrome oficial usa.
 
 Idioma: [English](README.md) | **Português (BR)**
 
+![OpenCode dirigindo o muse-gateway: lendo um arquivo com bug, corrigindo com uma edição guiada pela Muse e rodando os testes até passar — sessão real, sem mock](docs/opencode-demo.gif)
+
 ![demo do muse-gateway: health check, chat em streaming e tool call nativa capturados de ponta a ponta](docs/demo.gif)
 
 ![CI](https://github.com/Echiiiro453/muse-gateway/actions/workflows/ci.yml/badge.svg)

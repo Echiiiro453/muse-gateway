@@ -7,7 +7,9 @@ uses.
 
 Language: **English** | [Portugues (BR)](README.pt-BR.md)
 
-![muse-gateway demo: health check, streaming chat and a native tool call captured end-to-end](docs/demo.gif)
+![OpenCode driving muse-gateway: reading a buggy file, fixing it with a Muse-powered edit, and running the tests until they pass — real session, no mock](docs/opencode-demo.gif)
+
+![muse-gateway protocol demo: health check, streaming chat and a native tool call captured end-to-end](docs/demo.gif)
 
 ![CI](https://github.com/Echiiiro453/muse-gateway/actions/workflows/ci.yml/badge.svg)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
