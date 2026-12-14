@@ -1,0 +1,32 @@
+# VCS / ambiente local
+.git
+.gitignore
+.venv
+venv
+env
+.env
+.env.*
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyc
+
+# Segredos de runtime — NUNCA na imagem
+gateway-api-key.txt
+cookies*.txt
+cookie*.txt
+gateway-nodes*.json
+gateway-node*.json
+gateway-tokens.json
+sessions*.json
+
+# Logs e artefatos
+*.log
+*.bak
+*.tmp
+
+# Fora do escopo da imagem
+docs/
+tests/
+.github/
+opencode.example.json

@@ -81,10 +81,11 @@ pip install -r requirements.txt
 python server.py --port 18081
 ```
 
-No primeiro boot o gateway gera uma API key aleatoria, imprime no console e
-persiste em `gateway-api-key.txt`. Todo request precisa envia-la como
-`Authorization: Bearer <key>` (estilo OpenAI) ou `x-api-key: <key>`
-(estilo Anthropic).
+No primeiro boot o gateway gera uma API key aleatoria, persiste em
+`gateway-api-key.txt` e a imprime uma unica vez quando recem-gerada em
+terminal interativo (nunca vai para saida capturada/logada). Todo request
+precisa envia-la como `Authorization: Bearer <key>` (estilo OpenAI) ou
+`x-api-key: <key>` (estilo Anthropic).
 
 ### 2b. Iniciar automaticamente no Windows (opcional)
 
@@ -110,6 +111,32 @@ Register-ScheduledTask -TaskName "muse-gateway" -Action $action -Trigger $trigge
 `ExecutionTimeLimit ([TimeSpan]::Zero)` importa: o default do Agendador
 (72 h) mataria um gateway de longa vida. `MultipleInstances IgnoreNew`
 evita colisao entre um run manual e o agendado.
+
+### 2c. Docker (qualquer SO)
+
+Roda o gateway em container; requer Docker com Compose v2. Exporte os cookies
+da sua sessao Muse como no passo 1 e salve como `cookies-muse.txt` na raiz do
+projeto (ou aponte `MUSE_COOKIES` para outro caminho no host). O arquivo e
+montado como volume somente-leitura em `/app/cookies-muse.txt` — ele **nunca**
+e copiado para a imagem, e o gateway recarrega no proximo request.
+
+O arquivo de cookies da acesso total a sua conta Muse. Nunca compartilhe,
+nunca commite.
+
+```bash
+docker compose up -d --build
+```
+
+A porta e publicada apenas no loopback (`127.0.0.1:18081`): o gateway fica
+acessivel somente desta maquina. No primeiro boot o gateway gera uma API key
+aleatoria em `/app/state/gateway-api-key.txt` (volume nomeado `gateway-state`,
+que tambem preserva `sessions.json` e os UUIDs de devices pareados entre
+`docker compose down` e rebuilds). O stdout do container nao e TTY, entao a
+key nunca aparece nos logs; leia com:
+
+```bash
+docker compose exec gateway cat /app/state/gateway-api-key.txt
+```
 
 ### 3. Use
 

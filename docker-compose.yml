@@ -1,0 +1,39 @@
+# muse-gateway em container (FastAPI + uvicorn na porta 18081).
+#
+# API key: no primeiro run o gateway gera uma chave aleatoria e grava em
+# /app/state/gateway-api-key.txt (volume "gateway-state"). Stdout de container
+# nao e TTY, entao a chave nao aparece nos logs. Para ler:
+#   docker compose exec gateway cat /app/state/gateway-api-key.txt
+# Para fixar a chave, defina MUSE_API_KEY antes de subir (ex.: num .env ao
+# lado deste arquivo) e descomente a linha correspondente em "environment".
+# O volume de estado preserva a chave, sessions.json e os node UUIDs entre
+# "docker compose down" e recriacoes do container.
+#
+# Cookies: nunca vao para a imagem. O arquivo Netscape do host e montado
+# read-only em /app/cookies-muse.txt; MUSE_COOKIES aponta o server.py para ele.
+# Default do host: ./cookies-muse.txt (override: MUSE_COOKIES=/caminho/arquivo).
+
+services:
+  gateway:
+    build: .
+    container_name: muse-gateway
+    ports:
+      # Somente loopback no host: o gateway nao fica exposto na rede local.
+      - "127.0.0.1:18081:18081"
+    environment:
+      MUSE_COOKIES: /app/cookies-muse.txt
+      # MUSE_API_KEY: "${MUSE_API_KEY:-}"
+    volumes:
+      - "${MUSE_COOKIES:-./cookies-muse.txt}:/app/cookies-muse.txt:ro"
+      - gateway-state:/app/state
+    restart: unless-stopped
+    healthcheck:
+      # Checa so o socket TCP: /healthz exige a API key.
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 18081), 3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  gateway-state:

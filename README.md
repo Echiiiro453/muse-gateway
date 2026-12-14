@@ -80,10 +80,11 @@ pip install -r requirements.txt
 python server.py --port 18081
 ```
 
-On first boot the gateway generates a random API key, prints it and persists
-it to `gateway-api-key.txt`. All requests must send it as
-`Authorization: Bearer <key>` (OpenAI style) or `x-api-key: <key>`
-(Anthropic style).
+On first boot the gateway generates a random API key, persists it to
+`gateway-api-key.txt` and prints it once when freshly generated in an
+interactive terminal (it is never printed to captured/logged output). All
+requests must send it as `Authorization: Bearer <key>` (OpenAI style) or
+`x-api-key: <key>` (Anthropic style).
 
 ### 2b. Autostart on Windows (optional)
 
@@ -108,6 +109,32 @@ Register-ScheduledTask -TaskName "muse-gateway" -Action $action -Trigger $trigge
 `ExecutionTimeLimit ([TimeSpan]::Zero)` matters: the Task Scheduler default
 (72 h) would kill a long-lived gateway. `MultipleInstances IgnoreNew` keeps
 a manual run from colliding with the scheduled one.
+
+### 2c. Docker (any OS)
+
+Runs the gateway in a container; requires Docker with Compose v2. Export your
+Muse cookies as described in step 1 and save them as `cookies-muse.txt` in the
+project root (or point `MUSE_COOKIES` at another host path). The file is
+bind-mounted read-only at `/app/cookies-muse.txt` — it is **never** copied
+into the image, and the gateway hot-reloads it on the next request.
+
+The cookie file grants full access to your Muse account. Never share it, never
+commit it.
+
+```bash
+docker compose up -d --build
+```
+
+The port is published on loopback only (`127.0.0.1:18081`): the gateway is
+reachable from this machine and nowhere else. On first boot the gateway
+generates a random API key into `/app/state/gateway-api-key.txt` (named volume
+`gateway-state`, which also keeps `sessions.json` and the paired-device UUIDs
+across `docker compose down` and rebuilds). Container stdout is not a TTY, so
+the key is never printed in logs; read it with:
+
+```bash
+docker compose exec gateway cat /app/state/gateway-api-key.txt
+```
 
 ### 3. Use it
 

@@ -38,7 +38,15 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from muse.client import MuseClient, MuseError
 from muse import bridge
 
-API_KEY_FILE = Path(__file__).with_name("gateway-api-key.txt")
+
+def _state_file(name: str) -> Path:
+    """Estado persistente (key, sessões, nodes) ao lado do server.py,
+    ou em MUSE_STATE_DIR (usado pelo Docker pra montar um volume)."""
+    base = os.environ.get("MUSE_STATE_DIR")
+    return (Path(base) if base else Path(__file__).parent) / name
+
+
+API_KEY_FILE = _state_file("gateway-api-key.txt")
 
 state: dict = {}
 
@@ -206,7 +214,7 @@ def estimate_tokens(text: str) -> int:
 
 # ---------------- sessao / client ----------------
 
-SESSIONS_FILE = Path(__file__).with_name("sessions.json")
+SESSIONS_FILE = _state_file("sessions.json")
 
 
 def _load_sessions() -> dict:
@@ -279,8 +287,8 @@ async def _get_primary_session(client: MuseClient) -> str:
 
 # ---------------- pool de conexoes (isolamento por conversa) ----------------
 
-NODES_FILE = Path(__file__).with_name("gateway-nodes.json")
-LEGACY_NODE_FILE = Path(__file__).with_name("gateway-node.json")
+NODES_FILE = _state_file("gateway-nodes.json")
+LEGACY_NODE_FILE = _state_file("gateway-node.json")
 
 
 def _load_node_ids(max_conns: int) -> list[str]:
