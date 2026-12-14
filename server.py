@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 import uuid
@@ -557,12 +558,22 @@ AGENT_DISCIPLINE = """DISCIPLINA DE AGENTE — OBRIGATÓRIA, aplica-se a todo o 
 5. Passo falhou? Tente a alternativa imediatamente no mesmo turno; só relate a falha se TODAS as alternativas razoáveis esgotarem."""
 
 # Turno de recuperacao: disparado pelo gateway quando uma continuacao apos
-# tool results termina em silencio (sem texto e sem invoke) — o modelo às
-# vezes encerra o turno sem entregar o relatorio, e o loop de agente morre.
-TURN_NUDGE = ("(Sistema: o turno anterior terminou sem resposta. ENTREGUE AGORA, "
-              "neste turno e em texto, o resultado final completo que a tarefa "
-              "pede — sem preâmbulo, sem anunciar ações. Se ainda faltar dado "
-              "essencial, faça AGORA a chamada de ferramenta que falta.)")
+# tool results termina em silencio ou num ANUNCIO (o modelo às vezes encerra
+# o turno sem entregar o relatorio). Gatilho por padrao de preambulo — NAO
+# por tamanho: respostas curtas legitimas ("SENHA-SECRETA-ALFA-777") nao
+# devem custar 2 turnos extras de nudge.
+TURN_NUDGE = ("(Sistema: o turno anterior terminou sem resposta completa. "
+              "ENTREGUE AGORA, neste turno e em texto, o resultado final "
+              "completo que a tarefa pede — sem preâmbulo, sem anunciar "
+              "ações. Se o resultado final JÁ foi entregue no turno anterior, "
+              "repita-o integralmente agora. Se ainda faltar dado essencial, "
+              "faça AGORA a chamada de ferramenta que falta.)")
+
+_PREAMBLE_RE = re.compile(
+    r"^\s*(vou |vamos |lendo |lerei |verific|confer|checand|checar|"
+    r"let me |i'll |i will |reading |first[,.:] |primeiro[,.:] |iniciando |"
+    r"comec|agora vou|agora vamos|deixa (eu )?(vou|ver|ler|confer))",
+    re.IGNORECASE)
 
 # Lembrete de recencia: colado no FIM do prompt achatado (modelos pesam o
 # fim do contexto); complementa a disciplina no system.
@@ -909,16 +920,21 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                             vis = flt.feed(t)
                             if vis:
                                 yield ("text", vis)
-                    if not calls and len(full) < 250 and \
+                    if not calls and (len(full) < 250 or
+                                      (len(full) < 400 and
+                                       _PREAMBLE_RE.search(full[:120]))) and \
                             not await _client_gone(request):
                         # turno terminou apos os tool results sem entregavel:
-                        # silencio total OU anuncio curto ("Lendo o arquivo...")
-                        # — ate 2 turnos de recuperacao pedindo o resultado
-                        # final. O 1o pode morrer com status=interrupted
-                        # (transient do backend, observado em validacao);
-                        # texto fica em buffer e so vai pro cliente no fim.
+                        # silencio total OU texto curto (anuncios tem abertura
+                        # imprevisivel — "O README veio..." — entao tamanho
+                        # cru e o gatilho base; regex estende ate 400 chars
+                        # pra preambulos longos). Falso-positivo em resposta
+                        # curta legitima e barato: o TURN_NUDGE pede para
+                        # repetir o resultado ja entregue. Ate 2 turnos de
+                        # recuperacao; texto fica em buffer e so vai pro
+                        # cliente no fim.
                         print(f"[round] continuacao "
-                              f"{'silenciosa' if not full else 'curta'} — "
+                              f"{'silenciosa' if not full else 'preambulo'} — "
                               f"nudge (text_len={len(full)})", flush=True)
                         flt_n = ToolCallFilter()
                         best = ""
@@ -972,14 +988,23 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                 break
                         if not calls and best.strip():
                             # o texto do nudge substitui o anuncio curto: o
-                            # entregavel final passa a ser o relatorio
-                            vis_full = flt_n.feed(best)
-                            if vis_full:
-                                yield ("text", vis_full)
-                            tail_n = flt_n.flush()
-                            if tail_n:
-                                yield ("text", tail_n)
+                            # entregavel final passa a ser o relatorio.
+                            # SEM ToolCallFilter aqui: feed() em modo hold com
+                            # o texto INTEIRO numa chamada suprime TUDO se
+                            # "toolcall:" aparecer em qualquer posicao do
+                            # relatorio (modo suppress = feed "" + flush "").
+                            # Turno completed + texto = entregavel; vazamento
+                            # cosmico de marker e preferivel a perda total.
+                            had_marker = "toolcall:" in best.lower()
+                            print(f"[round] nudge capturou {len(best)} chars "
+                                  f"(marker_no_texto={had_marker}); "
+                                  f"entregando SEM filtro; t={time.time():.0f}",
+                                  flush=True)
+                            yield ("text", best)
                             full = best
+                            print(f"[round] nudge texto ENVIADO ao cliente "
+                                  f"(generator sobreviveu ao yield); "
+                                  f"t={time.time():.0f}", flush=True)
                     tail = flt.flush()
                     if tail:
                         yield ("text", tail)
@@ -1208,6 +1233,7 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
             if kind == "text":
                 yield _sse(_oa_chunk(cid, model, {"content": val}))
             elif kind == "ping":
+                print(f"[sse] ping ao cliente t={time.time():.0f}", flush=True)
                 yield ": ping\n\n"
     finally:
         await agen.aclose()
