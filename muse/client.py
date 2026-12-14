@@ -966,6 +966,9 @@ class MuseClient:
             }).encode()
             status, resp = await self.request("POST", "/client/register-capabilities",
                                               body, timeout=30)
+            print(f"[register-capabilities] status={status} "
+                  f"resp={resp[:400]!r} node={node_id[:8]} cmds={list(dev)[:8]}",
+                  flush=True)
             if status != 200:
                 raise MuseError(f"register-capabilities: {status} {resp[:300]!r}")
             self._reg_gen = self._gen
