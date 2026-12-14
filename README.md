@@ -19,6 +19,7 @@ Language: **English** | [Portugues (BR)](README.pt-BR.md)
 | Anthropic-compatible API | `POST /v1/messages` (stream + JSON), `POST /v1/messages/count_tokens` |
 | Native tool calling | Model invokes tools through the daemon's `device_commands` / `client.invoke` protocol — no prompt injection, no emulation |
 | Session isolation | Each conversation gets its own Muse session and dedicated connection (validated with parallel subagents, zero cross-bleed) |
+| Turn reliability | Agent-discipline injection + automated recovery turns when the model ends a turn on a preamble instead of the answer |
 | Vision | Images in messages are delivered as native multimodal items; the model actually sees them |
 | Local-first security | Loopback bind, mandatory API key, no CORS, host allowlist |
 | Health check | `GET /healthz` with pool statistics |
@@ -214,6 +215,35 @@ listener can steal another's invoke. The fix (validated experimentally):
 
 Parallel OpenCode subagents were validated with distinct secrets in memory
 and distinct tool results — zero cross-bleed.
+
+## Turn reliability (anti-preamble defense)
+
+A recurring failure mode in agent loops: after receiving tool results, the
+model ends the turn with a short announcement ("Let me read the file...")
+instead of the final answer, or with silence. The harness sees a complete
+assistant message and the loop dies. The gateway defends with three layers:
+
+1. **Agent discipline** (on by default, `MUSE_AGENT_DISCIPLINE=0` disables):
+   a block injected into the system section of every prompt stating that a
+   turn must end with the deliverable itself, never with intent.
+2. **Turn reminder**: a short directive appended to the end of every
+   flattened prompt, because the model weights the tail of the context more
+   than the head.
+3. **Recovery nudge** (automated): when a post-tool-results turn ends with
+   no tool calls and text that is empty, under 250 chars, or under 400
+   chars matching a preamble pattern, the gateway issues up to 2 extra
+   turns on the same Muse session asking for the final result (the prompt
+   is idempotent — "if you already delivered it, repeat it in full" — so a
+   false positive on a legitimately short answer just repeats it). The
+   recovered text is delivered raw, replacing the stale announcement, and
+   SSE keep-alive pings hold the client connection during the extra turns.
+
+Recovery-turn text is deliberately delivered without the tool-call marker
+filter: a completed turn with text is the deliverable. Filtering whole
+recovered reports caused a bug where a report that merely mentioned the
+tool protocol (`toolcall:`) anywhere in its body was silently swallowed in
+full — the client stream ended cleanly with only the announcement, no
+error anywhere.
 
 ## Vision
 

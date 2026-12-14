@@ -19,6 +19,7 @@ Idioma: [English](README.md) | **Português (BR)**
 | API compatível com Anthropic | `POST /v1/messages` (stream + JSON), `POST /v1/messages/count_tokens` |
 | Tool-calling nativo | O modelo invoca tools pelo protocolo `device_commands` / `client.invoke` do daemon — sem prompt injection, sem emulação |
 | Isolamento de sessões | Cada conversa ganha sua sessão Muse e conexão dedicada (validado com subagents paralelos, zero cross-bleed) |
+| Confiabilidade de turno | Injeção de disciplina de agente + turnos de recuperação automáticos quando o modelo encerra o turno num preâmbulo em vez da resposta |
 | Visão | Imagens nas mensagens viram items multimodais nativos; o modelo enxerga de verdade |
 | Segurança local | Bind em loopback, API key obrigatória, sem CORS, allowlist de Host |
 | Health check | `GET /healthz` com estatísticas do pool |
@@ -218,6 +219,35 @@ experimentalmente):
 
 Subagents paralelos do OpenCode foram validados com segredos distintos em
 memoria e resultados de tools distintos — zero cross-bleed.
+
+## Confiabilidade de turno (defesa anti-preambulo)
+
+Um modo de falha recorrente em loops de agente: apos receber os resultados
+das tools, o modelo encerra o turno com um anuncio curto ("Vou ler o
+arquivo...") em vez da resposta final, ou com silencio. O harness ve uma
+mensagem de assistente completa e o loop morre. O gateway se defende com
+tres camadas:
+
+1. **Disciplina de agente** (ativa por padrao, `MUSE_AGENT_DISCIPLINE=0`
+   desativa): bloco injetado no system de todo prompt afirmando que o turno
+   deve terminar com o entregavel em si, nunca com a intencao.
+2. **Lembrete de turno**: diretriz curta apendada ao final de todo prompt
+   achatado — o modelo pondera o fim do contexto mais que o inicio.
+3. **Nudge de recuperacao** (automatizado): quando um turno pos-tool-results
+   termina sem tool calls e com texto vazio, com menos de 250 chars, ou com
+   menos de 400 chars casando um padrao de preambulo, o gateway emite ate 2
+   turnos extras na MESMA sessao Muse pedindo o resultado final (o prompt e
+   idempotente — "se ja entregou, repita integralmente" — entao um
+   falso-positivo numa resposta legitimamente curta so a repete). O texto
+   recuperado e entregue cru, substituindo o anuncio velho, e pings de
+   keep-alive SSE seguram a conexao do cliente durante os turnos extras.
+
+O texto do turno de recuperacao e entregue deliberadamente SEM o filtro de
+marker de tool-call: turno completado + texto = entregavel. Filtrar
+relatorios recuperados inteiros causou um bug em que um relatorio que
+apenas mencionasse o protocolo de tools (`toolcall:`) em qualquer ponto do
+corpo era engolido integralmente e em silencio — o stream do cliente
+terminava limpo com so o anuncio, sem erro em lugar nenhum.
 
 ## Visao
 
