@@ -399,6 +399,21 @@ Arquivos runtime com dados da conta ficam fora do versionamento
   no ai-sdk v7 precisa de `output: {type: "text", value}` — string crua faz o
   SDK omitir `content`.
 
+## Performance
+
+O backend da Muse domina a latencia: o time-to-first-token observado variou de
+~1 s a ~16 s entre sessoes (o proprio think time do modelo; varia bastante). O
+gateway em si adiciona overhead de streaming na casa das dezenas de
+milissegundos. Meça na sua instancia:
+
+```bash
+python scripts/bench_latency.py --rounds 5
+```
+
+O script reporta TTFT, tempo total e contagem de chunks SSE por round, com
+min/mediana/p95/max e um overhead estimado do gateway relativo a um baseline
+configuravel do backend.
+
 ## Limitacoes conhecidas
 
 - Saturacao do pool: acima de `MUSE_MAX_CONNS` turnos ativos simultaneos (ou

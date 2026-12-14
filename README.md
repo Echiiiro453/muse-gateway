@@ -394,6 +394,21 @@ control.
   in ai-sdk v7 need `output: {type: "text", value}` — a raw string makes the
   SDK omit `content`.
 
+## Performance
+
+The Muse backend dominates latency: observed time-to-first-token ranged
+~1 s to ~16 s across sessions (the model's own think time; it varies a lot).
+The gateway itself adds streaming overhead in the tens of milliseconds.
+Measure against your own instance:
+
+```bash
+python scripts/bench_latency.py --rounds 5
+```
+
+It reports per-round TTFT, total time and SSE chunk counts, with
+min/median/p95/max and an estimated gateway overhead relative to a
+configurable backend baseline.
+
 ## Known limitations
 
 - Pool saturation: above `MUSE_MAX_CONNS` active turns (or pending invokes),
