@@ -1,0 +1,25 @@
+# secrets / dados de conta (NUNCA comitar)
+cookies*.txt
+gateway-api-key.txt
+gateway-tokens.json
+sessions.json
+gateway-node.json
+gateway-nodes.json
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+
+# ide / so
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# logs
+*.log

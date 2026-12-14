@@ -1,0 +1,1107 @@
+"""muse-gateway v4: agente com sessoes isoladas (agx-style).
+
+Protocolos:
+  - OpenAI     POST /v1/chat/completions  (stream + não-stream, tool_calls)
+  - Anthropic  POST /v1/messages          (stream + não-stream, tool_use)
+  - Anthropic  POST /v1/messages/count_tokens
+  - OpenAI     GET  /v1/models (formato unificado)
+  - health     GET  /healthz
+
+Body JSON cru (sem validação rígida — OpenCode/Claude Code mandam campos extras).
+
+Isolamento de sessoes: o roteamento de client.invoke e POR CONEXAO
+(comprovado em experimento) — cada conversa ganha uma conexao Muse
+dedicada (ConnPool) com node_id proprio e sessao materializada via
+chat.stream+cancel. Conversas paralelas (subagents) nao se misturam.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse, JSONResponse
+
+from muse.client import MuseClient, MuseError
+from muse import bridge
+
+API_KEY_FILE = Path(__file__).with_name("gateway-api-key.txt")
+
+state: dict = {}
+
+
+class GatewayGuard:
+    """Middleware ASGI de seguranca (camada 1: quem pode falar com o gateway).
+
+    - API key obrigatoria (Authorization: Bearer ou x-api-key): sem ela,
+      NENHUM processo local consegue usar a sessao Muse do usuario.
+    - Host header allowlist (127.0.0.1/localhost/[::1]): bloqueia DNS
+      rebinding (site externo que resolve o dominio dele pra 127.0.0.1).
+    - CORS desativado (nenhum header de CORS): browser de outro site NAO
+      consegue ler respostas do gateway via fetch.
+    """
+
+    ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+
+    def __init__(self, app, state: dict):
+        self.app = app
+        self.state = state
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers", [])}
+
+        # 1. Host allowlist (DNS rebinding)
+        host = (headers.get("host") or "").strip().lower()
+        bare = host
+        port = str(self.state.get("port", ""))
+        if port and bare.endswith(":" + port):
+            bare = bare[: -len(port) - 1]
+        if bare not in self.ALLOWED_HOSTS:
+            await self._deny(send, 403,
+                             "host nao autorizado (somente loopback)")
+            return
+
+        # 2. API key (Bearer do OpenAI SDK / x-api-key do Anthropic SDK)
+        expected = self.state.get("api_key") or ""
+        if expected:
+            auth = headers.get("authorization", "")
+            token = auth[7:].strip() if auth.lower().startswith("bearer ") \
+                else headers.get("x-api-key", "").strip()
+            if not token or not hmac.compare_digest(token, expected):
+                await self._deny(send, 401, "api key invalida ou ausente")
+                return
+
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _deny(send, code: int, msg: str) -> None:
+        body = json.dumps({"error": {"message": msg, "type": "auth_error",
+                                     "code": code}}).encode()
+        await send({"type": "http.response.start", "status": code,
+                    "headers": [(b"content-type", b"application/json"),
+                                (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+app = FastAPI(title="muse-gateway", version="0.4.1",
+              docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(GatewayGuard, state=state)
+
+MARKER = "toolcall:"
+
+
+class ToolCallFilter:
+    """Segura bytes que ainda podem virar 'TOOLCALL:' — evita vazar o
+    protocolo pro cliente quando a Muse decide chamar tool."""
+
+    def __init__(self):
+        self.buf = ""
+        self.mode = "hold"  # hold | pass | suppress
+
+    def feed(self, text: str) -> str:
+        if self.mode == "suppress":
+            return ""
+        if self.mode == "pass":
+            return text
+        if not text:
+            return ""
+        self.buf += text
+        low = self.buf.lstrip().lower()
+        if not low:
+            return ""
+        if MARKER in low:
+            self.mode = "suppress"
+            return ""
+        if low.startswith("```"):
+            # cerca de código: pode ser toolcall JSON dentro — espera
+            if len(self.buf) > 160:
+                self.mode = "pass"
+                out, self.buf = self.buf, ""
+                return out
+            return ""
+        if MARKER.startswith(low):
+            return ""  # ainda pode virar 'TOOLCALL:'
+        self.mode = "pass"
+        out, self.buf = self.buf, ""
+        return out
+
+    def flush(self) -> str:
+        out = "" if self.mode == "suppress" else self.buf
+        self.buf = ""
+        return out
+
+
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    non_space = sum(1 for c in text if not c.isspace())
+    return max(1, (non_space + 3) // 4)
+
+
+# ---------------- sessao / client ----------------
+
+SESSIONS_FILE = Path(__file__).with_name("sessions.json")
+
+
+def _load_sessions() -> dict:
+    """conv_key -> {sid, created_at, last_used} (persistido no disco)."""
+    if SESSIONS_FILE.exists():
+        try:
+            data = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception as e:
+            print(f"[sessions] sessions.json corrompido: {e!r}", flush=True)
+    return {}
+
+
+def _save_sessions() -> None:
+    data = state.get("sessions", {})
+    tmp = SESSIONS_FILE.with_name(
+        f"sessions.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=True),
+                       encoding="utf-8")
+        os.replace(tmp, SESSIONS_FILE)
+    except Exception as e:
+        print(f"[sessions] erro salvando sessions.json: {e!r}", flush=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def compute_conv_key(body: dict, protocol: str) -> str:
+    """Chave estavel da conversa: sha256(system + primeiro user)[:24].
+
+    O OpenCode envia o historico completo a cada turno, entao o prefixo
+    (system + 1a mensagem user) e estavel dentro de uma conversa e distinto
+    entre conversas paralelas (incl. subagents).
+    """
+    if protocol == "openai":
+        norm = bridge.openai_messages_to_norm(body.get("messages", []))
+    else:
+        norm = bridge.anthropic_messages_to_norm(
+            body.get("system"), body.get("messages", []))
+    sys_text = "\n".join(e.get("text", "").strip() for e in norm
+                         if e.get("role") == "system" and e.get("text"))
+    first_user = ""
+    for e in norm:
+        if e.get("role") == "user" and e.get("text", "").strip():
+            first_user = e["text"].strip()
+            break
+    seed = f"{sys_text}\n---\n{first_user}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+
+
+async def _get_primary_session(client: MuseClient) -> str:
+    if state.get("primary_session"):
+        client._primary_session_id = state["primary_session"]
+        return state["primary_session"]
+    sessions = await client.sessions()
+    for s in sessions:
+        if s.get("is_primary"):
+            state["primary_session"] = s["session_id"]
+            client._primary_session_id = s["session_id"]
+            return s["session_id"]
+    if sessions:
+        state["primary_session"] = sessions[0]["session_id"]
+        client._primary_session_id = sessions[0]["session_id"]
+        return state["primary_session"]
+    raise MuseError("nenhuma sessao encontrada na conta Muse")
+
+
+# ---------------- pool de conexoes (isolamento por conversa) ----------------
+
+NODES_FILE = Path(__file__).with_name("gateway-nodes.json")
+LEGACY_NODE_FILE = Path(__file__).with_name("gateway-node.json")
+
+
+def _load_node_ids(max_conns: int) -> list[str]:
+    """Lista fixa de node UUIDs — 1 por slot de conexao do pool.
+
+    Slot 0 reaproveita o node_id ja pareado (gateway-node.json); os demais
+    sao novos e PERSISTIDOS: sem efemeridade, a conta nao acumula devices
+    infinitos entre restarts.
+    """
+    nodes: list = []
+    if NODES_FILE.exists():
+        try:
+            nodes = json.loads(NODES_FILE.read_text(encoding="utf-8"))["nodes"]
+        except Exception:
+            nodes = []
+    changed = False
+    if LEGACY_NODE_FILE.exists():
+        try:
+            legacy = json.loads(
+                LEGACY_NODE_FILE.read_text(encoding="utf-8"))["node_id"]
+            if not nodes or nodes[0] != legacy:
+                nodes = [legacy] + [n for n in nodes if n != legacy]
+                changed = True
+        except Exception:
+            pass
+    while len(nodes) < max_conns:
+        nodes.append(str(uuid.uuid4()))
+        changed = True
+    nodes = nodes[:max_conns]
+    if changed:
+        NODES_FILE.write_text(json.dumps({"nodes": nodes}, indent=2),
+                              encoding="utf-8")
+    return nodes
+
+
+class PoolEntry:
+    """Uma conexao Muse dedicada a uma conversa (key = conv:<hash>).
+
+    in_flight/pending_invoke_ids travam a entrada contra eviction LRU
+    enquanto ha request ativo ou tool-call aguardando resultado.
+    """
+
+    def __init__(self, key: str, client: MuseClient, node_id: str | None,
+                 slot: int | None, sticky: bool = False):
+        self.key = key
+        self.client = client
+        self.node_id = node_id
+        self.slot = slot
+        self.sticky = sticky
+        self.in_flight = 0
+        self.pending_invoke_ids: set[str] = set()
+        self.last_used = time.monotonic()
+
+
+class ConnPool:
+    """Pool de conexoes Muse — 1 por conversa (modo auto).
+
+    O client.invoke NAO roteia por sessao: chega na conexao que registrou
+    os device_commands do turno (comprovado em experimento com 2 conns +
+    nodes distintos). Logo, isolamento real de subagents paralelos exige
+    conexao dedicada por conversa.
+    """
+
+    def __init__(self, cookies_file: str, max_conns: int = 6):
+        self.cookies_file = cookies_file
+        self.max_conns = max_conns
+        self.nodes: list[str] = _load_node_ids(max_conns)
+        self.entries: dict[str, PoolEntry] = {}
+        self.lock = asyncio.Lock()          # so mutacoes do dict (rapidas)
+        self._init_locks: dict[str, asyncio.Lock] = {}
+        self._free_slots: list[int] = list(range(len(self.nodes)))
+
+    def stats(self) -> dict:
+        return {"entries": len(self.entries), "max_conns": self.max_conns,
+                "in_flight": sum(e.in_flight for e in self.entries.values()),
+                "pending_invokes": sum(len(e.pending_invoke_ids)
+                                       for e in self.entries.values())}
+
+    async def _get(self, key: str, needs_node: bool) -> PoolEntry:
+        async with self.lock:
+            e = self.entries.get(key)
+            if e is not None:
+                e.in_flight += 1
+                e.last_used = time.monotonic()
+                return e
+        ilock = self._init_locks.setdefault(key, asyncio.Lock())
+        async with ilock:
+            victim: PoolEntry | None = None
+            async with self.lock:
+                e = self.entries.get(key)
+                if e is not None:
+                    e.in_flight += 1
+                    e.last_used = time.monotonic()
+                    return e
+                slot: int | None = None
+                if needs_node:
+                    if self._free_slots:
+                        slot = self._free_slots.pop(0)
+                    else:
+                        # eviction LRU: entrada idle (sem turno/invoke ativo)
+                        for cand in self.entries.values():
+                            if (cand.sticky or cand.in_flight
+                                    or cand.pending_invoke_ids):
+                                continue
+                            victim = cand
+                            break
+                        if victim is None:
+                            raise MuseError(
+                                "pool de conexoes saturado (todos os turnos "
+                                "ativos) — aumente MUSE_MAX_CONNS")
+                        del self.entries[victim.key]
+                        slot = victim.slot
+                e = PoolEntry(key, MuseClient(self.cookies_file),
+                              self.nodes[slot] if slot is not None else None,
+                              slot, sticky=key in ("__control__", "__fixed__"))
+                self.entries[key] = e
+                e.in_flight = 1
+                e.last_used = time.monotonic()
+            if victim is not None:
+                try:
+                    await victim.client.close()
+                except Exception:
+                    pass
+                print(f"[pool] evicted {victim.key[:20]} "
+                      f"(slot {victim.slot})", flush=True)
+            try:
+                await e.client.connect()
+            except Exception:
+                await self._drop(e)
+                raise
+            return e
+
+    async def _drop(self, e: PoolEntry) -> None:
+        async with self.lock:
+            if self.entries.get(e.key) is e:
+                del self.entries[e.key]
+            if e.slot is not None and e.slot not in self._free_slots:
+                self._free_slots.append(e.slot)
+        try:
+            await e.client.close()
+        except Exception:
+            pass
+
+    @asynccontextmanager
+    async def acquire(self, key: str):
+        e = await self._get(key, needs_node=key != "__control__")
+        try:
+            yield e
+        finally:
+            e.in_flight = max(0, e.in_flight - 1)
+            e.last_used = time.monotonic()
+
+
+def _purge_expired_invokes(pending: dict) -> None:
+    """Expira invokes nunca resolvidos (cliente morreu antes do tool_result).
+
+    O turno na VM ja morreu no timeout_ms do invoke; manda resultado de
+    erro best-effort e libera a entry contra eviction.
+    """
+    now = time.time()
+    for inv_id in list(pending):
+        rec = pending.get(inv_id)
+        if not rec or now - rec.get("created_at", now) < 360:
+            continue
+        del pending[inv_id]
+        entry = rec.get("entry")
+        if entry is not None:
+            entry.pending_invoke_ids.discard(inv_id)
+        try:
+            if (entry is not None and entry.client.ws is not None
+                    and not entry.client._closed):
+                asyncio.get_running_loop().create_task(
+                    entry.client.invoke_result(inv_id,
+                                               {"error": "gateway timeout"}))
+        except Exception:
+            pass
+        print(f"[round] invoke {str(inv_id)[:8]} expirou (TTL 360s)",
+              flush=True)
+
+
+async def build_prompt(body: dict, protocol: str) -> tuple[str, list, list]:
+    """Monta o prompt único a partir do body do protocolo.
+
+    Retorna (prompt, tools, items): items = imagens da última mensagem user
+    (schema nativo multimodal do chat.stream; URLs remotas são baixadas).
+    """
+    if protocol == "openai":
+        tools = bridge.normalize_tools_openai(body.get("tools"))
+        norm = bridge.openai_messages_to_norm(body.get("messages", []))
+    else:
+        tools = bridge.normalize_tools_anthropic(body.get("tools"))
+        norm = bridge.anthropic_messages_to_norm(
+            body.get("system"), body.get("messages", []))
+    items = await _resolve_image_items(bridge.last_user_images(norm))
+    prompt = bridge.flatten(norm, bridge.build_tool_map(norm))
+    return prompt, tools, items
+
+
+def _fetch_image(url: str) -> tuple[bytes, str]:
+    import requests
+    r = requests.get(url, timeout=25, allow_redirects=True)
+    r.raise_for_status()
+    mime = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
+    return r.content, mime
+
+
+async def _resolve_image_items(items: list[dict]) -> list[dict]:
+    """Resolve items '_url' (download) e valida limite inline (~10 MB)."""
+    out: list[dict] = []
+    for it in items or []:
+        url = it.get("_url")
+        try:
+            if url:
+                data, mime = await asyncio.to_thread(_fetch_image, url)
+                if len(data) > 10 * 1024 * 1024:
+                    print(f"[vision] imagem remota > 10MB, ignorada", flush=True)
+                    continue
+                item = {"type": "image", "mime_type": mime,
+                        "data_base64": base64.b64encode(data).decode(),
+                        "filename": it.get("filename") or "image_url"}
+            else:
+                b64 = it.get("data_base64") or ""
+                if len(b64) > 14 * 1024 * 1024:  # ~10MB decodificado
+                    print(f"[vision] imagem inline > 10MB, ignorada", flush=True)
+                    continue
+                item = it
+            if item.get("data_base64"):
+                out.append(item)
+        except Exception as e:
+            print(f"[vision] download de imagem falhou: {e!r}", flush=True)
+    return out
+
+
+async def ensure_tools_registered(entry: PoolEntry, tools: list[dict]) -> dict:
+    """Registra as tools como device_commands na CONEXAO da entrada.
+
+    Com pool (1 conversa por conexao) cada conexao registra SO o toolset
+    da sua conversa — o invoke roteia por conexao, entao nada de union
+    cross-session. Estado no client: reconexao (gen novo) ou toolset
+    diferente exige re-registro (register-capabilities SUBSTITUI o mapa e
+    o daemon associa capabilities ao conn_id).
+    """
+    client = entry.client
+    wanted = bridge.commands_from_tools(tools)
+    base_name = os.environ.get("MUSE_DEVICE_NAME", "muse-gateway")
+    display_name = (f"{base_name} #{entry.slot + 1}"
+                    if entry.slot is not None else base_name)
+    async with client._reg_lock:
+        if client._reg_gen != client._gen or client._reg_commands != wanted:
+            if entry.node_id is None:
+                raise MuseError("entry sem node_id nao registra device_commands")
+            reg = await client.register_device_commands(
+                wanted, node_id=entry.node_id, display_name=display_name)
+            client._reg_gen = client._gen
+            client._reg_commands = wanted
+            client._last_reg_args = (wanted, entry.node_id, display_name)
+    # mapeia command_id -> nome original da tool (deterministico, global ok)
+    names: dict = state.setdefault("command_names", {})
+    for t in tools:
+        names[bridge._command_id(t["name"])] = t["name"]
+    return {"registered": len(wanted)}
+
+
+def extract_tool_results(body: dict, protocol: str) -> list[dict]:
+    if protocol == "openai":
+        return bridge.trailing_tool_results_openai(body.get("messages", []))
+    return bridge.trailing_tool_results_anthropic(body.get("messages", []))
+
+
+# ---------------- eventos do chat com keep-alive ----------------
+
+async def chat_events(request: Request, client: MuseClient, prompt: str,
+                      idle: float = 15.0, listen_only: bool = False,
+                      session_id: str | None = None,
+                      invoke_results: list | None = None,
+                      pre_text: str = "",
+                      items: list | None = None):
+    """Itera client.chat()/continue_turn() com ping enquanto a Muse 'pensa'.
+
+    listen_only=True: continuação pós-invoke — envia os invoke-results (com
+    o waiter já registrado no client) e escuta a resposta final.
+    items: anexos multimodais (imagens) — só no turno novo.
+    Yields ("event", ev) | ("ping", None).
+    """
+    if listen_only:
+        print(f"[round] continue_turn session={session_id[:8]} "
+              f"results={len(invoke_results or [])}", flush=True)
+        agen = client.continue_turn(session_id, invoke_results or [],
+                                    pre_text=pre_text)
+    else:
+        print(f"[round] send prompt={len(prompt)} chars session={session_id[:8]}"
+              + (f" + {len(items)} anexo(s)" if items else ""), flush=True)
+        agen = client.chat(session_id, prompt, items=items)
+    last = time.monotonic()
+    nxt = asyncio.ensure_future(agen.__anext__())
+    try:
+        while True:
+            if await request.is_disconnected():
+                return
+            # asyncio.wait NAO cancela a task no timeout (wait_for cancelaria
+            # o __anext__ e mataria o generator no meio do subscribe/envio)
+            done, _ = await asyncio.wait({nxt}, timeout=1.0)
+            if not done:
+                if time.monotonic() - last > idle:
+                    last = time.monotonic()
+                    yield ("ping", None)
+                continue
+            try:
+                ev = nxt.result()
+            except StopAsyncIteration:
+                return
+            last = time.monotonic()
+            if ev.get("type") == "event":
+                name = ev.get("event")
+                if name in ("client.invoke", "delta.message_done",
+                            "delta.tool_start", "delta.tool_done"):
+                    print(f"[chat_ev] {name} session={session_id[:8]} "
+                          f"{json.dumps(ev.get('payload', {}), ensure_ascii=True)[:200]}",
+                          flush=True)
+            yield ("event", ev)
+            if ev.get("type") == "event":
+                if ev.get("event") in ("delta.message_done", "client.invoke"):
+                    return
+            nxt = asyncio.ensure_future(agen.__anext__())
+    finally:
+        nxt.cancel()
+        try:
+            await agen.aclose()
+        except Exception:
+            pass
+
+
+def extract_text(ev: dict) -> str:
+    if ev.get("type") != "event" or ev.get("event") != "delta.text_append":
+        return ""
+    return ev.get("payload", {}).get("text", "")
+
+
+async def run_chat_round(request: Request, body: dict, protocol: str,
+                         result: dict):
+    """Uma rodada de chat. Yields ('text', str) | ('invoke', payload) | ping.
+
+    Fluxo nativo: registra tools como device_commands; a Muse chama via
+    client.invoke; a rodada TERMINA no invoke (o agente cliente executa e
+    reenvia com tool results, que viram invoke-result + continuacao).
+    No fim, preenche result: {'text': str, 'calls': list|None}.
+
+    Pool: cada conversa roda na sua conexao dedicada (mode auto); a
+    continuacao volta SEMPRE pra conexao que recebeu o invoke.
+    """
+    pool: ConnPool = state["pool"]
+    cfg: str = state.get("session", "auto")
+    pending: dict = state.setdefault("pending_invokes", {})
+    _purge_expired_invokes(pending)
+    tool_results = extract_tool_results(body, protocol)
+    calls = None
+
+    if cfg != "auto":
+        pool_key = "__fixed__"
+        conv_key = None
+    else:
+        conv_key = compute_conv_key(body, protocol)
+        pool_key = f"conv:{conv_key}"
+    sessions_map: dict = state.setdefault("sessions", {})
+
+    # ---------- continuacao de turno (mensagens terminam com tool results) ----------
+    if tool_results:
+        inv_recs = [pending.pop(tr["id"], None) for tr in tool_results]
+        known = [r for r in inv_recs if r]
+        for tr, r in zip(tool_results, inv_recs):
+            if r is None:
+                print(f"[round] invoke desconhecido para tool_result "
+                      f"{tr['id'][:8]}!", flush=True)
+        alive = bool(known) and all(
+            r.get("key") and r.get("entry") is not None
+            and not r["entry"].client._closed
+            and r["entry"].client._gen == r.get("conn_gen")
+            for r in known)
+        if alive:
+            r0 = known[0]
+            session_id = r0["session_id"]
+            pre_text = known[-1].get("pre_text") or ""
+            to_send = [(r["invoke_id"], tr["text"])
+                       for r, tr in zip(inv_recs, tool_results) if r]
+            print(f"[round] tool_results={[i[:8] for i, _ in to_send]} "
+                  f"session={session_id[:8]} conn={r0['key'][:16]}", flush=True)
+            async with pool.acquire(r0["key"]) as entry:
+                for r in known:
+                    entry.pending_invoke_ids.discard(r["invoke_id"])
+                flt = ToolCallFilter()
+                full = ""
+                try:
+                    async for kind, ev in chat_events(
+                            request, entry.client, "", listen_only=True,
+                            session_id=session_id,
+                            invoke_results=to_send, pre_text=pre_text):
+                        if kind == "ping":
+                            yield ("ping", None)
+                            continue
+                        if ev.get("type") == "event" and \
+                                ev.get("event") == "client.invoke":
+                            p = ev.get("payload", {})
+                            calls = [{"id": p.get("invoke_id") or f"call_{uuid.uuid4().hex[:24]}",
+                                      "name": state.get("command_names", {}).get(
+                                          p.get("command_id", ""), p.get("command_id", "")),
+                                      "arguments": _parse_params(p.get("params_json"))}]
+                            _remember_invokes(pending, calls, p, session_id,
+                                              full, key=r0["key"], entry=entry)
+                            entry.pending_invoke_ids.add(p.get("invoke_id", ""))
+                            break
+                        t = extract_text(ev)
+                        if t:
+                            full += t
+                            vis = flt.feed(t)
+                            if vis:
+                                yield ("text", vis)
+                    tail = flt.flush()
+                    if tail:
+                        yield ("text", tail)
+                finally:
+                    result["text"] = full
+                    result["calls"] = calls
+                return
+        # invoke perdido / conn caiu: rodada nova com historico completo
+        # (o bridge achata tool calls/results no prompt — sem estado perdido)
+        print("[round] continuacao inviavel — rodada nova com historico "
+              "achatado", flush=True)
+
+    # ---------- rodada nova ----------
+    prompt, tools, items = await build_prompt(body, protocol)
+    async with pool.acquire(pool_key) as entry:
+        client = entry.client
+        if cfg != "auto":
+            session_id = cfg if cfg != "primary" \
+                else await _get_primary_session(client)
+        else:
+            entry_data = sessions_map.get(conv_key)
+            if not (entry_data and entry_data.get("sid")):
+                # lock por conv: 2 requests simultaneos da mesma conversa
+                # nao abrem 2 sessoes
+                flock = state.setdefault("conv_locks", {}).setdefault(
+                    conv_key, asyncio.Lock())
+                async with flock:
+                    entry_data = sessions_map.get(conv_key)
+                    if not (entry_data and entry_data.get("sid")):
+                        sid = await client.open_session()
+                        ts = time.time()
+                        sessions_map[conv_key] = {"sid": sid, "created_at": ts,
+                                                  "last_used": ts}
+                        _save_sessions()
+                        print(f"[sessions] nova sessao {sid[:8]} "
+                              f"para conv={conv_key[:12]}", flush=True)
+            session_id = sessions_map[conv_key]["sid"]
+            sessions_map[conv_key]["last_used"] = time.time()
+        if tools:
+            await ensure_tools_registered(entry, tools)
+            print(f"[round] tools registradas: "
+                  f"{sorted(bridge._command_id(t['name']) for t in tools)[:12]}",
+                  flush=True)
+        else:
+            print("[round] request SEM tools!", flush=True)
+        flt = ToolCallFilter()
+        full = ""
+        try:
+            async for kind, ev in chat_events(request, client, prompt,
+                                              session_id=session_id,
+                                              items=items):
+                if kind == "ping":
+                    yield ("ping", None)
+                    continue
+                if ev.get("type") == "event" and \
+                        ev.get("event") == "client.invoke":
+                    p = ev.get("payload", {})
+                    calls = [{"id": p.get("invoke_id") or f"call_{uuid.uuid4().hex[:24]}",
+                              "name": state.get("command_names", {}).get(
+                                  p.get("command_id", ""), p.get("command_id", "")),
+                              "arguments": _parse_params(p.get("params_json"))}]
+                    _remember_invokes(pending, calls, p, session_id, full,
+                                      key=pool_key, entry=entry)
+                    entry.pending_invoke_ids.add(p.get("invoke_id", ""))
+                    break
+                t = extract_text(ev)
+                if t:
+                    full += t
+                    vis = flt.feed(t)
+                    if vis:
+                        yield ("text", vis)
+            tail = flt.flush()
+            if tail:
+                yield ("text", tail)
+        finally:
+            result["text"] = full
+            result["calls"] = calls
+
+
+def _parse_params(params_json) -> dict:
+    if isinstance(params_json, dict):
+        return params_json
+    if isinstance(params_json, str) and params_json.strip():
+        try:
+            v = json.loads(params_json)
+            return v if isinstance(v, dict) else {"value": v}
+        except json.JSONDecodeError:
+            return {"_raw": params_json}
+    return {}
+
+
+def _remember_invokes(pending: dict, calls: list[dict], invoke_payload: dict,
+                      session_id: str, pre_text: str = "",
+                      key: str | None = None, entry: PoolEntry | None = None):
+    """Mapeia tool_call_id (= invoke_id) -> dados para a continuacao.
+
+    key/entry/conn_gen amarram a continuacao a MESMA conexao que recebeu
+    o client.invoke (invoke-result so resolve na conn dona do turno);
+    pre_text alimenta o continue_turn (ignora o message_done intermediario).
+    """
+    inv_id = invoke_payload.get("invoke_id", "")
+    if inv_id:
+        pending[inv_id] = {"invoke_id": inv_id,
+                           "command_id": invoke_payload.get("command_id", ""),
+                           "session_id": invoke_payload.get("session_id") or session_id,
+                           "pre_text": pre_text,
+                           "key": key,
+                           "entry": entry,
+                           "conn_gen": getattr(entry.client, "_gen", None)
+                                       if entry is not None else None,
+                           "created_at": time.time()}
+
+
+# ---------------- OpenAI: /v1/chat/completions ----------------
+
+@app.get("/v1/models")
+async def models():
+    m = {"id": "muse", "object": "model", "created": 0, "owned_by": "muse.ai",
+         "context_window": 200000, "max_input_tokens": 150000,
+         "max_tokens": 32768, "max_output_tokens": 32768,
+         "permission": [], "display_name": "Muse",
+         "has_more": False, "first_id": "muse", "last_id": "muse"}
+    return {"object": "list", "data": [m], "models": [m],
+            "publisherModels": [m]}
+
+
+def _oa_err(status: int, message: str, etype: str):
+    return JSONResponse(
+        {"error": {"message": message, "type": etype, "param": None,
+                   "code": None}}, status_code=status)
+
+
+@app.post("/v1/chat/completions")
+async def oa_chat(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return _oa_err(400, "invalid JSON", "invalid_request_error")
+    model = body.get("model") or "muse"
+    stream = bool(body.get("stream"))
+    include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+
+    if stream:
+        gen = _oa_stream(request, body, model, include_usage)
+        # deferred commit: espera primeiro output util antes do 200
+        try:
+            first = await gen.__anext__()
+        except StopAsyncIteration:
+            return _oa_err(502, "resposta vazia do Muse", "api_error")
+        except MuseError as e:
+            return _oa_err(502, str(e), "api_error")
+
+        async def chain():
+            yield first
+            async for x in gen:
+                yield x
+
+        return StreamingResponse(chain(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
+
+    # ---------- não-stream ----------
+    result: dict = {}
+    agen = run_chat_round(request, body, "openai", result)
+    try:
+        async for _ in agen:
+            pass
+    except MuseError as e:
+        return _oa_err(502, str(e), "api_error")
+    text, calls = result.get("text", ""), result.get("calls")
+    if not text and not calls:
+        return _oa_err(502, "resposta vazia do Muse", "api_error")
+
+    message: dict = {"role": "assistant", "content": text or None}
+    if calls:
+        message["tool_calls"] = [
+            {"id": c.get("id") or f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+             "function": {"name": c["name"],
+                          "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
+            for c in calls]
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:24]}", "object": "chat.completion",
+        "created": int(time.time()), "model": model,
+        "choices": [{"index": 0, "message": message,
+                     "finish_reason": "tool_calls" if calls else "stop"}],
+        "usage": {"prompt_tokens": 0,
+                  "completion_tokens": estimate_tokens(text or ""),
+                  "total_tokens": estimate_tokens(text or "")},
+    }
+
+
+async def _oa_stream(request: Request, body: dict, model: str, include_usage: bool):
+    cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    first = True
+    result: dict = {}
+    agen = run_chat_round(request, body, "openai", result)
+    try:
+        while True:
+            try:
+                item = await agen.__anext__()
+            except StopAsyncIteration:
+                break
+            if first:
+                first = False
+                yield _sse(_oa_chunk(cid, model, {"role": "assistant", "content": ""}))
+            kind, val = item
+            if kind == "text":
+                yield _sse(_oa_chunk(cid, model, {"content": val}))
+            elif kind == "ping":
+                yield ": ping\n\n"
+        if first:
+            yield _sse(_oa_chunk(cid, model, {"role": "assistant", "content": ""}))
+    finally:
+        await agen.aclose()
+    text, calls = result.get("text", ""), result.get("calls")
+
+    if calls:
+        for i, c in enumerate(calls):
+            delta = {"tool_calls": [{
+                "index": i, "id": c.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {"name": c["name"],
+                             "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}]}
+            yield _sse(_oa_chunk(cid, model, delta))
+        yield _sse(_oa_chunk(cid, model, {}, "tool_calls"))
+    else:
+        yield _sse(_oa_chunk(cid, model, {}, "stop"))
+    if include_usage:
+        yield ("data: " + json.dumps({
+            "id": cid, "object": "chat.completion.chunk",
+            "created": int(time.time()), "model": model, "choices": [],
+            "usage": {"prompt_tokens": 0,
+                      "completion_tokens": estimate_tokens(text or ""),
+                      "total_tokens": estimate_tokens(text or "")}}) + "\n\n")
+    yield "data: [DONE]\n\n"
+
+
+def _oa_chunk(cid: str, model: str, delta: dict, finish: str | None = None):
+    return {"id": cid, "object": "chat.completion.chunk",
+            "created": int(time.time()), "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+
+def _sse(obj: dict) -> str:
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+# ---------------- Anthropic: /v1/messages ----------------
+
+def _anth_err(status: int, message: str, etype: str = "api_error"):
+    return JSONResponse({"type": "error", "error": {"type": etype,
+                                                    "message": message}},
+                        status_code=status)
+
+
+@app.post("/v1/messages")
+async def anthropic_messages(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return _anth_err(400, "invalid JSON", "invalid_request_error")
+    model = body.get("model") or "muse"
+    stream = bool(body.get("stream"))
+    mid = f"msg_{uuid.uuid4().hex[:24]}"
+
+    if stream:
+        gen = _anth_stream(request, body, model, mid)
+        try:
+            first = await gen.__anext__()
+        except StopAsyncIteration:
+            return _anth_err(502, "resposta vazia do Muse")
+        except MuseError as e:
+            return _anth_err(502, str(e))
+
+        async def chain():
+            yield first
+            async for x in gen:
+                yield x
+        return StreamingResponse(chain(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
+
+    # ---------- não-stream ----------
+    result: dict = {}
+    agen = run_chat_round(request, body, "anthropic", result)
+    try:
+        async for _ in agen:
+            pass
+    except MuseError as e:
+        return _anth_err(502, str(e))
+    finally:
+        pass
+    text, calls = result.get("text", ""), result.get("calls")
+
+    content: list = []
+    if calls:
+        for c in calls:
+            content.append({"type": "tool_use",
+                            "id": c.get("id") or f"toolu_{uuid.uuid4().hex[:24]}",
+                            "name": c["name"], "input": c["arguments"]})
+        stop = "tool_use"
+    else:
+        content.append({"type": "text", "text": text or ""})
+        stop = "end_turn"
+    return {
+        "id": mid, "type": "message", "role": "assistant", "model": model,
+        "content": content, "stop_reason": stop, "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": estimate_tokens(text or "")},
+    }
+
+
+async def _anth_stream(request: Request, body: dict, model: str, mid: str):
+    def ev(name: str, payload: dict) -> str:
+        return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    # message_start é o primeiro output (deferred commit)
+    yield ev("message_start", {"type": "message_start", "message": {
+        "id": mid, "type": "message", "role": "assistant", "model": model,
+        "content": [], "stop_reason": None, "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": 1}}})
+    yield ev("ping", {"type": "ping"})
+
+    block_open = False
+    result: dict = {}
+    agen = run_chat_round(request, body, "anthropic", result)
+    try:
+        while True:
+            try:
+                item = await agen.__anext__()
+            except StopAsyncIteration:
+                break
+            kind, val = item
+            if kind == "text":
+                if not block_open:
+                    block_open = True
+                    yield ev("content_block_start", {
+                        "type": "content_block_start", "index": 0,
+                        "content_block": {"type": "text", "text": ""}})
+                yield ev("content_block_delta", {
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {"type": "text_delta", "text": val}})
+            elif kind == "ping":
+                yield ev("ping", {"type": "ping"})
+    finally:
+        await agen.aclose()
+    text, calls = result.get("text", ""), result.get("calls")
+
+    if block_open:
+        yield ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+    if calls:
+        for i, c in enumerate(calls):
+            idx = i + 1
+            yield ev("content_block_start", {
+                "type": "content_block_start", "index": idx,
+                "content_block": {"type": "tool_use",
+                                  "id": c.get("id") or f"toolu_{uuid.uuid4().hex[:24]}",
+                                  "name": c["name"], "input": {}}})
+            yield ev("content_block_delta", {
+                "type": "content_block_delta", "index": idx,
+                "delta": {"type": "input_json_delta",
+                          "partial_json": json.dumps(c["arguments"], ensure_ascii=False)}})
+            yield ev("content_block_stop", {"type": "content_block_stop", "index": idx})
+    if not block_open and not calls:
+        yield ev("content_block_start", {"type": "content_block_start", "index": 0,
+                                         "content_block": {"type": "text", "text": ""}})
+        yield ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+    stop_reason = "tool_use" if calls else "end_turn"
+    yield ev("message_delta", {
+        "type": "message_delta",
+        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+        "usage": {"output_tokens": estimate_tokens(text or "")}})
+    yield ev("message_stop", {"type": "message_stop"})
+
+
+@app.post("/v1/messages/count_tokens")
+async def count_tokens(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return _anth_err(400, "invalid JSON", "invalid_request_error")
+    prompt, _, _ = await build_prompt(body, "anthropic")
+    return {"input_tokens": estimate_tokens(prompt)}
+
+
+# ---------------- infra ----------------
+
+@app.on_event("startup")
+async def startup() -> None:
+    if "sessions" not in state:
+        state["sessions"] = _load_sessions()
+    if "pool" not in state:
+        state["pool"] = ConnPool(
+            state["cookies_file"],
+            max_conns=int(os.environ.get("MUSE_MAX_CONNS", "6")))
+    print(f"[startup] mode={state.get('session')} "
+          f"max_conns={state['pool'].max_conns} "
+          f"cached_sessions={len(state['sessions'])}", flush=True)
+
+
+@app.get("/healthz")
+async def healthz():
+    pool: ConnPool = state["pool"]
+    cfg = state.get("session", "auto")
+    key = "__fixed__" if cfg != "auto" else "__control__"
+    try:
+        async with pool.acquire(key) as entry:
+            client = entry.client
+            status, body = await client.request("GET", "/identity", timeout=15)
+            return {"ok": status == 200, "vm_id": client._vm_id,
+                    "noise": client.ws is not None, "version": "0.4.1",
+                    "pool": pool.stats()}
+    except Exception as e:
+        return {"ok": False, "error": str(e), "version": "0.4.1",
+                "pool": pool.stats()}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="muse-gateway")
+    ap.add_argument("--cookies", default=os.environ.get(
+        "MUSE_COOKIES", "cookies-muse.txt"),
+        help="arquivo de cookies Netscape da sessao logada")
+    ap.add_argument("--session", default=os.environ.get("MUSE_SESSION", "auto"),
+                    help="auto (sessao isolada por conversa), primary ou "
+                         "UUID de sessao fixa")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 18081)))
+    ap.add_argument("--api-key", default=os.environ.get("MUSE_API_KEY"),
+                    help="API key do gateway (default: gera e persiste em "
+                         "gateway-api-key.txt)")
+    args = ap.parse_args()
+
+    state["cookies_file"] = args.cookies
+    state["session"] = args.session
+    state["port"] = args.port
+
+    # API key: flag/env > arquivo persistido > gera nova (secreta, aleatoria)
+    api_key = args.api_key
+    if not api_key and API_KEY_FILE.exists():
+        try:
+            api_key = API_KEY_FILE.read_text(encoding="utf-8").strip()
+        except Exception:
+            api_key = ""
+    if not api_key:
+        api_key = secrets.token_urlsafe(24)
+        try:
+            API_KEY_FILE.write_text(api_key, encoding="utf-8")
+        except Exception:
+            pass
+    state["api_key"] = api_key
+    print(f"[startup] API key: {api_key}", flush=True)
+    print("[startup] auth: Bearer/x-api-key obrigatoria; "
+          "hosts permitidos: 127.0.0.1, localhost", flush=True)
+
+    import uvicorn
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

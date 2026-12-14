@@ -1,0 +1,326 @@
+# muse-gateway
+
+Gateway local que expõe uma sessão logada do [Muse](https://muse.ai) (Meta)
+como uma **API compatível com OpenAI e Anthropic**, com **tool-calling
+nativo**, **sessões isoladas** e **visão** — falando o mesmo canal que a
+extensão Chrome oficial usa.
+
+Idioma: [English](README.md) | **Português (BR)**
+
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+![Status: experimental](https://img.shields.io/badge/status-experimental-orange)
+
+## Funcionalidades
+
+| Recurso | Detalhes |
+|---|---|
+| API compatível com OpenAI | `POST /v1/chat/completions` (stream + JSON), `GET /v1/models` |
+| API compatível com Anthropic | `POST /v1/messages` (stream + JSON), `POST /v1/messages/count_tokens` |
+| Tool-calling nativo | O modelo invoca tools pelo protocolo `device_commands` / `client.invoke` do daemon — sem prompt injection, sem emulação |
+| Isolamento de sessões | Cada conversa ganha sua sessão Muse e conexão dedicada (validado com subagents paralelos, zero cross-bleed) |
+| Visão | Imagens nas mensagens viram items multimodais nativos; o modelo enxerga de verdade |
+| Segurança local | Bind em loopback, API key obrigatória, sem CORS, allowlist de Host |
+| Health check | `GET /healthz` com estatísticas do pool |
+
+Funciona com qualquer ferramenta que fale os protocolos OpenAI ou Anthropic:
+[OpenCode](https://opencode.ai), Claude Code, os SDKs OpenAI/Anthropic, curl,
+etc.
+
+## Como funciona
+
+```
+Sessao do browser (cookies)
+        |
+        v
+GET  https://muse.ai/api/session          -> id da VM dedicada
+POST https://muse.ai/api/hatch/token       -> auth_token (~25 min)
+        |
+        v
+ConnPool (ate MUSE_MAX_CONNS=6 conexoes dedicadas — 1 conversa = 1 conexao)
+  |- wss://hatch.metaaivm.com/v1/noise?vm_id=...&auth_token=...&app_id=hatch-web&app_version=2
+     Noise_XX_25519_AESGCM_SHA256           -> handshake de 3 mensagens
+     RPC protobuf (ServiceFrame / ServiceRequest / NoiseTransportFrame com chunks)
+       |- POST /chat/subscribe              -> stream de eventos NDJSON (global + por sessao)
+       |- POST /client/register-capabilities -> toolset da conversa (device_commands)
+       |- POST /chat/stream                 -> turno do chat (sessao isolada)
+       |      evento NDJSON: client.invoke {command_id, invoke_id, params_json}
+       |      (o modelo decide chamar a tool — roteado pra conexao dona do turno)
+       |- POST /client/invoke-result        -> devolve o resultado pela mesma conexao
+        |
+        v
+http://127.0.0.1:18081
+  POST /v1/chat/completions   (OpenAI, stream + JSON, tool_calls nativos)
+  POST /v1/messages           (Anthropic, stream + JSON, tool_use nativos)
+  POST /v1/messages/count_tokens
+  GET  /v1/models | GET /healthz (inclui estatisticas do pool)
+```
+
+## Inicio rapido
+
+### 1. Exporte os cookies da sua sessao
+
+Faca login no web app do Muse no browser e exporte os cookies em formato
+Netscape (ex.: extensao "Get cookies.txt LOCALLY"). Mantenha apenas os
+cookies dos dominios `muse.ai` / `hatch` e salve como `cookies-muse.txt` na
+raiz do projeto.
+
+Esse arquivo da acesso total a sua conta. Nunca compartilhe, nunca comite.
+
+### 2. Instale e rode
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate        # Windows (ou: source .venv/bin/activate)
+pip install -r requirements.txt
+
+python server.py --port 18081
+```
+
+No primeiro boot o gateway gera uma API key aleatoria, imprime no console e
+persiste em `gateway-api-key.txt`. Todo request precisa envia-la como
+`Authorization: Bearer <key>` (estilo OpenAI) ou `x-api-key: <key>`
+(estilo Anthropic).
+
+### 3. Use
+
+SDK OpenAI (Python):
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:18081/v1",
+                api_key=open("gateway-api-key.txt").read().strip())
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "read_file",
+        "description": "Le um arquivo de texto na maquina do usuario.",
+        "parameters": {"type": "object",
+                       "properties": {"path": {"type": "string"}},
+                       "required": ["path"]}}}]
+
+messages = [{"role": "user", "content": "Leia C:\\temp\\notas.txt."}]
+while True:
+    resp = client.chat.completions.create(
+        model="muse", messages=messages, tools=tools)
+    msg = resp.choices[0].message
+    if not msg.tool_calls:
+        print(msg.content)
+        break
+    messages.append(msg)
+    for tc in msg.tool_calls:
+        result = open(json.loads(tc.function.arguments)["path"],
+                      encoding="utf-8").read()
+        messages.append({"role": "tool", "tool_call_id": tc.id,
+                         "content": result})
+```
+
+Visao (multimodal):
+
+```python
+messages = [{
+    "role": "user",
+    "content": [
+        {"type": "text", "text": "O que tem nesta imagem?"},
+        {"type": "image_url",
+         "image_url": {"url": "data:image/png;base64,<base64>"}},
+    ],
+}]
+```
+
+OpenCode (`~/.config/opencode/opencode.json`):
+
+```json
+{
+  "provider": {
+    "muse": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Muse Gateway",
+      "options": {"baseURL": "http://127.0.0.1:18081/v1",
+                  "apiKey": "<conteudo de gateway-api-key.txt>"},
+      "models": {
+        "muse": {"name": "Muse", "tool_call": true,
+                 "limit": {"context": 200000, "output": 32768}}
+      }
+    }
+  }
+}
+```
+
+Claude Code:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:18081
+export ANTHROPIC_API_KEY=$(cat gateway-api-key.txt)
+claude
+```
+
+## Configuracao
+
+| Flag / Env | Default | Descricao |
+|---|---|---|
+| `--session` / `MUSE_SESSION` | `auto` | `auto` (sessao + conexao isoladas por conversa), `primary` (sessao primaria da conta) ou UUID de sessao fixa |
+| `--cookies` / `MUSE_COOKIES` | `cookies-muse.txt` | Caminho do arquivo de cookies Netscape |
+| `--host` | `127.0.0.1` | Host de escuta (nao exponha fora do loopback) |
+| `--port` / `PORT` | `18081` | Porta HTTP |
+| `--api-key` / `MUSE_API_KEY` | gerada, persistida em `gateway-api-key.txt` | API key do gateway |
+| `MUSE_MAX_CONNS` | `6` | Maximo de conexoes simultaneas no pool |
+| `MUSE_DEVICE_NAME` | `muse-gateway` | Nome de exibicao do device nas configuracoes do Muse |
+
+`GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
+estatisticas do pool.
+
+## Tool-calling nativo
+
+O Muse tem um protocolo nativo de client-side tools (o mesmo canal que a
+extensao Chrome oficial usa):
+
+1. O cliente registra schemas de comandos em
+   `POST /client/register-capabilities` -> `capabilities.device_commands`,
+   com um UUID persistente de node (o daemon pareia isso como um "device" da
+   sua conta, visivel em Settings como `muse-gateway #N`).
+2. As tools registradas entram no catalogo de ferramentas do modelo — sem
+   prompt injection, sem conflito com a persona.
+3. Quando o modelo quer uma tool, o daemon emite `client.invoke` no stream:
+   `{"command_id": "read_file", "invoke_id": "<uuid>", "params_json": "{...}"}`.
+4. O gateway traduz para `tool_calls` (OpenAI) / `tool_use` (Anthropic) e
+   devolve pro cliente.
+5. O cliente executa a tool na maquina local e devolve o resultado.
+6. O gateway responde o daemon com `POST /client/invoke-result` pela MESMA
+   conexao — o modelo continua o turno ate a resposta final (podendo chamar
+   mais tools).
+
+O `invoke_id` vira o `tool_call_id` — loops de agente multi-passo funcionam
+de forma natural.
+
+## Isolamento de sessoes
+
+O reverse-engineering comprovou que os eventos `client.invoke` roteiam **por
+conexao, nao por sessao**: com turnos paralelos numa unica conexao, um
+listener pode "roubar" o invoke do outro. A solucao (validada
+experimentalmente):
+
+- Cada conversa (chave estavel `conv_key` derivada de system + primeira
+  mensagem user, persistida em `sessions.json`) ganha sua sessao Muse,
+  materializada em ~1s via `chat/stream` descartavel + `chat/cancel`, e uma
+  conexao dedicada do pool com node UUID proprio (`gateway-nodes.json`,
+  eviction LRU de entradas idle).
+- O `invoke-result` sempre sai pela conexao que recebeu o invoke; se essa
+  conexao caiu, o gateway faz fallback para uma rodada nova com o historico
+  achatado.
+- Invokes pendentes expiram apos 360s.
+
+Subagents paralelos do OpenCode foram validados com segredos distintos em
+memoria e resultados de tools distintos — zero cross-bleed.
+
+## Visao
+
+O `chat/stream` aceita `items` multimodais junto com o `message`:
+
+```json
+{"type": "image", "mime_type": "image/png", "data_base64": "<base64>", "filename": "foto.png"}
+```
+
+As imagens sao ingeridas na media library da VM e o modelo as ve. O gateway
+extrai imagens dos formatos OpenAI (`image_url` com data URL ou URL remota) e
+Anthropic (`image` block base64); as imagens da ultima mensagem user viram
+items nativos, as antigas viram placeholders no historico achatado (a sessao
+Muse ja lembra delas). URLs remotas sao baixadas no server; imagens inline
+tem limite de ~10 MB.
+
+## Seguranca
+
+O gateway expoe sua sessao Muse inteira, entao ele vem travado por padrao:
+
+1. **Bind em loopback** — escuta apenas em `127.0.0.1`.
+2. **API key obrigatoria** — `Authorization: Bearer` / `x-api-key`, segredo
+   aleatorio de 24 bytes persistido localmente, comparacao timing-safe.
+3. **Sem CORS** — um site malicioso aberto no seu browser nao consegue ler
+   respostas do gateway via `fetch`.
+4. **Allowlist de Host** — requests com `Host` estranho (DNS rebinding) sao
+   rejeitados com 403.
+
+`/docs`, `/redoc` e `/openapi.json` estao desativados.
+
+## Estrutura do projeto
+
+| Arquivo | Papel |
+|---|---|
+| `server.py` | App FastAPI: ConnPool, endpoints OpenAI + Anthropic, auth, health, visao |
+| `muse/noise.py` | Noise XX (AESGCM/SHA256) — porta fiel da implementacao da extensao |
+| `muse/proto.py` | Protobuf minimo dos frames `hatch.noise` + chunking |
+| `muse/transport.py` | RPC sobre Noise: request/response, body chunks, reassembly |
+| `muse/client.py` | Token, wake, WebSocket, handshake, dispatcher, materializacao de sessao, chat/continue_turn, registro de tools por conexao, invoke-result |
+| `muse/bridge.py` | Conversao de schemas OpenAI/Anthropic, normalizacao/achatamento de historico, extracao de imagens |
+| `opencode.example.json` | Exemplo de configuracao de provider do OpenCode |
+| `sessions.json` | Mapa persistido `conv_key -> sessao` (runtime, local) |
+| `gateway-nodes.json` | UUIDs fixos dos slots do pool (runtime, local) |
+| `gateway-api-key.txt` | API key local (runtime, local) |
+
+Arquivos runtime com dados da conta ficam fora do versionamento
+(.gitignore) — mantenha-os fora do controle de versao.
+
+## Notas de protocolo (reverse engineering)
+
+- **Handshake**: `Noise_XX_25519_AESGCM_SHA256` com idiossincrasias: `h`
+  inicia com `SHA256(pad32(nome) || "")`; `mixKey` recria o CipherState
+  (nonce reseta); nonce AESGCM = 4 bytes zero + contador big-endian; payload
+  da mensagem 1 em plaintext; mensagem 3 = chave estatica cifrada + payload
+  vazio.
+- **Framing**: `ServiceFrame{stream_id, request}` ->
+  `ServiceRequest{service: 0, payload}` -> chunks de 65489 bytes como
+  `NoiseTransportFrame` -> 1 mensagem WS cifrada cada.
+- **Chat**: `POST /chat/subscribe` (global p/ tools + por sessao, SEM os
+  campos `after_*_seq`) -> `POST /chat/stream` -> deltas NDJSON
+  (`delta.text_append`, `delta.message_done`).
+- **Materializacao de sessao**: `chat/stream` com UUID inedito cria a sessao
+  na hora; `chat/cancel` logo depois encerra o turno descartavel de forma
+  limpa (~1s).
+- **Tool-calls**: `device_commands` (canal do modelo) — NAO
+  `hatch_app_commands` (so UI do web app). O registro exige subscribe global
+  previo na MESMA conexao; capabilities sao amarradas ao conn_id no daemon,
+  entao reconexao exige re-registro. O `client.invoke` roteia por
+  conexao/node, nao por sessao — a razao do pool de conexoes. Timeout do
+  invoke: ~125s (lado daemon).
+- **Continuacao pos-invoke**: `delta.message_done` INTERMEDIARIO (texto ==
+  pre-invoke) -> `message_start` -> deltas finais -> `message_done` final cujo
+  `transcript` e o fallback autoritativo de texto.
+- **VM dorminhoca**: VM idle devolve WS 502; `POST /api/hatch/vm/wake` acorda
+  (o client faz sozinho; acordar pode demorar minutos).
+- **zstd**: evitado enviando `Accept-Encoding: identity`.
+- **Headers**: `x-app-id`, `x-request-id` injetados por request;
+  `Authorization`/`Cookie` sao proibidos dentro do tunel Noise.
+- **Dedupe**: as subscriptions global e de sessao entregam linhas NDJSON
+  byte-identicas; o client deduplica por linha.
+- **Gotchas do ai-sdk**: `asyncio.wait_for(agen.__anext__(), ...)` CANCELA o
+  generator no timeout — use `asyncio.wait` com task reutilizada. Tool-result
+  no ai-sdk v7 precisa de `output: {type: "text", value}` — string crua faz o
+  SDK omitir `content`.
+
+## Limitacoes conhecidas
+
+- Saturacao do pool: acima de `MUSE_MAX_CONNS` turnos ativos simultaneos (ou
+  invokes pendentes), novas conversas recebem erro ate liberar um slot.
+- Reconexao no meio de um turno de tool invalida o invoke pendente no daemon;
+  o gateway cai em fallback para uma rodada nova com historico achatado.
+- Invokes sem resposta expiram apos 360s (o daemon tem timeout proprio de
+  ~125s).
+- Campos de uso de tokens (`prompt_tokens` / `input_tokens`) retornam `0`.
+- Imagens de mensagens antigas do historico nao sao re-enviadas (a sessao
+  Muse ja lembra delas; viram placeholders no prompt achatado).
+- Nome do modelo: `muse` (qualquer outro nome e aceito e mapeado).
+
+## Legal / uso responsavel
+
+Projeto pessoal **nao oficial e experimental**. Nao tem afiliacao, apoio ou
+endosso da Meta. Autentica com a sua propria sessao logada e pode conflitar
+com os termos de uso do servico; use por sua conta e risco, apenas com sua
+conta, e nao use para sobrecarregar ou abusar do servico. Arquivos locais
+sensiveis (`cookies-muse.txt`, `gateway-api-key.txt`) jamais devem ser
+compartilhados ou commitados.
+
+## Licenca
+
+[MIT](LICENSE)

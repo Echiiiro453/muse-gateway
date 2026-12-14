@@ -1,0 +1,903 @@
+"""Client Muse: autenticacao, WebSocket Noise, RPC e chat.
+
+v2: dispatcher com waiters (broadcast) — varias requests concurrentes
+sem roubo de eventos; reconexao automatica; heartbeat.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from urllib.parse import urlencode
+
+import requests
+import websockets
+
+from .noise import NoiseXX
+from .transport import NoiseTransport, Response
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+GATEWAY = "hatch.metaaivm.com"
+NOISE_PATH = "/v1/noise"
+APP_ID = "hatch-web"
+APP_VERSION = "2"
+BASE = "https://muse.ai"
+TOKEN_TTL_S = 25 * 60
+HEARTBEAT_S = 20
+
+
+def load_cookies(path: str) -> dict:
+    cookies = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("#") or not line.strip():
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) == 7:
+                cookies[parts[5]] = parts[6]
+    return cookies
+
+
+class MuseError(Exception):
+    pass
+
+
+def _event_session_id(ev: dict) -> str | None:
+    """session_id do payload (direto ou via chat_context.chat_id)."""
+    p = ev.get("payload")
+    if not isinstance(p, dict):
+        return None
+    sid = p.get("session_id")
+    if isinstance(sid, str) and sid:
+        return sid
+    ctx = p.get("chat_context")
+    if isinstance(ctx, dict):
+        cid = ctx.get("chat_id")
+        if isinstance(cid, str) and cid:
+            return cid
+    return None
+
+
+def _transcript_text(ev: dict) -> str:
+    """Texto final do delta.message_done (payload.transcript.messages[-1])."""
+    p = ev.get("payload") or {}
+    tr = p.get("transcript") or {}
+    msgs = tr.get("messages") or []
+    if not msgs:
+        return ""
+    parts = []
+    for c in (msgs[-1].get("content") or []):
+        if isinstance(c, dict) and c.get("type") == "text" and c.get("text"):
+            parts.append(c["text"])
+    return "".join(parts)
+
+
+class _Waiter:
+    def __init__(self, pred):
+        self.pred = pred
+        self.queue: asyncio.Queue[Response] = asyncio.Queue()
+
+    def matches(self, resp: Response) -> bool:
+        try:
+            return self.pred(resp)
+        except Exception:
+            return False
+
+
+class MuseClient:
+    """Conexao Noise com a VM do Muse, com dispatcher de eventos."""
+
+    def __init__(self, cookies_file: str, vm_id: str | None = None,
+                 origin: str = BASE):
+        self._cookies_file = cookies_file
+        self._origin = origin
+        self._vm_id = vm_id
+        self._cookies: dict = {}
+        self._http = requests.Session()
+        self._token = ""
+        self._token_at = 0.0
+        self._notary = ""
+        self.ws = None
+        self.transport: NoiseTransport | None = None
+        self._lock = asyncio.Lock()
+        self._waiters: list[_Waiter] = []
+        self._subscribed: set[str] = set()
+        # isolamento: lock POR SESSAO + roteamento de invokes por stream
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._stream_to_session: dict[int, str] = {}
+        self._session_chat_stream: dict[str, int] = {}
+        self._global_sub_stream: int | None = None
+        self._primary_session_id: str | None = None
+        self._routed_invokes: set[str] = set()
+        # registro de device_commands por conexao (pool: 1 conversa por conn)
+        self._reg_lock = asyncio.Lock()
+        self._reg_gen = -1
+        self._reg_commands: dict | None = None
+        self._last_reg_args: tuple | None = None
+        self._cookies_mtime: int = 0
+        self._heartbeat_task: asyncio.Task | None = None
+        self._reader_task: asyncio.Task | None = None
+        self._closed = False
+
+    # ---------- HTTPS (autenticacao) ----------
+
+    def _ensure_http(self) -> None:
+        try:
+            mtime = os.stat(self._cookies_file).st_mtime_ns
+            hot = mtime != self._cookies_mtime
+        except OSError:
+            hot = False
+        if not self._cookies or hot:
+            self._cookies = load_cookies(self._cookies_file)
+            self._cookies_mtime = mtime
+            self._http.cookies.update(self._cookies)
+            self._http.headers.update({
+                "User-Agent": UA,
+                "Accept": "application/json, text/plain, */*",
+                "Referer": f"{self._origin}/",
+                "Origin": self._origin,
+                "sec-fetch-dest": "empty", "sec-fetch-mode": "cors",
+                "sec-fetch-site": "same-origin",
+                "Accept-Language": "pt-BR,pt;q=0.9",
+            })
+
+    def _api(self, method: str, path: str, json_body=None, retries: int = 5):
+        self._ensure_http()
+        last = None
+        for i in range(retries):
+            r = self._http.request(method, f"{self._origin}{path}",
+                                   json=json_body, timeout=20)
+            if r.status_code == 200 and "json" in (r.headers.get("content-type") or ""):
+                return r.json()
+            last = f"{r.status_code}: {r.text[:120]}"
+            time.sleep(2 + 2 * i)
+        raise MuseError(f"API {path} falhou: {last}")
+
+    def discover_vm(self) -> str:
+        data = self._api("GET", "/api/session")
+        vm_id = data.get("vm_id")
+        if not vm_id:
+            for vm in data.get("vms", []):
+                if vm.get("endpoint_url"):
+                    vm_id = vm.get("vm_id") or vm.get("id")
+                    break
+        if not vm_id:
+            raise MuseError("nenhuma VM encontrada na sessao")
+        self._vm_id = vm_id
+        return vm_id
+
+    def _fresh_token(self) -> tuple[str, str]:
+        if not self._vm_id:
+            self.discover_vm()
+        data = self._api("POST", "/api/hatch/token",
+                         {"vmAddress": f"{self._vm_id}.metaaivm.com",
+                          "vmName": self._vm_id})
+        token = data.get("token")
+        if not token:
+            raise MuseError("token ausente na resposta")
+        notary = data.get("notary_token") or ""
+        if not notary:
+            d2 = self._api("POST", "/api/hatch/noise-notary-token",
+                           {"vmName": self._vm_id})
+            notary = d2.get("notaryToken", "")
+        return token, notary
+
+    def _wake_vm(self) -> None:
+        """Best-effort: acorda a VM adormecida."""
+        try:
+            self._api("POST", "/api/hatch/vm/wake", {"vm_id": self._vm_id},
+                      retries=1)
+        except MuseError:
+            pass
+
+    def _token_valid(self) -> bool:
+        return bool(self._token) and (time.time() - self._token_at) < TOKEN_TTL_S - 120
+
+    # ---------- WebSocket + Noise ----------
+
+    def _ws_url(self) -> str:
+        q = {"vm_id": self._vm_id, "auth_token": self._token,
+             "notary_token": self._notary, "app_id": APP_ID,
+             "app_version": APP_VERSION, "request_id": str(uuid.uuid4())}
+        return f"wss://{GATEWAY}{NOISE_PATH}?{urlencode(q)}"
+
+    async def connect(self, force_new_token: bool = False) -> None:
+        if self._closed:
+            raise MuseError("client fechado")
+        async with self._lock:
+            if self.ws is not None:
+                return
+            if force_new_token or not self._token_valid():
+                self._token, self._notary = await asyncio.to_thread(self._fresh_token)
+                self._token_at = time.time()
+            try:
+                ws = await websockets.connect(
+                    self._ws_url(), additional_headers={"User-Agent": UA},
+                    open_timeout=20, close_timeout=5)
+            except Exception as e:
+                if "502" in str(e) or "101" not in str(e):
+                    # VM pode estar dormindo: acorda e tenta de novo
+                    await asyncio.to_thread(self._wake_vm)
+                    await asyncio.sleep(10)
+                    try:
+                        ws = await websockets.connect(
+                            self._ws_url(), additional_headers={"User-Agent": UA},
+                            open_timeout=20, close_timeout=5)
+                    except Exception as e2:
+                        raise MuseError(f"ws falhou (pos-wake): {e2}")
+                else:
+                    raise MuseError(f"ws falhou: {e}")
+            try:
+                hs = NoiseXX()
+                hs.initialize()
+                msg1 = hs.write_message1(
+                    bytes([0x0a, 0x20]) + uuid.uuid4().bytes + uuid.uuid4().bytes[:16])
+                await ws.send(msg1)
+                raw2 = bytes(await asyncio.wait_for(ws.recv(), timeout=20))
+                hs.read_message2(raw2)
+                await ws.send(hs.write_message3(b""))
+                tx, rx = hs.split()
+            except Exception as e:
+                await ws.close()
+                raise MuseError(f"handshake falhou: {e}")
+            self.ws = ws
+            self.transport = NoiseTransport(tx, rx)
+            self._subscribed.clear()
+            self._stream_to_session.clear()
+            self._session_chat_stream.clear()
+            self._global_sub_stream = None
+            self._routed_invokes.clear()
+            self._gen = getattr(self, "_gen", 0) + 1
+            self._global_subscribed = False
+            self._reader_task = asyncio.create_task(self._reader_loop())
+            if self._heartbeat_task is None or self._heartbeat_task.done():
+                self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+
+    async def close(self) -> None:
+        self._closed = True
+        for t in (self._reader_task, self._heartbeat_task):
+            if t:
+                t.cancel()
+        if self.ws:
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
+        self.ws = None
+        self.transport = None
+
+    async def _disconnect(self) -> None:
+        async with self._lock:
+            if self._reader_task:
+                self._reader_task.cancel()
+                self._reader_task = None
+            if self.ws:
+                try:
+                    await self.ws.close()
+                except Exception:
+                    pass
+                self.ws = None
+                self.transport = None
+
+    async def _reader_loop(self) -> None:
+        """Decodifica frames e faz broadcast para os waiters."""
+        ws, transport = self.ws, self.transport
+        try:
+            while True:
+                raw = bytes(await ws.recv())
+                try:
+                    resp = transport.decrypt_frame(raw)
+                except Exception as e:
+                    resp = Response("reset", 0, reset_reason=f"decode: {e}")
+                if resp is not None:
+                    for w in list(self._waiters):
+                        if w.matches(resp):
+                            w.queue.put_nowait(resp)
+        except websockets.ConnectionClosed:
+            pass
+        except asyncio.CancelledError:
+            return
+        finally:
+            # avisa todos os waiters
+            gone = Response("reset", 0, reset_reason="disconnected")
+            for w in list(self._waiters):
+                w.queue.put_nowait(gone)
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(HEARTBEAT_S)
+                try:
+                    await self.request("POST", "/api/ping",
+                                       body=b'{"presence":"away"}',
+                                       timeout=15, _retry=False)
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            pass
+
+    # ---------- waiters ----------
+
+    def _register(self, pred) -> _Waiter:
+        w = _Waiter(pred)
+        self._waiters.append(w)
+        return w
+
+    def _unregister(self, w: _Waiter) -> None:
+        try:
+            self._waiters.remove(w)
+        except ValueError:
+            pass
+
+    # ---------- RPC ----------
+
+    def _headers_for(self, method: str) -> list[tuple[str, str]]:
+        h = [("x-app-id", APP_ID),
+             ("x-request-id", str(uuid.uuid4())),
+             ("Accept-Language", "pt-BR,pt;q=0.9"),
+             ("Accept-Encoding", "identity")]
+        if method != "GET":
+            h.append(("Content-Type", "application/json"))
+        return h
+
+    async def _send(self, method: str, path: str, body: bytes = b"") -> int:
+        assert self.transport and self.ws
+        stream_id, frames = self.transport.encrypt_http_request(
+            method, path, self._headers_for(method), body)
+        for f in frames:
+            await self.ws.send(f)
+        return stream_id
+
+    async def request(self, method: str, path: str, body: bytes = b"",
+                      timeout: float = 60.0, _retry: bool = True):
+        """Request/response unico (usa waiter por stream_id)."""
+        await self.connect()
+        stream_id = await self._send(method, path, body)
+        w = self._register(lambda r: r.stream_id == stream_id or r.reset_reason == "disconnected")
+        status, parts = 0, []
+        try:
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    resp = await asyncio.wait_for(w.queue.get(), timeout=max(1, deadline - time.time()))
+                except asyncio.TimeoutError:
+                    break
+                if resp.kind == "response":
+                    status = resp.status
+                    if resp.body:
+                        parts.append(resp.body)
+                    if resp.end_body:
+                        break
+                elif resp.kind == "body_chunk":
+                    if resp.stream_id == stream_id:
+                        parts.append(resp.body)
+                        if resp.end_body:
+                            break
+                elif resp.kind == "reset":
+                    if resp.reset_reason == "disconnected":
+                        if _retry:
+                            await self._disconnect()
+                            return await self.request(method, path, body,
+                                                      timeout, _retry=False)
+                        break
+                    if resp.stream_id == stream_id:
+                        break
+        finally:
+            self._unregister(w)
+        return status, b"".join(parts)
+
+    # ---------- chat ----------
+
+    async def _await_response(self, stream_id: int, timeout: float = 20):
+        """Espera so o frame de response da stream (o corpo pode seguir vivo
+        por horas — subscriptions nunca fecham end_body)."""
+        w = self._register(lambda r: r.stream_id == stream_id
+                           or r.reset_reason == "disconnected")
+        try:
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    resp = await asyncio.wait_for(
+                        w.queue.get(), timeout=max(1, deadline - time.time()))
+                except asyncio.TimeoutError:
+                    return None
+                if resp.kind in ("response", "reset"):
+                    return resp
+            return None
+        finally:
+            self._unregister(w)
+
+    async def _subscribe_stream(self, payload: dict) -> int:
+        """POST /chat/subscribe devolvendo o stream_id (subscription viva).
+
+        NAO usa request(): ele esperaria 30s por end_body que nunca chega.
+        """
+        body = json.dumps(payload).encode()
+        stream_id = await self._send("POST", "/chat/subscribe", body)
+        resp = await self._await_response(stream_id, timeout=30)
+        if resp is None or resp.kind != "response":
+            raise MuseError("subscribe: sem response (timeout)")
+        if resp.status != 200:
+            raise MuseError(f"subscribe falhou: {resp.status} {resp.body[:200]!r}")
+        return stream_id
+
+    async def subscribe(self, session_id: str) -> None:
+        """Inscreve na sessao (sem replay) e mapeia stream -> sessao.
+
+        O mapeamento e o que roteia client.invoke (payload sem session_id)
+        para a conversa certa quando ha turnos paralelos.
+        """
+        if session_id in self._subscribed:
+            return
+        payload = {"session_id": session_id,
+                   "capabilities": ["delta_stream", "chat_cancel"]}
+        stream_id = await self._subscribe_stream(payload)
+        self._subscribed.add(session_id)
+        self._stream_to_session[stream_id] = session_id
+
+    def _session_lock(self, session_id: str) -> asyncio.Lock:
+        lock = self._session_locks.get(session_id)
+        if lock is None:
+            lock = self._session_locks[session_id] = asyncio.Lock()
+        return lock
+
+    def _frame_session(self, stream_id: int) -> str | None:
+        """Sessao dona de um stream de subscription (ou da global)."""
+        sid = self._stream_to_session.get(stream_id)
+        if sid:
+            return sid
+        if stream_id == self._global_sub_stream:
+            return self._primary_session_id
+        return None
+
+    def _invoke_mine(self, frame_stream: int, payload: dict,
+                     session_id: str, own_stream: int | None = None) -> bool:
+        """Roteia client.invoke: o evento nao traz session_id e chega na
+        subscription MAIS RECENTE da conexao (global ou da sessao — a ordem
+        de criacao decide, nao a sessao dona do turno!).
+
+        No pool cada conexao e DEDICADA a uma unica conversa: qualquer invoke
+        que chega nela e da sessao certa (accept). O caminho estrito so
+        sobra como rede de seguranca para clientes multi-sessao (nao ocorre
+        na arquitetura atual).
+        """
+        inv_id = payload.get("invoke_id") or ""
+        if inv_id and inv_id in self._routed_invokes:
+            return False
+        if len(self._subscribed) <= 1:
+            # conn dedicada: invoke na conn = invoke da sessao
+            if inv_id:
+                self._routed_invokes.add(inv_id)
+                if len(self._routed_invokes) > 1000:
+                    for k in list(self._routed_invokes)[:500]:
+                        self._routed_invokes.discard(k)
+            return True
+        if own_stream is not None and frame_stream == own_stream:
+            return True
+        owner = self._frame_session(frame_stream)
+        return owner is not None and owner == session_id
+
+    async def open_session(self) -> str:
+        """Cria uma sessao isolada (thread nova na conta Muse) em ~1s.
+
+        Truque: um chat.stream com UUID inedita materializa a sessao na
+        hora; cancelamos o turno imediatamente (sem gerar resposta) e
+        inscrevemos na sessao — pronta para turnos reais.
+        """
+        await self.connect()
+        sid = str(uuid.uuid4())
+        for attempt in range(3):
+            try:
+                body = json.dumps({"session_id": sid, "message": "ok",
+                                   "capabilities": ["delta_stream",
+                                                    "chat_cancel"]}).encode()
+                stream_id = await self._send("POST", "/chat/stream", body)
+                resp = await self._await_response(stream_id, timeout=20)
+                if (resp is None or resp.kind != "response"
+                        or resp.status != 200):
+                    raise MuseError("open_session stream: "
+                                    f"{getattr(resp, 'status', None)}")
+                # cancela o turno throwaway (materializacao limpa)
+                cbody = json.dumps({"session_id": sid}).encode()
+                cstatus, _ = await self.request("POST", "/chat/cancel",
+                                                cbody, timeout=15)
+                if cstatus != 200:
+                    print(f"[client.open_session] cancel {cstatus} "
+                          f"(seguindo mesmo assim)", flush=True)
+                await self.subscribe(sid)
+                print(f"[client.open_session] sessao {sid[:8]} pronta",
+                      flush=True)
+                return sid
+            except Exception as e:
+                if attempt == 2:
+                    raise MuseError(f"open_session falhou: {e!r}")
+                print(f"[client.open_session] retry {attempt + 1}: {e!r}",
+                      flush=True)
+                await self._disconnect()
+                await self.connect(force_new_token=True)
+        raise MuseError("open_session: inalcancavel")
+
+    async def chat(self, session_id: str, message: str, timeout: float = 300.0,
+                   idle_timeout: float = 90.0, items: list | None = None):
+        """Async generator de eventos NDJSON do chat, filtrados por sessao.
+
+        Lock POR SESSAO: conversas diferentes rodam em paralelo sem misturar
+        deltas. Termina em: client.invoke (turno vivo aguardando resultado
+        local) ou delta.message_done final (com fallback de texto via
+        transcript se nada streamou).
+
+        items: anexos multimodais (schema nativo do chat.stream):
+          {type: "image", mime_type, data_base64, filename}       (< 10 MB)
+          {type: "file",   mime_type, data_base64, filename}      (inline)
+          {type: "file_ref", mime_type, path, filename}           (pos upload)
+        """
+        retries = 0
+        while retries < 3:
+            await self.connect()
+            await self.subscribe(session_id)
+            payload = {"session_id": session_id,
+                       "capabilities": ["delta_stream", "chat_cancel"]}
+            if items:
+                payload["items"] = items
+                if message:
+                    payload["message"] = message
+            else:
+                payload["message"] = message
+            body = json.dumps(payload).encode()
+            async with self._session_lock(session_id):
+                w = self._register(lambda r: True)
+                outcome = ""
+                got_text = False
+                reconnect = False
+                seen: set = set()
+                try:
+                    try:
+                        stream_id = await self._send("POST", "/chat/stream", body)
+                        self._session_chat_stream[session_id] = stream_id
+                        print(f"[client.chat] stream {stream_id} enviado "
+                              f"({len(message)} chars) session={session_id[:8]}",
+                              flush=True)
+                    except websockets.ConnectionClosed:
+                        stream_id = None
+                        reconnect = True
+                    if stream_id is not None:
+                        deadline = time.time() + timeout
+                        while time.time() < deadline and outcome not in (
+                                "done", "invoke", "timeout"):
+                            try:
+                                resp = await asyncio.wait_for(
+                                    w.queue.get(), timeout=idle_timeout)
+                            except asyncio.TimeoutError:
+                                print(f"[client.chat] idle timeout "
+                                      f"({idle_timeout}s) session={session_id[:8]}",
+                                      flush=True)
+                                outcome = "timeout"
+                                break
+                            if resp.kind == "reset":
+                                if resp.reset_reason == "disconnected":
+                                    reconnect = True
+                                    outcome = "reconnect"
+                                continue
+                            if resp.stream_id == stream_id and resp.kind == "response":
+                                if resp.status != 200:
+                                    raise MuseError(
+                                        f"chat.stream: {resp.status} {resp.body[:200]!r}")
+                                continue
+                            if resp.kind != "body_chunk" or not resp.body:
+                                continue
+                            for line in resp.body.decode("utf-8", "replace").splitlines():
+                                line = line.strip()
+                                if not line.startswith("{") or line in seen:
+                                    continue
+                                # dedupe: 2 subscriptions entregam linhas
+                                # byte-identicas
+                                seen.add(line)
+                                try:
+                                    ev = json.loads(line)
+                                except json.JSONDecodeError:
+                                    continue
+                                if ev.get("type") != "event":
+                                    continue
+                                name = ev.get("event")
+                                p = ev.get("payload") or {}
+                                if name == "client.invoke":
+                                    mine = self._invoke_mine(
+                                        resp.stream_id, p, session_id,
+                                        own_stream=stream_id)
+                                    print(f"[client.invoke seen] "
+                                          f"stream={resp.stream_id} "
+                                          f"invoke={str(p.get('invoke_id'))[:8]} "
+                                          f"cmd={p.get('command_id')} "
+                                          f"session={session_id[:8]} "
+                                          f"mine={mine}", flush=True)
+                                    if not mine:
+                                        continue
+                                    p.setdefault("session_id", session_id)
+                                    outcome = "invoke"
+                                    yield ev
+                                    return
+                                ev_sid = _event_session_id(ev)
+                                if ev_sid is not None and ev_sid != session_id:
+                                    continue  # evento de outra sessao
+                                if name == "delta.text_append" and p.get("text"):
+                                    got_text = True
+                                yield ev
+                                if name == "delta.message_done":
+                                    st = p.get("status")
+                                    if not got_text:
+                                        txt = _transcript_text(ev)
+                                        if txt:
+                                            got_text = True
+                                            yield {"type": "event",
+                                                   "event": "delta.text_append",
+                                                   "payload": {"session_id": session_id,
+                                                               "text": txt}}
+                                    if st in ("completed", "failed", "interrupted"):
+                                        outcome = "done"
+                                        break
+                    if not reconnect:
+                        return
+                finally:
+                    self._unregister(w)
+                    if outcome not in ("done", "invoke"):
+                        # consumidor saiu cedo ou timeout: cancela a geracao
+                        asyncio.get_running_loop().create_task(
+                            self._cancel_chat(session_id))
+            # caiu aqui: reconnect ou envio falhou
+            await self._disconnect()
+            await self.connect(force_new_token=True)
+            # reconexao invalida o registro de device_commands no daemon
+            # (capabilities sao por conn_id) — re-registra antes de reenviar
+            if self._last_reg_args and self._reg_gen != self._gen:
+                cmds, nid, dn = self._last_reg_args
+                try:
+                    await self.register_device_commands(
+                        cmds, node_id=nid, display_name=dn)
+                    self._reg_gen = self._gen
+                except MuseError as e:
+                    print(f"[client.chat] re-registro pos-reconnect falhou: "
+                          f"{e!r}", flush=True)
+            retries += 1
+            continue
+        raise MuseError("chat: falhou apos reconexoes")
+
+    async def continue_turn(self, session_id: str, invoke_results: list,
+                            pre_text: str = "", timeout: float = 300.0,
+                            idle_timeout: float = 90.0):
+        """Continuacao pos-invoke: envia invoke-results e escuta a resposta.
+
+        O waiter e registrado ANTES dos invoke-results (nao perde eventos).
+        O message_done INTERMEDIARIO (mensagem do tool-call, texto ==
+        pre_text) nao e propagado; a resposta final chega como deltas e/ou
+        no transcript do message_done final.
+        """
+        await self.connect()
+        await self.subscribe(session_id)
+        async with self._session_lock(session_id):
+            w = self._register(lambda r: True)
+            outcome = ""
+            got_text = False
+            last_done_text = ""
+            seen: set = set()
+            try:
+                for inv_id, payload in invoke_results:
+                    try:
+                        await self.invoke_result(inv_id, payload)
+                    except Exception as e:
+                        print(f"[client.continue] invoke_result "
+                              f"{str(inv_id)[:8]} falhou: {e!r}", flush=True)
+                deadline = time.time() + timeout
+                while time.time() < deadline and outcome not in (
+                        "done", "invoke", "reconnect", "timeout"):
+                    try:
+                        resp = await asyncio.wait_for(
+                            w.queue.get(), timeout=idle_timeout)
+                    except asyncio.TimeoutError:
+                        print(f"[client.continue] idle timeout "
+                              f"({idle_timeout}s) session={session_id[:8]}",
+                              flush=True)
+                        outcome = "timeout"
+                        break
+                    if resp.kind == "reset":
+                        if resp.reset_reason == "disconnected":
+                            outcome = "reconnect"
+                        continue
+                    if resp.kind != "body_chunk" or not resp.body:
+                        continue
+                    for line in resp.body.decode("utf-8", "replace").splitlines():
+                        line = line.strip()
+                        if not line.startswith("{") or line in seen:
+                            continue
+                        seen.add(line)
+                        try:
+                            ev = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if ev.get("type") != "event":
+                            continue
+                        name = ev.get("event")
+                        p = ev.get("payload") or {}
+                        if name == "client.invoke":
+                            mine = self._invoke_mine(
+                                resp.stream_id, p, session_id,
+                                own_stream=self._session_chat_stream.get(
+                                    session_id))
+                            print(f"[client.invoke seen] "
+                                  f"stream={resp.stream_id} "
+                                  f"invoke={str(p.get('invoke_id'))[:8]} "
+                                  f"cmd={p.get('command_id')} "
+                                  f"session={session_id[:8]} "
+                                  f"mine={mine}", flush=True)
+                            if not mine:
+                                continue
+                            p.setdefault("session_id", session_id)
+                            outcome = "invoke"
+                            yield ev
+                            return
+                        ev_sid = _event_session_id(ev)
+                        if ev_sid is not None and ev_sid != session_id:
+                            continue
+                        if name == "delta.text_append" and p.get("text"):
+                            got_text = True
+                            yield ev
+                            continue
+                        if name == "delta.message_done":
+                            st = p.get("status")
+                            tr_text = _transcript_text(ev)
+                            if tr_text:
+                                last_done_text = tr_text
+                            final = (bool(tr_text)
+                                     and tr_text.strip() != pre_text.strip())
+                            if not final and st not in ("failed", "interrupted"):
+                                continue  # done da msg do tool-call
+                            if not got_text and tr_text:
+                                got_text = True
+                                yield {"type": "event",
+                                       "event": "delta.text_append",
+                                       "payload": {"session_id": session_id,
+                                                   "text": tr_text}}
+                            yield ev
+                            outcome = "done"
+                            break
+                        yield ev
+                if outcome == "timeout" and not got_text and last_done_text:
+                    # sem confirmacao final: usa o ultimo transcript visto
+                    yield {"type": "event", "event": "delta.text_append",
+                           "payload": {"session_id": session_id,
+                                       "text": last_done_text}}
+            finally:
+                self._unregister(w)
+                if outcome not in ("done", "invoke"):
+                    asyncio.get_running_loop().create_task(
+                        self._cancel_chat(session_id))
+
+    async def _cancel_chat(self, session_id: str) -> None:
+        """Best-effort: cancela a geracao em andamento na VM."""
+        try:
+            body = json.dumps({"session_id": session_id}).encode()
+            await asyncio.wait_for(
+                self.request("POST", "/chat/cancel", body, timeout=10), timeout=12)
+        except Exception:
+            pass
+
+    # ---------- capacidades nativas (client-side tools) ----------
+
+    async def _ensure_global_subscribe(self) -> None:
+        """Subscribe global (sem session_id) — pre-requisito do registro de
+        device_commands. Fica mapeado para a sessao primaria (o daemon binde
+        a subscription global na primaria)."""
+        if getattr(self, "_global_subscribed", False):
+            return
+        stream_id = await self._subscribe_stream(
+            {"capabilities": ["delta_stream", "chat_cancel"]})
+        self._global_sub_stream = stream_id
+        self._global_subscribed = True
+
+    async def register_device_commands(self, commands: dict, node_id: str,
+                                       display_name: str = "muse-gateway") -> dict:
+        """Registra comandos como device_commands — o canal que o MODELO invoca
+        (client.invoke). node_id deve ser um UUID persistente (vira um node
+        pareado da conta). Exige subscribe global ativo na conexão.
+
+        commands: {command_id: {description, required:{name:{type,description}},
+                                optional:{...}, timeout_ms}}
+        """
+        await self.connect()
+        await self._ensure_global_subscribe()
+        dev = {}
+        for cid, schema in commands.items():
+            dev[cid] = {
+                "description": schema.get("description", ""),
+                "required": schema.get("required", {}),
+                "optional": schema.get("optional", {}),
+                "permissions": [],
+                "timeout_ms": schema.get("timeout_ms", 300000),
+                "supports_background_execution": True,
+            }
+        body = json.dumps({
+            "client_id": node_id,
+            "platform": "web",
+            "display_name": display_name,
+            "version": "0.0.0",
+            "capabilities": {
+                "data_sources": {},
+                "device_commands": dev,
+                "hatch_app_commands": {},
+            },
+        }).encode()
+        status, resp = await self.request("POST", "/client/register-capabilities",
+                                          body, timeout=30)
+        if status != 200:
+            raise MuseError(f"register-capabilities: {status} {resp[:300]!r}")
+        return json.loads(resp)
+
+    async def register_capabilities(self, commands: dict,
+                                    client_id: str | None = None,
+                                    platform: str = "web",
+                                    display_name: str = "Muse Web") -> dict:
+        """Registra comandos no protocolo nativo de tool-calling da Muse.
+
+        commands: {command_id: {description, required: {...}, optional: {...},
+                                datatype, timeout_ms}} — tipos: 1=str, 2=int,
+        4=bool, 5=object. Retorna {accepted_hatch_app_commands, rejected_ids, ...}.
+        """
+        await self.connect()
+        body = json.dumps({
+            "client_id": client_id or f"hatch-web-tab:gateway-{uuid.uuid4().hex[:8]}",
+            "platform": platform,
+            "display_name": display_name,
+            "version": "0.0.0",
+            "capabilities": {
+                "data_sources": {},
+                "device_commands": {},
+                "hatch_app_commands": commands,
+            },
+        }).encode()
+        status, resp = await self.request("POST", "/client/register-capabilities",
+                                          body, timeout=30)
+        if status != 200:
+            raise MuseError(f"register-capabilities: {status} {resp[:300]!r}")
+        return json.loads(resp)
+
+    async def invoke_result(self, invoke_id: str, payload) -> dict:
+        """Responde uma invocacao da Muse (client.invoke -> invoke-result)."""
+        ok = payload is not None
+        if isinstance(payload, (dict, list)):
+            payload_json = json.dumps(payload, ensure_ascii=False)
+        elif isinstance(payload, str):
+            payload_json = payload
+        else:
+            payload_json = json.dumps({"value": payload})
+        body = json.dumps({
+            "invoke_id": invoke_id,
+            "ok": ok,
+            **({"payload_json": payload_json} if ok else
+               {"error": {"code": "client_failed", "message": str(payload)}}),
+        }).encode()
+        status, resp = await self.request("POST", "/client/invoke-result",
+                                          body, timeout=30)
+        out = {"status": status, "body": resp.decode("utf-8", "replace")[:200]}
+        print(f"[invoke_result] {invoke_id[:8]} -> {out}", flush=True)
+        return out
+
+    async def chat_text(self, session_id: str, message: str,
+                        timeout: float = 300.0) -> str:
+        """Conveniencia: retorna so o texto da resposta."""
+        text = ""
+        async for ev in self.chat(session_id, message, timeout):
+            if ev.get("type") == "event" and ev.get("event") == "delta.text_append":
+                text += ev.get("payload", {}).get("text", "")
+        return text
+
+    # ---------- conveniencia ----------
+
+    async def sessions(self) -> list:
+        status, body = await self.request("GET", "/api/session/list")
+        if status != 200:
+            raise MuseError(f"sessions.list: {status}")
+        data = json.loads(body)
+        return data.get("result", {}).get("sessions", [])
