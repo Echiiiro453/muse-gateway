@@ -27,7 +27,7 @@ Idioma: [English](README.md) | **Português (BR)**
 | Confiabilidade de turno | Injeção de disciplina de agente + turnos de recuperação automáticos quando o modelo encerra o turno num preâmbulo em vez da resposta |
 | Visão | Imagens nas mensagens viram items multimodais nativos; o modelo enxerga de verdade |
 | Dashboard ao vivo | `GET /live` (HTML, refresh 1s) — veja o que o modelo está fazendo agora: fase, TTFT, chunks, tool calls, eventos crus do daemon |
-| Pré-aquecimento | Uma conexão standby **com sessão vazia pré-materializada** fica quente em background; a primeira conversa herda as duas — sem handshake TLS + Noise, sem round-trips de `open_session` |
+| Pré-aquecimento | Conexões standby **com sessões vazias pré-materializadas** ficam quentes em background; as conversas que chegam herdam as duas — sem handshake TLS + Noise, sem round-trips de `open_session` |
 | Segurança local | Bind em loopback, API key obrigatória, sem CORS, allowlist de Host |
 | Health check | `GET /healthz` com estatísticas do pool |
 
@@ -229,7 +229,8 @@ claude
 | `MUSE_MAX_CONNS` | `6` | Maximo de conexoes simultaneas no pool |
 | `MUSE_DEVICE_NAME` | `muse-gateway` | Nome de exibicao do device nas configuracoes do Muse |
 | `MUSE_IDLE_CLOSE` | `900` | Segundos antes de fechar conexoes idle do pool (o node fica offline quando sem uso; a conexao standby pre-aquecida fica isenta) |
-| `MUSE_PREWARM` | `1` | Mantem 1 conexao standby pre-aquecida com uma sessao vazia pre-materializada; a primeira conversa que chega herda as duas — remove ~3-5s do TTFT dela. `0` desliga |
+| `MUSE_PREWARM` | `1` | Mantem conexoes standby pre-aquecidas (TLS + Noise + sessao vazia feitos em background); as conversas que chegam herdam — remove ~3-5s do TTFT do 1o turno. `0` desliga |
+| `MUSE_PREWARM_N` | `2` | Quantidade de conexoes standby. `2` cobre o padrao do OpenCode: o 1o run de uma sessao dispara geracao de titulo (sem tools) e o request principal juntos — cada um herda uma |
 | `MUSE_AGENT_DISCIPLINE` | `1` | Injeta bloco de disciplina de agente no system de todo prompt (impede turnos de preambulo sem acao; use `0` para desativar) |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e

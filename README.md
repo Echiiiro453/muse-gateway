@@ -27,7 +27,7 @@ Language: **English** | [Portugues (BR)](README.pt-BR.md)
 | Turn reliability | Agent-discipline injection + automated recovery turns when the model ends a turn on a preamble instead of the answer |
 | Vision | Images in messages are delivered as native multimodal items; the model actually sees them |
 | Live dashboard | `GET /live` (HTML, 1s refresh) — see what the model is doing right now: phase, TTFT, chunks, tool calls, raw daemon events |
-| Cold-start pre-warm | One standby connection **with a pre-materialized empty session** kept hot in the background; the first conversation inherits both — no TLS + Noise handshake, no `open_session` round-trips |
+| Cold-start pre-warm | Standby connections **with pre-materialized empty sessions** kept hot in the background; arriving conversations inherit both — no TLS + Noise handshake, no `open_session` round-trips |
 | Local-first security | Loopback bind, mandatory API key, no CORS, host allowlist |
 | Health check | `GET /healthz` with pool statistics |
 
@@ -226,7 +226,8 @@ claude
 | `MUSE_MAX_CONNS` | `6` | Max simultaneous connections in the pool |
 | `MUSE_DEVICE_NAME` | `muse-gateway` | Device display name shown in Muse settings |
 | `MUSE_IDLE_CLOSE` | `900` | Seconds before idle pool connections are closed (node goes offline when unused; the prewarmed standby connection is exempt) |
-| `MUSE_PREWARM` | `1` | Keep one pre-warmed standby connection with a pre-materialized empty session; the first arriving conversation inherits both — removes ~3-5s from its first-token latency. `0` disables |
+| `MUSE_PREWARM` | `1` | Keep standby connections pre-warmed (TLS + Noise + empty session done in background); arriving conversations inherit them — removes ~3-5s from first-turn latency. `0` disables |
+| `MUSE_PREWARM_N` | `2` | Number of standby connections. `2` covers the OpenCode pattern: a session's first run fires a title-generation request (no tools) and the main agent request together — each inherits one |
 | `MUSE_AGENT_DISCIPLINE` | `1` | Inject an agent-discipline block into every prompt's system section (stops intent-only preamble turns; set `0` to disable) |
 
 `GET /healthz` (requires the API key) reports VM status, Noise state and pool

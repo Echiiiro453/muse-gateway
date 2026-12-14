@@ -3,9 +3,13 @@
 Cobre:
 1. ToolCallFilter: resposta comecando com fence ``` passa no 1o chunk
    (antes: hold de ate 160 chars atrasava o TTFT de respostas-codigo).
-2. ConnPool.prewarm(): conexao standby criada em background e ADOTADA
-   pela primeira conversa conv:* que chega (sem TLS/Noise novo).
-3. ConnPool._close_idle(): a standby NAO e vítima do sweeper idle.
+2. ConnPool.prewarm(): N conexoes standby (MUSE_PREWARM_N, default 2)
+   com sessao vazia pre-materializada, adotadas pelas primeiras
+   conversas conv:* (sem TLS/Noise/open_session novo). N=2 existe
+   porque o OpenCode dispara geracao de titulo (sem tools) e o
+   request principal quase juntos — 1 standby so deixava a conversa
+   principal nascendo fria (dogfood 14/12).
+3. ConnPool._close_idle(): standby NAO e vitima do sweeper idle.
 4. Cache compartilhado de token: 2a conexao com cache fresco nao
    refaz discover_vm/hatch (guardadas em shared_token do pool).
 """
@@ -60,17 +64,40 @@ class FakeClient:
         self.closed = True
 
 
-@pytest.fixture()
-def pool(monkeypatch, tmp_path):
+def standby_key(pool: ConnPool) -> str | None:
+    """Primeira key __standby:N__ presente no pool (ou None)."""
+    for k in pool.entries:
+        if k.startswith(pool.STANDBY_PREFIX):
+            return k
+    return None
+
+
+def standby_entry(pool: ConnPool) -> PoolEntry | None:
+    k = standby_key(pool)
+    return pool.entries[k] if k else None
+
+
+def make_pool(monkeypatch, tmp_path, max_conns=2, prewarm_n="1") -> ConnPool:
     monkeypatch.setattr(server, "MuseClient", FakeClient)
-    monkeypatch.setattr(server, "_load_node_ids", lambda n: ["node-0"] * n)
+    monkeypatch.setattr(server, "_load_node_ids",
+                        lambda n: [f"node-{i}" for i in range(n)])
     # isolamento: sessions.json e sessions_map em area temporaria do teste
     monkeypatch.setattr(server, "SESSIONS_FILE", tmp_path / "sessions.json")
     monkeypatch.setitem(server.state, "sessions", {})
+    monkeypatch.setenv("MUSE_PREWARM_N", prewarm_n)
     FakeClient.instances.clear()
     FakeClient._sid_n = 0
-    p = ConnPool("dummy-cookies.txt", max_conns=2)
-    return p
+    return ConnPool("dummy-cookies.txt", max_conns=max_conns)
+
+
+@pytest.fixture()
+def pool(monkeypatch, tmp_path):
+    return make_pool(monkeypatch, tmp_path, max_conns=2, prewarm_n="1")
+
+
+@pytest.fixture()
+def pool_n2(monkeypatch, tmp_path):
+    return make_pool(monkeypatch, tmp_path, max_conns=4, prewarm_n="2")
 
 
 # ---------- 1. ToolCallFilter fence ----------
@@ -105,50 +132,98 @@ def test_marker_prefixo_ainda_segura():
 def test_prewarm_cria_standby_conectada_com_sessao(pool):
     async def go():
         await pool.prewarm()
-        st = pool.entries.get("__standby__")
+        st = standby_entry(pool)
+        assert standby_key(pool) == "__standby:0__"
         assert st is not None
         assert st.client.connect_calls == 1
         assert st.client.open_calls == 1
         assert st.in_flight == 0  # solta apos conectar
-        assert pool.standby_sid == "sid-1"  # sessao vazia materializada
+        assert st.standby_sid == "sid-1"  # sessao vazia materializada
+        assert p_stats_standby(pool) == 1
     asyncio.run(go())
+
+
+def p_stats_standby(pool: ConnPool) -> int:
+    return pool.stats()["standby"]
 
 
 def test_primeira_conversa_adota_standby_e_herda_sessao(pool):
     async def go():
         await pool.prewarm()
-        standby = pool.entries["__standby__"]
-        sid_herdado = pool.standby_sid
+        standby = standby_entry(pool)
+        sid_herdado = standby.standby_sid
         async with pool.acquire("conv:abc") as entry:
             assert entry is standby          # mesma conexao
             assert entry.key == "conv:abc"   # renomeada
-            assert "__standby__" not in pool.entries
+            assert standby_key(pool) is None
             assert entry.client.connect_calls == 1  # NAO reconectou
             # sessao herdada: sessions_map preenchido sem open_session novo
             assert server.state["sessions"]["abc"]["sid"] == sid_herdado
             assert entry.client.open_calls == 1  # nenhum open_session extra
-            assert pool.standby_sid is None
         # reabastece: prewarm foi re-disparado pela adocao
+        st = None
         for _ in range(30):
-            if pool.standby_sid is not None:
+            st = standby_entry(pool)
+            if st is not None and st.standby_sid is not None:
                 break
             await asyncio.sleep(0.05)
-        assert pool.standby_sid == "sid-2"  # nova sessao na nova standby
+        assert st is not None
+        assert st.standby_sid == "sid-2"  # nova sessao na nova standby
     asyncio.run(go())
 
 
 def test_adocao_sem_sessao_continua_funcionando(pool):
     async def go():
         await pool.prewarm()
-        standby = pool.entries["__standby__"]
+        standby = standby_entry(pool)
         standby.client.open_session = lambda: (_ for _ in ()).throw(
             RuntimeError("sem sessao"))
         # re-materializacao falhou -> standby segue sem sessao
-        pool.standby_sid = None
+        standby.standby_sid = None
         async with pool.acquire("conv:x") as entry:
             assert entry is standby
             assert "x" not in server.state["sessions"]  # nada herdado
             # run_chat_round abriria a sessao normalmente (caminho antigo)
+    asyncio.run(go())
+
+
+# ---------- padrao OpenCode: N standbys ----------
+
+
+def test_prewarm_n2_cria_duas_standbys(pool_n2):
+    async def go():
+        await pool_n2.prewarm()
+        sks = sorted(k for k in pool_n2.entries
+                     if k.startswith(pool_n2.STANDBY_PREFIX))
+        assert sks == ["__standby:0__", "__standby:1__"]
+        assert p_stats_standby(pool_n2) == 2
+        # cada uma com sua sessao materializada (sids distintos)
+        sids = {pool_n2.entries[k].standby_sid for k in sks}
+        assert sids == {"sid-1", "sid-2"}
+    asyncio.run(go())
+
+
+def test_padrao_opencode_aux_e_principal_herdam(pool_n2):
+    # dogfood 14/12: OpenCode dispara geracao de titulo (conv:aux, sem
+    # tools) e o request principal (conv:main, com tools) quase juntos.
+    # Com N=2, os DOIS herdam conexao + sessao — nenhum nasce frio.
+    async def go():
+        await pool_n2.prewarm()
+        async with pool_n2.acquire("conv:aux") as aux:
+            assert aux.client.open_calls == 1   # sem open_session novo
+            assert server.state["sessions"]["aux"]["sid"] == "sid-1"
+        # reposicao das 2 standbys roda em background; espera completar
+        for _ in range(40):
+            sks = [k for k in pool_n2.entries
+                   if k.startswith(pool_n2.STANDBY_PREFIX)]
+            if len(sks) == 2 and all(pool_n2.entries[k].standby_sid
+                                     for k in sks):
+                break
+            await asyncio.sleep(0.05)
+        async with pool_n2.acquire("conv:main") as main:
+            assert main.client.open_calls == 1  # tambem herdou sem abrir
+            sid = server.state["sessions"]["main"]["sid"]
+            assert sid.startswith("sid-") and sid != "sid-1"
     asyncio.run(go())
 
 
@@ -174,7 +249,7 @@ def test_sessao_standby_stale_nao_herdada(pool):
     # sido reciclado pelo backend — so herda com idade < TTL e ws vivo
     async def go():
         await pool.prewarm()
-        pool.standby_sid_at = time.monotonic() - 3600  # 1h atras
+        standby_entry(pool).standby_sid_at = time.monotonic() - 3600
         async with pool.acquire("conv:stale") as entry:
             assert server.state["sessions"].get("stale") is None
             assert entry.key == "conv:stale"
@@ -189,16 +264,17 @@ def test_prewarm_segura_inflight_durante_materializacao(pool):
         await pool.prewarm()
         # simula a janela de reposicao: standby consumida (adotada), nova
         # sendo criada em background com open_session lento
-        pool.standby_sid = None
-        del pool.entries["__standby__"]
+        st = standby_entry(pool)
+        st.standby_sid = None
+        del pool.entries[st.key]
         FakeClient.open_delay = 0.25  # nova instancia tambem fica lenta
         try:
             t = asyncio.create_task(pool.prewarm())
             await asyncio.sleep(0.08)  # connect() rapido, open_session em voo
-            assert pool.entries["__standby__"].in_flight == 1  # NAO adotavel
+            assert standby_entry(pool).in_flight == 1  # NAO adotavel
             await t
-            assert pool.entries["__standby__"].in_flight == 0  # adotavel
-            assert pool.standby_sid == "sid-2"  # 2o prewarm = 2o sid
+            assert standby_entry(pool).in_flight == 0  # adotavel
+            assert standby_entry(pool).standby_sid == "sid-2"
         finally:
             FakeClient.open_delay = 0.0
     asyncio.run(go())
@@ -223,7 +299,7 @@ def test_recheck_nao_sobrescreve_entrada_existente(pool):
         got = await task
         assert got is pre                       # re-check devolveu a de A
         assert got.in_flight == 1
-        assert "__standby__" in pool.entries    # standby NAO foi adotada
+        assert standby_key(pool) is not None    # standby NAO foi adotada
         assert "abc" not in server.state["sessions"]
     asyncio.run(go())
 
@@ -246,8 +322,8 @@ def test_close_idle_preserva_standby(pool, monkeypatch):
     async def go():
         # entradas manuais: standby + conversa idle (sem tocar em prewarm,
         # pra nao depender do timing do reabastecimento em background)
-        st = PoolEntry("__standby__", FakeClient("d"), "node-0", 0)
-        pool.entries["__standby__"] = st
+        st = PoolEntry("__standby:0__", FakeClient("d"), "node-0", 0)
+        pool.entries["__standby:0__"] = st
         e = PoolEntry("conv:old", FakeClient("d"), "node-1", 1)
         pool.entries["conv:old"] = e
         st.last_used = time.monotonic() - 2.0
@@ -255,7 +331,7 @@ def test_close_idle_preserva_standby(pool, monkeypatch):
         monkeypatch.setenv("MUSE_IDLE_CLOSE", "1")
         await pool._close_idle()
         assert "conv:old" not in pool.entries
-        assert "__standby__" in pool.entries
+        assert "__standby:0__" in pool.entries
         assert not st.client.closed
         assert e.client.closed
     asyncio.run(go())

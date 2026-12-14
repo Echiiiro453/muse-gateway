@@ -356,6 +356,10 @@ class PoolEntry:
         self.in_flight = 0
         self.pending_invoke_ids: set[str] = set()
         self.last_used = time.monotonic()
+        # sessao vazia pre-materializada (so em entradas __standby:N__;
+        # herda pela 1a conversa que adotar a conexao)
+        self.standby_sid: str | None = None
+        self.standby_sid_at: float = 0.0  # monotonic da materializacao
 
 
 class ConnPool:
@@ -369,6 +373,7 @@ class ConnPool:
 
     SATURATED_WAIT_S = 10.0
     STANDBY_SID_TTL_S = 30 * 60  # sessao herdada so se materializada a <30min
+    STANDBY_PREFIX = "__standby:"  # keys: __standby:0__, __standby:1__, ...
 
     def __init__(self, cookies_file: str, max_conns: int = 6):
         self.cookies_file = cookies_file
@@ -384,16 +389,23 @@ class ConnPool:
         # (evita TLS + /api/session + /api/hatch/token por conexao nova)
         self.shared_token = {"lock": threading.Lock()}
         self._prewarm_lock = asyncio.Lock()
-        # sessao vazia pre-materializada na conexao standby (herdada pela
-        # 1a conversa que chega: pula open_session + parte do warm-up)
-        self.standby_sid: str | None = None
-        self.standby_sid_at: float = 0.0  # monotonic da materializacao
+        # N conexoes standby pre-aquecidas (cada uma com sessao vazia
+        # materializada). O OpenCode dispara 2 requests quase juntos no
+        # 1o turno (geracao de titulo SEM tools + request principal do
+        # agente) — com 1 standby so, o auxiliar consumia a warm e a
+        # conversa principal nascia fria (dogfood 14/12). MUSE_PREWARM_N.
+        try:
+            self.standby_n = max(1, int(os.environ.get("MUSE_PREWARM_N", "2")))
+        except ValueError:
+            self.standby_n = 2
 
     def stats(self) -> dict:
         return {"entries": len(self.entries), "max_conns": self.max_conns,
                 "in_flight": sum(e.in_flight for e in self.entries.values()),
                 "pending_invokes": sum(len(e.pending_invoke_ids)
-                                       for e in self.entries.values())}
+                                       for e in self.entries.values()),
+                "standby": sum(1 for k in self.entries
+                               if k.startswith(self.STANDBY_PREFIX))}
 
     async def _get(self, key: str, needs_node: bool) -> PoolEntry:
         async with self.lock:
@@ -416,19 +428,26 @@ class ConnPool:
                         existing.in_flight += 1
                         existing.last_used = time.monotonic()
                         return existing
-                    st = self.entries.get("__standby__")
-                    if (st is not None and st.in_flight == 0
-                            and not st.pending_invoke_ids):
-                        del self.entries["__standby__"]
+                    st = None
+                    for k in sorted(self.entries):
+                        if not k.startswith(self.STANDBY_PREFIX):
+                            continue
+                        cand = self.entries[k]
+                        if (cand.in_flight == 0
+                                and not cand.pending_invoke_ids):
+                            st = cand
+                            break
+                    if st is not None:
+                        del self.entries[st.key]
                         st.key = key
                         st.in_flight = 1
                         st.last_used = time.monotonic()
                         self.entries[key] = st
-                        sid = self.standby_sid
-                        age = (time.monotonic() - self.standby_sid_at
-                               if self.standby_sid_at else 1e9)
-                        self.standby_sid = None
-                        self.standby_sid_at = 0.0
+                        sid = st.standby_sid
+                        age = (time.monotonic() - st.standby_sid_at
+                               if st.standby_sid_at else 1e9)
+                        st.standby_sid = None
+                        st.standby_sid_at = 0.0
                         if (sid and age < self.STANDBY_SID_TTL_S
                                 and _ws_alive(st.client.ws)):
                             # herda a sessao vazia pre-materializada — mas
@@ -498,10 +517,7 @@ class ConnPool:
                     pass
                 print(f"[pool] evicted {victim.key[:20]} "
                       f"(slot {victim.slot})", flush=True)
-                if victim.key == "__standby__":
-                    async with self._slot_cond:
-                        self.standby_sid = None
-                        self.standby_sid_at = 0.0
+                if victim.key.startswith(self.STANDBY_PREFIX):
                     asyncio.get_running_loop().create_task(self.prewarm())
             e = PoolEntry(key, MuseClient(self.cookies_file,
                                           shared=self.shared_token),
@@ -529,9 +545,6 @@ class ConnPool:
         async with self._slot_cond:
             if self.entries.get(e.key) is e:
                 del self.entries[e.key]
-            if e.key == "__standby__":
-                self.standby_sid = None
-                self.standby_sid_at = 0.0
             if e.slot is not None and e.slot not in self._free_slots:
                 self._free_slots.append(e.slot)
             self._slot_cond.notify_all()
@@ -553,49 +566,56 @@ class ConnPool:
                     self._slot_cond.notify_all()
 
     async def prewarm(self) -> None:
-        """Mantem 1 conexao standby (conectada + Noise pronto) em background.
+        """Mantem N conexoes standby (conectadas + Noise + sessao vazia).
 
-        A primeira conversa que chegar a adota e pula TLS + token + WSS +
-        Noise (~1.5-4s no caminho frio). Falha e sempre nao-fatal: o caminho
-        on-demand atual continua como fallback. MUSE_PREWARM=0 desliga.
+        A primeira(s) conversa(s) que chegar(em) adotam e pulam TLS + token +
+        WSS + Noise + open_session (~1.5-4s no caminho frio). N vem de
+        MUSE_PREWARM_N (default 2): o OpenCode dispara geracao de titulo
+        (sem tools) e o request principal quase juntos no 1o turno — com
+        1 standby so, o auxiliar consumia a warm. Falha e sempre
+        nao-fatal: o caminho on-demand atual continua como fallback.
+        MUSE_PREWARM=0 desliga tudo.
         """
         if os.environ.get("MUSE_PREWARM", "1") == "0":
             return
+        target = min(self.standby_n, self.max_conns - 1)
         async with self._prewarm_lock:
-            async with self.lock:
-                if "__standby__" in self.entries:
-                    return
-            try:
-                e = await self._get("__standby__", needs_node=True)
-                print(f"[pool] standby pre-aquecida "
-                      f"(slot {e.slot})", flush=True)
-                # in_flight permanece 1 DURANTE a materializacao: impede
-                # que uma conversa adote a standby no meio do open_session
-                # (open_session concorrente derruba o ws ou quebra o
-                # roteamento de invokes — review 14/12, sev alta)
-                sid = None
-                try:
-                    sid = await e.client.open_session()
-                except Exception as ex:
-                    print(f"[pool] sessao standby falhou (conexao segue "
-                          f"quente): {ex!r}", flush=True)
+            for i in range(target):
+                key = f"{self.STANDBY_PREFIX}{i}__"
                 async with self.lock:
-                    if self.entries.get("__standby__") is e:
-                        self.standby_sid = sid  # None se falhou
-                        self.standby_sid_at = \
-                            time.monotonic() if sid else 0.0
-                        if sid:
-                            print(f"[pool] sessao standby {sid[:8]} "
-                                  "materializada", flush=True)
-                # agora sim: solta e anuncia como adotavel
-                async with self._slot_cond:
-                    e.in_flight = max(0, e.in_flight - 1)
-                    e.last_used = time.monotonic()
-                    if e.in_flight == 0 and not e.pending_invoke_ids:
-                        self._slot_cond.notify_all()
-            except Exception as ex:
-                print(f"[pool] prewarm falhou (segue on-demand): {ex!r}",
-                      flush=True)
+                    if key in self.entries:
+                        continue
+                try:
+                    e = await self._get(key, needs_node=True)
+                    print(f"[pool] standby pre-aquecida {key} "
+                          f"(slot {e.slot})", flush=True)
+                    # in_flight permanece 1 DURANTE a materializacao: impede
+                    # que uma conversa adote a standby no meio do
+                    # open_session (open_session concorrente derruba o ws
+                    # ou quebra o roteamento de invokes — review 14/12)
+                    sid = None
+                    try:
+                        sid = await e.client.open_session()
+                    except Exception as ex:
+                        print(f"[pool] sessao standby falhou (conexao "
+                              f"segue quente): {ex!r}", flush=True)
+                    async with self.lock:
+                        if self.entries.get(key) is e:
+                            e.standby_sid = sid  # None se falhou
+                            e.standby_sid_at = \
+                                time.monotonic() if sid else 0.0
+                            if sid:
+                                print(f"[pool] sessao standby {sid[:8]} "
+                                      f"materializada ({key})", flush=True)
+                    # agora sim: solta e anuncia como adotavel
+                    async with self._slot_cond:
+                        e.in_flight = max(0, e.in_flight - 1)
+                        e.last_used = time.monotonic()
+                        if e.in_flight == 0 and not e.pending_invoke_ids:
+                            self._slot_cond.notify_all()
+                except Exception as ex:
+                    print(f"[pool] prewarm falhou (segue on-demand): "
+                          f"{ex!r}", flush=True)
 
     def start_idle_sweeper(self) -> None:
         """Fecha conexoes idle apos MUSE_IDLE_CLOSE segundos (default 900).
@@ -624,8 +644,8 @@ class ConnPool:
         victims: list[PoolEntry] = []
         async with self._slot_cond:
             for key, e in list(self.entries.items()):
-                if key == "__standby__":
-                    continue  # conexao de pre-warm: mantida ate ser adotada
+                if key.startswith(self.STANDBY_PREFIX):
+                    continue  # standby de pre-warm: mantida ate ser adotada
                 if (e.in_flight == 0 and not e.pending_invoke_ids
                         and now - e.last_used > ttl):
                     del self.entries[key]

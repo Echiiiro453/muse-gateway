@@ -42,18 +42,23 @@ rather than buffering output.
 
 ## Cold-start optimizations (implemented 2026-12-14)
 
-- **Standby pre-warm with a pre-materialized session** (`MUSE_PREWARM=1`,
-  default on): at startup the pool connects one spare Muse connection
-  (token + TLS + WSS + Noise) **and materializes an empty session on it**
-  (the same `chat.stream` + `cancel` dance used for every conversation,
-  run in the background). The first arriving conversation inherits BOTH:
-  its first turn skips the handshake, the `open_session` round-trips,
-  and part of the backend session warm-up. A replacement connection +
-  session is re-warmed in the background after every adoption. Log
-  trace: `standby adotada por conv:... (slot N, sessao X herdada)` /
+- **Standby pre-warm with pre-materialized sessions** (`MUSE_PREWARM=1`,
+  `MUSE_PREWARM_N=2`): at startup the pool connects N spare Muse
+  connections (token + TLS + WSS + Noise) **and materializes an empty
+  session on each** (the same `chat.stream` + `cancel` dance used for
+  every conversation, run in the background). The first arriving
+  conversations inherit BOTH: their first turn skips the handshake, the
+  `open_session` round-trips, and part of the backend session warm-up.
+  Replacements are re-warmed in the background after every adoption.
+  Log trace: `standby adotada por conv:... (slot N, sessao X herdada)` /
   `sessao standby X materializada`.
-  - First measured first-turn with inherited session+connection:
-    **TTFT 2.1 s** (vs ~3.6-4.0 s for connection-only adoption).
+  - Why N=2 (dogfood finding, 2026-12-14): a session's first
+    `opencode run` fires TWO gateway requests nearly simultaneously —
+    a title-generation request (no tools, ~3k chars) and the main agent
+    request (with tools, ~13k chars). With a single standby the title
+    request consumed it and the main conversation was born cold on
+    every measured task. With N=2 both inherit; live verification
+    after the change showed both requests with inherited sessions.
   - Structured bench (5 fresh first-turns, each adopting the standby;
     warm control): **1.6-2.0 s in 3/5 runs** — a median gain of ~2 s
     over the connection-only path — with one run at 3.8 s and one
