@@ -13,22 +13,22 @@ Run with `scripts/bench_latency.py` against the live gateway:
   TTFT **645-700 ms** in the stable case, with occasional jumps to
   1.1-2.0 s — those jumps are backend think-time variance, since no
   setup work remains on the gateway side.
-- **First turn of a new conversation** (standby connection adopted +
-  fresh `open_session`): TTFT ~**3.6 s**.
 - **First turn of a conversation with cached session + adopted standby
   connection**: TTFT ~**4.0 s**, while the same conversation's warm
   median is 0.66 s.
+- **First turn of a new conversation inheriting a fresh standby
+  connection + pre-materialized session**: TTFT **1.6-2.0 s** in 3/5
+  structured-bench runs (median 1.76 s); the remaining runs landed at
+  3.8 s and 15.8 s. Adoption + inheritance worked in 5/5 runs.
 - **Repeat turn of an already-warm conversation**: TTFT ~**0.7-0.8 s**
   (cold penalty gone).
 
-Interpretation: the gateway's connection cost (TLS + token + WSS +
-Noise handshake) no longer sits on the first-turn critical path — the
-standby pre-warm + shared token cache moved it to background. The
-remaining ~2.2-3.3 s first-turn penalty is **backend session warm-up**
-(the Muse VM is slower on the first turn it serves in a session), plus
-the `open_session` RTTs on brand-new conversations. That part is not
-fixable client-side beyond pre-materializing a standby session (future
-work).
+Interpretation: the gateway's connection AND session setup cost no
+longer sits on the first-turn critical path — the standby pre-warm
+(connection + pre-materialized session) + shared token cache moved it
+to background. The residual first-turn penalty (~1.6-2 s in the good
+case, with backend-variance outliers above) is **backend think time on
+a session's first served turn**, not gateway work.
 
 Earlier same-day observations on the pre-optimization build: TTFT
 1.2 s / 2.1 s / 6.0 s, with the first turn after a gateway restart at
@@ -42,11 +42,36 @@ rather than buffering output.
 
 ## Cold-start optimizations (implemented 2026-12-14)
 
-- **Standby pre-warm** (`MUSE_PREWARM=1`, default on): at startup the
-  pool connects one spare Muse connection (token + TLS + WSS + Noise)
-  in the background. The first arriving conversation adopts it and
-  re-warms a replacement in the background. Log trace:
-  `standby adotada por conv:...` / `standby pre-aquecida (slot N)`.
+- **Standby pre-warm with a pre-materialized session** (`MUSE_PREWARM=1`,
+  default on): at startup the pool connects one spare Muse connection
+  (token + TLS + WSS + Noise) **and materializes an empty session on it**
+  (the same `chat.stream` + `cancel` dance used for every conversation,
+  run in the background). The first arriving conversation inherits BOTH:
+  its first turn skips the handshake, the `open_session` round-trips,
+  and part of the backend session warm-up. A replacement connection +
+  session is re-warmed in the background after every adoption. Log
+  trace: `standby adotada por conv:... (slot N, sessao X herdada)` /
+  `sessao standby X materializada`.
+  - First measured first-turn with inherited session+connection:
+    **TTFT 2.1 s** (vs ~3.6-4.0 s for connection-only adoption).
+  - Structured bench (5 fresh first-turns, each adopting the standby;
+    warm control): **1.6-2.0 s in 3/5 runs** — a median gain of ~2 s
+    over the connection-only path — with one run at 3.8 s and one
+    outlier at 15.8 s. Warm control unchanged (658-717 ms).
+  - Honest attribution of the spread: backend think time on Muse is
+    known to vary widely (1-16 s across sessions), and the two slow
+    runs fit that profile. A causal link with standby idle age was
+    suspected (the outlier's standby had been idle ~2-3 min) but is
+    unproven — the best run adopted a standby that had been idle for
+    minutes. Either way the inheritance TTL (<30 min) and the
+    websocket-alive guard bound the worst case; a stale standby
+    degrades to the old cold path, never below it.
+  - Guardrails (after adversarial code review): inherited session only
+    if materialized <30 min ago and the websocket is alive; conversations
+    that already have a session keep theirs; concurrent first requests
+    of the same conversation never double-adopt (re-check under the
+    init lock); the standby is not adoptable while its session is being
+    materialized (`in_flight` held through `open_session`).
 - **Shared token/vm_id cache**: every pooled connection reuses one
   `/api/session` + `/api/hatch/token` result for the token TTL (~25 min)
   instead of refetching per connection.
@@ -96,9 +121,6 @@ Flags: `--rounds`, `--baseline`, `--url`, `--model`, `--prompt`,
 ## What dominates
 
 Backend think time dominates warm-turn latency and is not fixable
-client-side. Gateway-side cold-start connection cost is handled by the
-standby pre-warm; the residual first-turn penalty is backend session
-warm-up (~2-3 s) and is only removable by pre-materializing a standby
-session in the background (future work — it saves one conversation's
-first turn at the cost of holding an extra empty session on the
-account).
+client-side. Gateway-side cold-start cost (connection AND session
+setup) is now handled by the standby pre-warm; the residual
+first-turn penalty (~2 s) is backend session warm-up on the Muse VM.

@@ -38,7 +38,7 @@ from urllib.parse import parse_qs
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 
-from muse.client import MuseClient, MuseError
+from muse.client import MuseClient, MuseError, _ws_alive
 from muse import bridge
 
 
@@ -368,6 +368,7 @@ class ConnPool:
     """
 
     SATURATED_WAIT_S = 10.0
+    STANDBY_SID_TTL_S = 30 * 60  # sessao herdada so se materializada a <30min
 
     def __init__(self, cookies_file: str, max_conns: int = 6):
         self.cookies_file = cookies_file
@@ -383,6 +384,10 @@ class ConnPool:
         # (evita TLS + /api/session + /api/hatch/token por conexao nova)
         self.shared_token = {"lock": threading.Lock()}
         self._prewarm_lock = asyncio.Lock()
+        # sessao vazia pre-materializada na conexao standby (herdada pela
+        # 1a conversa que chega: pula open_session + parte do warm-up)
+        self.standby_sid: str | None = None
+        self.standby_sid_at: float = 0.0  # monotonic da materializacao
 
     def stats(self) -> dict:
         return {"entries": len(self.entries), "max_conns": self.max_conns,
@@ -403,6 +408,14 @@ class ConnPool:
             # TLS + token + WSS + Noise (o prewarm fez isso em background)
             if needs_node and key.startswith("conv:"):
                 async with self.lock:
+                    # re-check: outra coroutine pode ter criado/adotado esta
+                    # key enquanto esperavamos no ilock (race de 2 requests
+                    # simultaneos da mesma conversa) — NUNCA sobrescrever
+                    existing = self.entries.get(key)
+                    if existing is not None:
+                        existing.in_flight += 1
+                        existing.last_used = time.monotonic()
+                        return existing
                     st = self.entries.get("__standby__")
                     if (st is not None and st.in_flight == 0
                             and not st.pending_invoke_ids):
@@ -411,8 +424,34 @@ class ConnPool:
                         st.in_flight = 1
                         st.last_used = time.monotonic()
                         self.entries[key] = st
-                        print(f"[pool] standby adotada por {key[:24]} "
-                              f"(slot {st.slot})", flush=True)
+                        sid = self.standby_sid
+                        age = (time.monotonic() - self.standby_sid_at
+                               if self.standby_sid_at else 1e9)
+                        self.standby_sid = None
+                        self.standby_sid_at = 0.0
+                        if (sid and age < self.STANDBY_SID_TTL_S
+                                and _ws_alive(st.client.ws)):
+                            # herda a sessao vazia pre-materializada — mas
+                            # NUNCA sobrescreve sessao existente da conversa
+                            # (voltou de idle/restart e ja tem sid valido)
+                            sm = state.setdefault("sessions", {})
+                            if not (sm.get(key[5:]) or {}).get("sid"):
+                                ts = time.time()
+                                sm[key[5:]] = {"sid": sid, "created_at": ts,
+                                               "last_used": ts}
+                                _save_sessions()
+                                print(f"[pool] standby adotada por "
+                                      f"{key[:24]} (slot {st.slot}, sessao "
+                                      f"{sid[:8]} herdada)", flush=True)
+                            else:
+                                print(f"[pool] standby adotada por "
+                                      f"{key[:24]} (slot {st.slot}; conversa "
+                                      f"ja tem sessao, sid herdado "
+                                      f"descartado)", flush=True)
+                        else:
+                            print(f"[pool] standby adotada por {key[:24]} "
+                                  f"(slot {st.slot}, sem sessao herdada)",
+                                  flush=True)
                         asyncio.get_running_loop().create_task(
                             self.prewarm())  # reabastece em background
                         return st
@@ -460,6 +499,9 @@ class ConnPool:
                 print(f"[pool] evicted {victim.key[:20]} "
                       f"(slot {victim.slot})", flush=True)
                 if victim.key == "__standby__":
+                    async with self._slot_cond:
+                        self.standby_sid = None
+                        self.standby_sid_at = 0.0
                     asyncio.get_running_loop().create_task(self.prewarm())
             e = PoolEntry(key, MuseClient(self.cookies_file,
                                           shared=self.shared_token),
@@ -487,6 +529,9 @@ class ConnPool:
         async with self._slot_cond:
             if self.entries.get(e.key) is e:
                 del self.entries[e.key]
+            if e.key == "__standby__":
+                self.standby_sid = None
+                self.standby_sid_at = 0.0
             if e.slot is not None and e.slot not in self._free_slots:
                 self._free_slots.append(e.slot)
             self._slot_cond.notify_all()
@@ -522,14 +567,32 @@ class ConnPool:
                     return
             try:
                 e = await self._get("__standby__", needs_node=True)
-                # solta in_flight sem fechar: a entrada fica conectada no pool
+                print(f"[pool] standby pre-aquecida "
+                      f"(slot {e.slot})", flush=True)
+                # in_flight permanece 1 DURANTE a materializacao: impede
+                # que uma conversa adote a standby no meio do open_session
+                # (open_session concorrente derruba o ws ou quebra o
+                # roteamento de invokes — review 14/12, sev alta)
+                sid = None
+                try:
+                    sid = await e.client.open_session()
+                except Exception as ex:
+                    print(f"[pool] sessao standby falhou (conexao segue "
+                          f"quente): {ex!r}", flush=True)
+                async with self.lock:
+                    if self.entries.get("__standby__") is e:
+                        self.standby_sid = sid  # None se falhou
+                        self.standby_sid_at = \
+                            time.monotonic() if sid else 0.0
+                        if sid:
+                            print(f"[pool] sessao standby {sid[:8]} "
+                                  "materializada", flush=True)
+                # agora sim: solta e anuncia como adotavel
                 async with self._slot_cond:
                     e.in_flight = max(0, e.in_flight - 1)
                     e.last_used = time.monotonic()
                     if e.in_flight == 0 and not e.pending_invoke_ids:
                         self._slot_cond.notify_all()
-                print("[pool] standby pre-aquecida "
-                      f"(slot {e.slot})", flush=True)
             except Exception as ex:
                 print(f"[pool] prewarm falhou (segue on-demand): {ex!r}",
                       flush=True)
