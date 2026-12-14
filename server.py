@@ -382,6 +382,47 @@ class ConnPool:
             e.in_flight = max(0, e.in_flight - 1)
             e.last_used = time.monotonic()
 
+    def start_idle_sweeper(self) -> None:
+        """Fecha conexoes idle apos MUSE_IDLE_CLOSE segundos (default 300).
+
+        Sem conexao viva, o daemon ve o node como OFFLINE e invokes de
+        outros clientes da conta (ex.: agente web) falham rapido — reduzem
+        a janela de execucao cross-app e nao deixam conexoes paradas pra
+        sempre. Reabre on-demand na proxima conversa (re-registro
+        automatico).
+        """
+        async def _sweep():
+            while True:
+                await asyncio.sleep(60)
+                try:
+                    await self._close_idle()
+                except Exception as e:
+                    print(f"[pool] sweeper erro: {e!r}", flush=True)
+
+        self._sweeper = asyncio.create_task(_sweep())
+
+    async def _close_idle(self) -> None:
+        ttl = float(os.environ.get("MUSE_IDLE_CLOSE", "300"))
+        if ttl <= 0:
+            return
+        now = time.monotonic()
+        victims: list[PoolEntry] = []
+        async with self.lock:
+            for key, e in list(self.entries.items()):
+                if (e.in_flight == 0 and not e.pending_invoke_ids
+                        and now - e.last_used > ttl):
+                    del self.entries[key]
+                    if e.slot is not None and e.slot not in self._free_slots:
+                        self._free_slots.append(e.slot)
+                    victims.append(e)
+        for e in victims:
+            try:
+                await e.client.close()
+            except Exception:
+                pass
+            print(f"[pool] idle close {e.key[:20]} (slot {e.slot})",
+                  flush=True)
+
 
 def _purge_expired_invokes(pending: dict) -> None:
     """Expira invokes nunca resolvidos (cliente morreu antes do tool_result).
@@ -1040,8 +1081,10 @@ async def startup() -> None:
         state["pool"] = ConnPool(
             state["cookies_file"],
             max_conns=int(os.environ.get("MUSE_MAX_CONNS", "6")))
+    state["pool"].start_idle_sweeper()
     print(f"[startup] mode={state.get('session')} "
           f"max_conns={state['pool'].max_conns} "
+          f"idle_close={os.environ.get('MUSE_IDLE_CLOSE', '300')}s "
           f"cached_sessions={len(state['sessions'])}", flush=True)
 
 

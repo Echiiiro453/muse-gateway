@@ -464,9 +464,20 @@ class MuseClient:
         que chega nela e da sessao certa (accept). O caminho estrito so
         sobra como rede de seguranca para clientes multi-sessao (nao ocorre
         na arquitetura atual).
+
+        DEFESA contra invokes de outros clientes da CONTA (ex.: o agente
+        web enxerga os nodes pareados do gateway): se o payload trouxer
+        session_id proprio, tem que bater com a sessao do turno atual —
+        invoke de outra sessao (web) e REJEITADO.
         """
         inv_id = payload.get("invoke_id") or ""
         if inv_id and inv_id in self._routed_invokes:
+            return False
+        psid = payload.get("session_id")
+        if psid and str(psid) != session_id:
+            print(f"[client.invoke] REJEITADO (sessao estranha "
+                  f"{str(psid)[:8]} != {session_id[:8]} cmd="
+                  f"{payload.get('command_id')})", flush=True)
             return False
         if len(self._subscribed) <= 1:
             # conn dedicada: invoke na conn = invoke da sessao

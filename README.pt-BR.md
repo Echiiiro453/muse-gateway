@@ -168,6 +168,7 @@ claude
 | `--api-key` / `MUSE_API_KEY` | gerada, persistida em `gateway-api-key.txt` | API key do gateway |
 | `MUSE_MAX_CONNS` | `6` | Maximo de conexoes simultaneas no pool |
 | `MUSE_DEVICE_NAME` | `muse-gateway` | Nome de exibicao do device nas configuracoes do Muse |
+| `MUSE_IDLE_CLOSE` | `300` | Segundos antes de fechar conexoes idle do pool (o node fica offline quando sem uso) |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
 estatisticas do pool.
@@ -241,6 +242,17 @@ O gateway expoe sua sessao Muse inteira, entao ele vem travado por padrao:
    respostas do gateway via `fetch`.
 4. **Allowlist de Host** — requests com `Host` estranho (DNS rebinding) sao
    rejeitados com 403.
+5. **Rejeicao de invokes cross-app** — o daemon pareia os nodes do gateway
+   como "devices" da conta visiveis a outros clientes da mesma conta (ex.: o
+   agente web do Muse). Se um evento `client.invoke` trouxer um `session_id`
+   proprio que nao bate com a sessao do turno atual, o invoke e rejeitado e
+   logado. Invokes legitimos do turno batem, barrando apenas invokes de fora.
+6. **Fechamento de conexoes idle** — conexoes do pool sem uso por
+   `MUSE_IDLE_CLOSE` segundos (default 300) sao fechadas por um sweeper que
+   roda a cada 60s (nao fecha conexoes com invoke pendente ou turno em voo).
+   Sem conexao viva, o node fica offline na conta, diminuindo a janela de
+   execucao cross-app. A conexao reabre on-demand na proxima conversa com
+   re-registro automatico das tools.
 
 `/docs`, `/redoc` e `/openapi.json` estao desativados.
 
