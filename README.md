@@ -167,9 +167,11 @@ claude
 | `MUSE_MAX_CONNS` | `6` | Max simultaneous connections in the pool |
 | `MUSE_DEVICE_NAME` | `muse-gateway` | Device display name shown in Muse settings |
 | `MUSE_IDLE_CLOSE` | `300` | Seconds before idle pool connections are closed (node goes offline when unused) |
+| `MUSE_AGENT_DISCIPLINE` | `1` | Inject an agent-discipline block into every prompt's system section (stops intent-only preamble turns; set `0` to disable) |
 
 `GET /healthz` (requires the API key) reports VM status, Noise state and pool
-statistics.
+statistics. `GET /debug/tasks` (same API key) dumps suspended asyncio task
+stacks and per-entry pool state — use it to diagnose hung handlers.
 
 ## Native tool calling
 

@@ -124,7 +124,8 @@ async def lifespan(_app: FastAPI):
     print(f"[startup] mode={state.get('session')} "
           f"max_conns={state['pool'].max_conns} "
           f"idle_close={os.environ.get('MUSE_IDLE_CLOSE', '300')}s "
-          f"cached_sessions={len(state['sessions'])}", flush=True)
+          f"cached_sessions={len(state['sessions'])} "
+          f"agent_discipline={AGENT_DISCIPLINE_ENABLED}", flush=True)
     try:
         yield
     finally:
@@ -540,6 +541,36 @@ def _purge_expired_invokes(pending: dict) -> None:
               flush=True)
 
 
+AGENT_DISCIPLINE_ENABLED = os.environ.get("MUSE_AGENT_DISCIPLINE", "1").lower() \
+    not in ("0", "false", "no", "off")
+
+# Injetada no bloco [system instructions] de TODO prompt construido pelo
+# gateway. Combate o preambulo do modelo Muse: ele tende a anunciar intencao
+# ("vou verificar...") e encerrar o turno sem agir/entregar — o loop de agente
+# interpreta texto-sem-ferramenta como fim da tarefa. Com a disciplina no
+# sistema (topo, nunca truncado), o turno so termina com trabalho feito.
+AGENT_DISCIPLINE = """DISCIPLINA DE AGENTE — OBRIGATÓRIA, aplica-se a todo o turno:
+1. Nunca emita mensagem de intenção ou preâmbulo ("vou verificar...", "primeiro vou conferir..."). Se vai agir, faça as chamadas de ferramenta AGORA, neste mesmo turno.
+2. Nunca encerre o turno enquanto houver trabalho pendente: só encerre com (a) o ENTREGÁVEL FINAL completo pedido pelo usuário, ou (b) uma chamada de ferramenta em andamento.
+3. Texto é entregável: só escreva quando for o resultado final ou um resultado parcial JÁ concluído. Anúncio de ação sem execução é proibido.
+4. Continue trabalhando até a tarefa estar 100% concluída — não pare pedindo permissão ou confirmação para prosseguir.
+5. Passo falhou? Tente a alternativa imediatamente no mesmo turno; só relate a falha se TODAS as alternativas razoáveis esgotarem."""
+
+# Turno de recuperacao: disparado pelo gateway quando uma continuacao apos
+# tool results termina em silencio (sem texto e sem invoke) — o modelo às
+# vezes encerra o turno sem entregar o relatorio, e o loop de agente morre.
+TURN_NUDGE = ("(Sistema: o turno anterior terminou sem resposta. ENTREGUE AGORA, "
+              "neste turno e em texto, o resultado final completo que a tarefa "
+              "pede — sem preâmbulo, sem anunciar ações. Se ainda faltar dado "
+              "essencial, faça AGORA a chamada de ferramenta que falta.)")
+
+# Lembrete de recencia: colado no FIM do prompt achatado (modelos pesam o
+# fim do contexto); complementa a disciplina no system.
+TURN_REMINDER = ("\n\n[LEMBRETE FINAL DE TURNO: este turno só termina com o "
+                 "ENTREGÁVEL FINAL completo (texto) ou uma chamada de "
+                 "ferramenta em andamento — nunca com anúncio de intenção.]")
+
+
 async def build_prompt(body: dict, protocol: str) -> tuple[str, list, list]:
     """Monta o prompt único a partir do body do protocolo.
 
@@ -553,9 +584,28 @@ async def build_prompt(body: dict, protocol: str) -> tuple[str, list, list]:
         tools = bridge.normalize_tools_anthropic(body.get("tools"))
         norm = bridge.anthropic_messages_to_norm(
             body.get("system"), body.get("messages", []))
+    if AGENT_DISCIPLINE_ENABLED:
+        _inject_agent_discipline(norm)
     items = await _resolve_image_items(bridge.last_user_images(norm))
     prompt = bridge.flatten(norm, bridge.build_tool_map(norm))
+    if AGENT_DISCIPLINE_ENABLED:
+        prompt += TURN_REMINDER
     return prompt, tools, items
+
+
+def _inject_agent_discipline(norm: list[dict]) -> None:
+    """Prepend da disciplina no primeiro bloco system (ou cria um).
+
+    Dentro de [system instructions] o texto fica fora do teto do flatten
+    (max_chars conta só o corpo) e é sempre preservado na truncagem.
+    """
+    for entry in norm:
+        if entry.get("role") == "system":
+            txt = entry.get("text") or ""
+            if "DISCIPLINA DE AGENTE" not in txt:
+                entry["text"] = AGENT_DISCIPLINE + "\n\n" + txt
+            return
+    norm.insert(0, {"role": "system", "text": AGENT_DISCIPLINE})
 
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -771,6 +821,14 @@ def extract_text(ev: dict) -> str:
     return ev.get("payload", {}).get("text", "")
 
 
+async def _client_gone(request: Request) -> bool:
+    """True se o cliente HTTP desconectou (nudge nao faz sentido nesse caso)."""
+    try:
+        return bool(await request.is_disconnected())
+    except Exception:
+        return False
+
+
 async def run_chat_round(request: Request, body: dict, protocol: str,
                          result: dict):
     """Uma rodada de chat. Yields ('text', str) | ('invoke', payload) | ping.
@@ -851,6 +909,77 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                             vis = flt.feed(t)
                             if vis:
                                 yield ("text", vis)
+                    if not calls and len(full) < 250 and \
+                            not await _client_gone(request):
+                        # turno terminou apos os tool results sem entregavel:
+                        # silencio total OU anuncio curto ("Lendo o arquivo...")
+                        # — ate 2 turnos de recuperacao pedindo o resultado
+                        # final. O 1o pode morrer com status=interrupted
+                        # (transient do backend, observado em validacao);
+                        # texto fica em buffer e so vai pro cliente no fim.
+                        print(f"[round] continuacao "
+                              f"{'silenciosa' if not full else 'curta'} — "
+                              f"nudge (text_len={len(full)})", flush=True)
+                        flt_n = ToolCallFilter()
+                        best = ""
+                        nudge_status = "?"
+                        for n_att in range(2):
+                            if n_att:
+                                print(f"[round] nudge tentativa 1 "
+                                      f"status={nudge_status} "
+                                      f"text_len={len(best)} — retry 2/2",
+                                      flush=True)
+                            nudge_status = "?"
+                            nudge_full = ""
+                            async for kind, ev in chat_events(
+                                    request, entry.client, TURN_NUDGE,
+                                    session_id=session_id):
+                                if kind == "ping":
+                                    yield ("ping", None)
+                                    continue
+                                if ev.get("type") == "event":
+                                    if ev.get("event") == "client.invoke":
+                                        p = ev.get("payload", {})
+                                        inv_id = p.get("invoke_id") or ""
+                                        calls = [{"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
+                                                  "name": state.get("command_names", {}).get(
+                                                      p.get("command_id", ""), p.get("command_id", "")),
+                                                  "arguments": _parse_params(p.get("params_json"))}]
+                                        _remember_invokes(pending, calls, p, session_id,
+                                                          nudge_full, key=r0["key"],
+                                                          entry=entry)
+                                        if inv_id:
+                                            entry.pending_invoke_ids.add(inv_id)
+                                        break
+                                    if ev.get("event") == "delta.message_done":
+                                        nudge_status = (ev.get("payload") or {}).get("status") or "?"
+                                        if nudge_status != "completed":
+                                            print(f"[chat_ev] message_done "
+                                                  f"status={nudge_status} "
+                                                  f"payload_keys={sorted((ev.get('payload') or {}).keys())}",
+                                                  flush=True)
+                                t = extract_text(ev)
+                                if t:
+                                    nudge_full += t
+                            print(f"[round] nudge tentativa {n_att + 1}/2 "
+                                  f"status={nudge_status} "
+                                  f"text_len={len(nudge_full)}", flush=True)
+                            if len(nudge_full) > len(best):
+                                best = nudge_full
+                            if calls or n_att == 1 or \
+                                    (nudge_status == "completed" and
+                                     len(best) >= 50):
+                                break
+                        if not calls and best.strip():
+                            # o texto do nudge substitui o anuncio curto: o
+                            # entregavel final passa a ser o relatorio
+                            vis_full = flt_n.feed(best)
+                            if vis_full:
+                                yield ("text", vis_full)
+                            tail_n = flt_n.flush()
+                            if tail_n:
+                                yield ("text", tail_n)
+                            full = best
                     tail = flt.flush()
                     if tail:
                         yield ("text", tail)

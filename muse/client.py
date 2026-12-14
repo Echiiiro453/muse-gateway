@@ -739,9 +739,16 @@ class MuseClient:
                                     continue  # evento de outra sessao
                                 if name == "delta.text_append" and p.get("text"):
                                     got_text = True
-                                yield ev
                                 if name == "delta.message_done":
                                     st = p.get("status")
+                                    if st in ("completed", "failed",
+                                              "interrupted"):
+                                        # outcome ANTES de qualquer yield —
+                                        # mesmo racional do continue_turn:
+                                        # evita _cancel_chat espurio no
+                                        # finally quando o consumidor encerra
+                                        # no message_done
+                                        outcome = "done"
                                     if not got_text:
                                         txt = _transcript_text(ev)
                                         if txt:
@@ -750,9 +757,10 @@ class MuseClient:
                                                    "event": "delta.text_append",
                                                    "payload": {"session_id": session_id,
                                                                "text": txt}}
-                                    if st in ("completed", "failed", "interrupted"):
-                                        outcome = "done"
-                                        break
+                                yield ev
+                                if name == "delta.message_done" and \
+                                        outcome == "done":
+                                    break
                     if not reconnect:
                         return
                 finally:
@@ -861,6 +869,12 @@ class MuseClient:
                                      and tr_text.strip() != pre_text.strip())
                             if not final and st not in ("failed", "interrupted"):
                                 continue  # done da msg do tool-call
+                            # outcome ANTES de qualquer yield: o consumidor
+                            # pode encerrar no proximo yield — se outcome
+                            # ficasse vazio, o finally agendaria um
+                            # _cancel_chat espurio que mataria o proximo
+                            # turno na mesma sessao (status=interrupted)
+                            outcome = "done"
                             if not got_text and tr_text:
                                 got_text = True
                                 yield {"type": "event",
@@ -868,7 +882,6 @@ class MuseClient:
                                        "payload": {"session_id": session_id,
                                                    "text": tr_text}}
                             yield ev
-                            outcome = "done"
                             break
                         yield ev
                 if outcome == "timeout" and not got_text and last_done_text:

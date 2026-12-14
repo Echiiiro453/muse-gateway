@@ -169,9 +169,12 @@ claude
 | `MUSE_MAX_CONNS` | `6` | Maximo de conexoes simultaneas no pool |
 | `MUSE_DEVICE_NAME` | `muse-gateway` | Nome de exibicao do device nas configuracoes do Muse |
 | `MUSE_IDLE_CLOSE` | `300` | Segundos antes de fechar conexoes idle do pool (o node fica offline quando sem uso) |
+| `MUSE_AGENT_DISCIPLINE` | `1` | Injeta bloco de disciplina de agente no system de todo prompt (impede turnos de preambulo sem acao; use `0` para desativar) |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
-estatisticas do pool.
+estatisticas do pool. `GET /debug/tasks` (mesma API key) despeja as stacks
+das tasks asyncio suspensas e o estado de cada entrada do pool — use para
+diagnosticar handlers travados.
 
 ## Tool-calling nativo
 
