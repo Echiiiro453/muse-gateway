@@ -7,6 +7,8 @@ uses.
 
 Language: **English** | [Portugues (BR)](README.pt-BR.md)
 
+![muse-gateway demo: health check, streaming chat and a native tool call captured end-to-end](docs/demo.gif)
+
 ![CI](https://github.com/Echiiiro453/muse-gateway/actions/workflows/ci.yml/badge.svg)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
