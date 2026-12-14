@@ -47,7 +47,10 @@ def enc_msg_field(field: int, data: bytes) -> bytes:
 def _read_varint(data: bytes, i: int) -> tuple[int, int]:
     v = 0
     shift = 0
+    n = len(data)
     while True:
+        if i >= n or shift >= 70:
+            raise ValueError("varint invalido")
         b = data[i]
         i += 1
         v |= (b & 0x7F) << shift
@@ -67,16 +70,20 @@ def parse_fields(data: bytes) -> dict[int, list]:
         fnum, wt = tag >> 3, tag & 7
         if wt == 0:
             v, i = _read_varint(data, i)
-            if v >= 1 << 63:  # int64 com sinal
-                v -= 1 << 64
         elif wt == 2:
             ln, i = _read_varint(data, i)
+            if i + ln > n:
+                raise ValueError("campo truncado")
             v = data[i:i + ln]
             i += ln
         elif wt == 5:
+            if i + 4 > n:
+                raise ValueError("campo truncado")
             v = data[i:i + 4]
             i += 4
         elif wt == 1:
+            if i + 8 > n:
+                raise ValueError("campo truncado")
             v = data[i:i + 8]
             i += 8
         else:
@@ -118,8 +125,11 @@ def encode_transport_frame(chunk_id: int, chunk_index: int,
 
 def decode_transport_frame(data: bytes) -> dict:
     f = parse_fields(data)
+    chunk_id = f.get(1, [0])[0]
+    if chunk_id >= 1 << 63:
+        chunk_id -= 1 << 64
     return {
-        "chunk_id": f.get(1, [0])[0],
+        "chunk_id": chunk_id,
         "chunk_index": f.get(2, [0])[0],
         "total_chunks": f.get(3, [1])[0],
         "payload": f.get(4, [b""])[0],
@@ -136,12 +146,14 @@ def encode_header(key: str, value: str) -> bytes:
 
 def encode_application_request(verb: str, path: str, headers: list[tuple[str, str]],
                                body: bytes, end_body: bool) -> bytes:
-    out = enc_str_field(1, verb) + enc_str_field(2, path)
+    out = bytearray()
+    out.extend(enc_str_field(1, verb))
+    out.extend(enc_str_field(2, path))
     for k, v in headers:
-        out += enc_msg_field(3, encode_header(k, v))
-    out += enc_bytes_field(4, body)
-    out += enc_bool_field(5, end_body)
-    return out
+        out.extend(enc_msg_field(3, encode_header(k, v)))
+    out.extend(enc_bytes_field(4, body))
+    out.extend(enc_bool_field(5, end_body))
+    return bytes(out)
 
 
 def encode_service_frame(stream_id: int, request: bytes | None = None,

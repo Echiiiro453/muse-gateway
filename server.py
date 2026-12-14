@@ -53,6 +53,7 @@ class GatewayGuard:
     """
 
     ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+    MAX_BODY_BYTES = 64 * 1024 * 1024
 
     def __init__(self, app, state: dict):
         self.app = app
@@ -86,11 +87,24 @@ class GatewayGuard:
                 await self._deny(send, 401, "api key invalida ou ausente")
                 return
 
+        # 3. Limite de tamanho do body (Content-Length > 64MB -> 413)
+        cl = headers.get("content-length")
+        if cl:
+            try:
+                if int(cl.strip()) > self.MAX_BODY_BYTES:
+                    await self._deny(send, 413,
+                                     "payload excede limite de 64MB",
+                                     etype="request_too_large")
+                    return
+            except ValueError:
+                pass
+
         await self.app(scope, receive, send)
 
     @staticmethod
-    async def _deny(send, code: int, msg: str) -> None:
-        body = json.dumps({"error": {"message": msg, "type": "auth_error",
+    async def _deny(send, code: int, msg: str,
+                    etype: str = "auth_error") -> None:
+        body = json.dumps({"error": {"message": msg, "type": etype,
                                      "code": code}}).encode()
         await send({"type": "http.response.start", "status": code,
                     "headers": [(b"content-type", b"application/json"),
@@ -98,8 +112,35 @@ class GatewayGuard:
         await send({"type": "http.response.body", "body": body})
 
 
-app = FastAPI(title="muse-gateway", version="0.4.1",
-              docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if "sessions" not in state:
+        state["sessions"] = _load_sessions()
+    if "pool" not in state:
+        state["pool"] = ConnPool(
+            state["cookies_file"],
+            max_conns=int(os.environ.get("MUSE_MAX_CONNS", "6")))
+    state["pool"].start_idle_sweeper()
+    print(f"[startup] mode={state.get('session')} "
+          f"max_conns={state['pool'].max_conns} "
+          f"idle_close={os.environ.get('MUSE_IDLE_CLOSE', '300')}s "
+          f"cached_sessions={len(state['sessions'])}", flush=True)
+    try:
+        yield
+    finally:
+        pool = state.get("pool")
+        if pool is not None:
+            await pool.close_all()
+        if _HTTP_SESSION is not None:
+            try:
+                _HTTP_SESSION.close()
+            except Exception:
+                pass
+
+
+app = FastAPI(title="muse-gateway", version="0.5.0",
+              docs_url=None, redoc_url=None, openapi_url=None,
+              lifespan=lifespan)
 app.add_middleware(GatewayGuard, state=state)
 
 MARKER = "toolcall:"
@@ -149,7 +190,9 @@ class ToolCallFilter:
 def estimate_tokens(text: str) -> int:
     if not text:
         return 0
-    non_space = sum(1 for c in text if not c.isspace())
+    ws = (text.count(" ") + text.count("\n")
+          + text.count("\t") + text.count("\r"))
+    non_space = len(text) - ws
     return max(1, (non_space + 3) // 4)
 
 
@@ -293,14 +336,18 @@ class ConnPool:
     conexao dedicada por conversa.
     """
 
+    SATURATED_WAIT_S = 10.0
+
     def __init__(self, cookies_file: str, max_conns: int = 6):
         self.cookies_file = cookies_file
         self.max_conns = max_conns
         self.nodes: list[str] = _load_node_ids(max_conns)
         self.entries: dict[str, PoolEntry] = {}
         self.lock = asyncio.Lock()          # so mutacoes do dict (rapidas)
+        self._slot_cond = asyncio.Condition(self.lock)
         self._init_locks: dict[str, asyncio.Lock] = {}
         self._free_slots: list[int] = list(range(len(self.nodes)))
+        self._sweeper: asyncio.Task | None = None
 
     def stats(self) -> dict:
         return {"entries": len(self.entries), "max_conns": self.max_conns,
@@ -318,36 +365,41 @@ class ConnPool:
         ilock = self._init_locks.setdefault(key, asyncio.Lock())
         async with ilock:
             victim: PoolEntry | None = None
-            async with self.lock:
-                e = self.entries.get(key)
-                if e is not None:
-                    e.in_flight += 1
-                    e.last_used = time.monotonic()
-                    return e
-                slot: int | None = None
-                if needs_node:
+            slot: int | None = None
+            deadline = time.monotonic() + self.SATURATED_WAIT_S
+            async with self._slot_cond:
+                while True:
+                    e = self.entries.get(key)
+                    if e is not None:
+                        e.in_flight += 1
+                        e.last_used = time.monotonic()
+                        return e
+                    if not needs_node:
+                        break
                     if self._free_slots:
                         slot = self._free_slots.pop(0)
-                    else:
-                        # eviction LRU: entrada idle (sem turno/invoke ativo)
-                        for cand in self.entries.values():
-                            if (cand.sticky or cand.in_flight
-                                    or cand.pending_invoke_ids):
-                                continue
-                            victim = cand
-                            break
-                        if victim is None:
-                            raise MuseError(
-                                "pool de conexoes saturado (todos os turnos "
-                                "ativos) — aumente MUSE_MAX_CONNS")
+                        break
+                    # eviction LRU de verdade: menor last_used entre idle
+                    idle_cands = [
+                        cand for cand in self.entries.values()
+                        if not (cand.sticky or cand.in_flight
+                                or cand.pending_invoke_ids)
+                    ]
+                    if idle_cands:
+                        victim = min(idle_cands, key=lambda c: c.last_used)
                         del self.entries[victim.key]
                         slot = victim.slot
-                e = PoolEntry(key, MuseClient(self.cookies_file),
-                              self.nodes[slot] if slot is not None else None,
-                              slot, sticky=key in ("__control__", "__fixed__"))
-                self.entries[key] = e
-                e.in_flight = 1
-                e.last_used = time.monotonic()
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise MuseError(
+                            "pool de conexoes saturado (todos os turnos "
+                            "ativos) — aumente MUSE_MAX_CONNS")
+                    try:
+                        await asyncio.wait_for(
+                            self._slot_cond.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        continue
             if victim is not None:
                 try:
                     await victim.client.close()
@@ -355,19 +407,34 @@ class ConnPool:
                     pass
                 print(f"[pool] evicted {victim.key[:20]} "
                       f"(slot {victim.slot})", flush=True)
+            e = PoolEntry(key, MuseClient(self.cookies_file),
+                          self.nodes[slot] if slot is not None else None,
+                          slot, sticky=key in ("__control__", "__fixed__"))
             try:
                 await e.client.connect()
             except Exception:
-                await self._drop(e)
+                async with self._slot_cond:
+                    if slot is not None and slot not in self._free_slots:
+                        self._free_slots.append(slot)
+                    self._slot_cond.notify_all()
+                try:
+                    await e.client.close()
+                except Exception:
+                    pass
                 raise
+            async with self.lock:
+                e.in_flight = 1
+                e.last_used = time.monotonic()
+                self.entries[key] = e
             return e
 
     async def _drop(self, e: PoolEntry) -> None:
-        async with self.lock:
+        async with self._slot_cond:
             if self.entries.get(e.key) is e:
                 del self.entries[e.key]
             if e.slot is not None and e.slot not in self._free_slots:
                 self._free_slots.append(e.slot)
+            self._slot_cond.notify_all()
         try:
             await e.client.close()
         except Exception:
@@ -379,8 +446,11 @@ class ConnPool:
         try:
             yield e
         finally:
-            e.in_flight = max(0, e.in_flight - 1)
-            e.last_used = time.monotonic()
+            async with self._slot_cond:
+                e.in_flight = max(0, e.in_flight - 1)
+                e.last_used = time.monotonic()
+                if e.in_flight == 0 and not e.pending_invoke_ids:
+                    self._slot_cond.notify_all()
 
     def start_idle_sweeper(self) -> None:
         """Fecha conexoes idle apos MUSE_IDLE_CLOSE segundos (default 300).
@@ -407,7 +477,7 @@ class ConnPool:
             return
         now = time.monotonic()
         victims: list[PoolEntry] = []
-        async with self.lock:
+        async with self._slot_cond:
             for key, e in list(self.entries.items()):
                 if (e.in_flight == 0 and not e.pending_invoke_ids
                         and now - e.last_used > ttl):
@@ -415,6 +485,8 @@ class ConnPool:
                     if e.slot is not None and e.slot not in self._free_slots:
                         self._free_slots.append(e.slot)
                     victims.append(e)
+            if victims:
+                self._slot_cond.notify_all()
         for e in victims:
             try:
                 await e.client.close()
@@ -422,6 +494,23 @@ class ConnPool:
                 pass
             print(f"[pool] idle close {e.key[:20]} (slot {e.slot})",
                   flush=True)
+
+    async def close_all(self) -> None:
+        sweeper = self._sweeper
+        self._sweeper = None
+        if sweeper is not None:
+            sweeper.cancel()
+            await asyncio.gather(sweeper, return_exceptions=True)
+        async with self._slot_cond:
+            entries = list(self.entries.values())
+            self.entries.clear()
+            self._free_slots = list(range(len(self.nodes)))
+            self._slot_cond.notify_all()
+        for e in entries:
+            try:
+                await e.client.close()
+            except Exception:
+                pass
 
 
 def _purge_expired_invokes(pending: dict) -> None:
@@ -469,39 +558,74 @@ async def build_prompt(body: dict, protocol: str) -> tuple[str, list, list]:
     return prompt, tools, items
 
 
-def _fetch_image(url: str) -> tuple[bytes, str]:
-    import requests
-    r = requests.get(url, timeout=25, allow_redirects=True)
-    r.raise_for_status()
-    mime = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
-    return r.content, mime
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_HTTP_SESSION = None
+
+
+def _get_http_session():
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        import requests
+        _HTTP_SESSION = requests.Session()
+    return _HTTP_SESSION
+
+
+def _fetch_image(url: str) -> tuple[bytes, str] | None:
+    sess = _get_http_session()
+    with sess.get(url, timeout=25, allow_redirects=True, stream=True) as r:
+        r.raise_for_status()
+        cl = r.headers.get("content-length")
+        if cl:
+            try:
+                if int(cl.strip()) > MAX_IMAGE_BYTES:
+                    return None
+            except ValueError:
+                pass
+        mime = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in r.iter_content(chunk_size=1024 * 1024):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_IMAGE_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks), mime
 
 
 async def _resolve_image_items(items: list[dict]) -> list[dict]:
-    """Resolve items '_url' (download) e valida limite inline (~10 MB)."""
-    out: list[dict] = []
-    for it in items or []:
+    """Resolve items '_url' (download paralelo) e valida limite inline (~10 MB)."""
+    if not items:
+        return []
+    sem = asyncio.Semaphore(4)
+
+    async def _one(it: dict) -> dict | None:
         url = it.get("_url")
         try:
             if url:
-                data, mime = await asyncio.to_thread(_fetch_image, url)
-                if len(data) > 10 * 1024 * 1024:
-                    print(f"[vision] imagem remota > 10MB, ignorada", flush=True)
-                    continue
+                async with sem:
+                    fetched = await asyncio.to_thread(_fetch_image, url)
+                if fetched is None:
+                    print("[vision] imagem remota > 10MB, ignorada", flush=True)
+                    return None
+                data, mime = fetched
                 item = {"type": "image", "mime_type": mime,
                         "data_base64": base64.b64encode(data).decode(),
                         "filename": it.get("filename") or "image_url"}
             else:
                 b64 = it.get("data_base64") or ""
                 if len(b64) > 14 * 1024 * 1024:  # ~10MB decodificado
-                    print(f"[vision] imagem inline > 10MB, ignorada", flush=True)
-                    continue
+                    print("[vision] imagem inline > 10MB, ignorada", flush=True)
+                    return None
                 item = it
-            if item.get("data_base64"):
-                out.append(item)
+            return item if item.get("data_base64") else None
         except Exception as e:
             print(f"[vision] download de imagem falhou: {e!r}", flush=True)
-    return out
+            return None
+
+    resolved = await asyncio.gather(*(_one(it) for it in items))
+    return [it for it in resolved if it is not None]
 
 
 async def ensure_tools_registered(entry: PoolEntry, tools: list[dict]) -> dict:
@@ -522,7 +646,9 @@ async def ensure_tools_registered(entry: PoolEntry, tools: list[dict]) -> dict:
         if client._reg_gen != client._gen or client._reg_commands != wanted:
             if entry.node_id is None:
                 raise MuseError("entry sem node_id nao registra device_commands")
-            reg = await client.register_device_commands(
+            # impl SEM lock interno: o _reg_lock ja esta seguro aqui
+            # (asyncio.Lock nao e reentrante — deadlock se re-adquirir)
+            reg = await client._register_device_commands_impl(
                 wanted, node_id=entry.node_id, display_name=display_name)
             client._reg_gen = client._gen
             client._reg_commands = wanted
@@ -541,6 +667,25 @@ def extract_tool_results(body: dict, protocol: str) -> list[dict]:
 
 
 # ---------------- eventos do chat com keep-alive ----------------
+
+def _short_payload(p) -> str:
+    if not isinstance(p, dict):
+        return str(p)[:120]
+    parts: list[str] = []
+    for k in ("invoke_id", "command_id", "tool_name", "name", "status", "error"):
+        v = p.get(k)
+        if v is not None:
+            parts.append(f"{k}={str(v)[:60]}")
+    text = p.get("text")
+    if isinstance(text, str):
+        parts.append(f"text_len={len(text)}")
+    params = p.get("params_json")
+    if isinstance(params, str):
+        parts.append(f"params_len={len(params)}")
+    if parts:
+        return " ".join(parts)[:120]
+    return f"keys={list(p.keys())[:8]}"[:120]
+
 
 async def chat_events(request: Request, client: MuseClient, prompt: str,
                       idle: float = 15.0, listen_only: bool = False,
@@ -566,9 +711,12 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
         agen = client.chat(session_id, prompt, items=items)
     last = time.monotonic()
     nxt = asyncio.ensure_future(agen.__anext__())
+    completed = False
+    disconnected = False
     try:
         while True:
             if await request.is_disconnected():
+                disconnected = True
                 return
             # asyncio.wait NAO cancela a task no timeout (wait_for cancelaria
             # o __anext__ e mataria o generator no meio do subscribe/envio)
@@ -581,6 +729,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
             try:
                 ev = nxt.result()
             except StopAsyncIteration:
+                completed = True
                 return
             last = time.monotonic()
             if ev.get("type") == "event":
@@ -588,15 +737,28 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 if name in ("client.invoke", "delta.message_done",
                             "delta.tool_start", "delta.tool_done"):
                     print(f"[chat_ev] {name} session={session_id[:8]} "
-                          f"{json.dumps(ev.get('payload', {}), ensure_ascii=True)[:200]}",
+                          f"{_short_payload(ev.get('payload', {}))}",
                           flush=True)
+                if name in ("delta.message_done", "client.invoke"):
+                    completed = True
             yield ("event", ev)
-            if ev.get("type") == "event":
-                if ev.get("event") in ("delta.message_done", "client.invoke"):
-                    return
+            if completed:
+                return
             nxt = asyncio.ensure_future(agen.__anext__())
+    except (asyncio.CancelledError, GeneratorExit):
+        disconnected = True
+        raise
     finally:
+        if disconnected and not completed and session_id:
+            print(f"[round] cliente desconectou — cancelando turno "
+                  f"session={session_id[:8]}", flush=True)
+            try:
+                asyncio.get_running_loop().create_task(
+                    client._cancel_chat(session_id))
+            except Exception:
+                pass
         nxt.cancel()
+        await asyncio.gather(nxt, return_exceptions=True)
         try:
             await agen.aclose()
         except Exception:
@@ -673,13 +835,15 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                         if ev.get("type") == "event" and \
                                 ev.get("event") == "client.invoke":
                             p = ev.get("payload", {})
-                            calls = [{"id": p.get("invoke_id") or f"call_{uuid.uuid4().hex[:24]}",
+                            inv_id = p.get("invoke_id") or ""
+                            calls = [{"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
                                       "name": state.get("command_names", {}).get(
                                           p.get("command_id", ""), p.get("command_id", "")),
                                       "arguments": _parse_params(p.get("params_json"))}]
                             _remember_invokes(pending, calls, p, session_id,
                                               full, key=r0["key"], entry=entry)
-                            entry.pending_invoke_ids.add(p.get("invoke_id", ""))
+                            if inv_id:
+                                entry.pending_invoke_ids.add(inv_id)
                             break
                         t = extract_text(ev)
                         if t:
@@ -732,35 +896,44 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                   flush=True)
         else:
             print("[round] request SEM tools!", flush=True)
-        flt = ToolCallFilter()
         full = ""
         try:
-            async for kind, ev in chat_events(request, client, prompt,
-                                              session_id=session_id,
-                                              items=items):
-                if kind == "ping":
-                    yield ("ping", None)
-                    continue
-                if ev.get("type") == "event" and \
-                        ev.get("event") == "client.invoke":
-                    p = ev.get("payload", {})
-                    calls = [{"id": p.get("invoke_id") or f"call_{uuid.uuid4().hex[:24]}",
-                              "name": state.get("command_names", {}).get(
-                                  p.get("command_id", ""), p.get("command_id", "")),
-                              "arguments": _parse_params(p.get("params_json"))}]
-                    _remember_invokes(pending, calls, p, session_id, full,
-                                      key=pool_key, entry=entry)
-                    entry.pending_invoke_ids.add(p.get("invoke_id", ""))
+            for attempt in range(2):
+                flt = ToolCallFilter()
+                full = ""
+                calls = None
+                async for kind, ev in chat_events(request, client, prompt,
+                                                  session_id=session_id,
+                                                  items=items):
+                    if kind == "ping":
+                        yield ("ping", None)
+                        continue
+                    if ev.get("type") == "event" and \
+                            ev.get("event") == "client.invoke":
+                        p = ev.get("payload", {})
+                        inv_id = p.get("invoke_id") or ""
+                        calls = [{"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
+                                  "name": state.get("command_names", {}).get(
+                                      p.get("command_id", ""), p.get("command_id", "")),
+                                  "arguments": _parse_params(p.get("params_json"))}]
+                        _remember_invokes(pending, calls, p, session_id, full,
+                                          key=pool_key, entry=entry)
+                        if inv_id:
+                            entry.pending_invoke_ids.add(inv_id)
+                        break
+                    t = extract_text(ev)
+                    if t:
+                        full += t
+                        vis = flt.feed(t)
+                        if vis:
+                            yield ("text", vis)
+                tail = flt.flush()
+                if tail:
+                    yield ("text", tail)
+                if full or calls or attempt == 1 or await request.is_disconnected():
                     break
-                t = extract_text(ev)
-                if t:
-                    full += t
-                    vis = flt.feed(t)
-                    if vis:
-                        yield ("text", vis)
-            tail = flt.flush()
-            if tail:
-                yield ("text", tail)
+                print(f"[round] resposta vazia — retry 1/1 "
+                      f"session={session_id[:8]}", flush=True)
         finally:
             result["text"] = full
             result["calls"] = calls
@@ -835,14 +1008,22 @@ async def oa_chat(request: Request):
         try:
             first = await gen.__anext__()
         except StopAsyncIteration:
+            await gen.aclose()
             return _oa_err(502, "resposta vazia do Muse", "api_error")
         except MuseError as e:
+            await gen.aclose()
             return _oa_err(502, str(e), "api_error")
+        except Exception:
+            await gen.aclose()
+            raise
 
         async def chain():
-            yield first
-            async for x in gen:
-                yield x
+            try:
+                yield first
+                async for x in gen:
+                    yield x
+            finally:
+                await gen.aclose()
 
         return StreamingResponse(chain(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
@@ -856,6 +1037,8 @@ async def oa_chat(request: Request):
             pass
     except MuseError as e:
         return _oa_err(502, str(e), "api_error")
+    finally:
+        await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
     if not text and not calls:
         return _oa_err(502, "resposta vazia do Muse", "api_error")
@@ -897,11 +1080,13 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
                 yield _sse(_oa_chunk(cid, model, {"content": val}))
             elif kind == "ping":
                 yield ": ping\n\n"
-        if first:
-            yield _sse(_oa_chunk(cid, model, {"role": "assistant", "content": ""}))
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
+    if first:
+        if not text and not calls:
+            return
+        yield _sse(_oa_chunk(cid, model, {"role": "assistant", "content": ""}))
 
     if calls:
         for i, c in enumerate(calls):
@@ -957,14 +1142,22 @@ async def anthropic_messages(request: Request):
         try:
             first = await gen.__anext__()
         except StopAsyncIteration:
+            await gen.aclose()
             return _anth_err(502, "resposta vazia do Muse")
         except MuseError as e:
+            await gen.aclose()
             return _anth_err(502, str(e))
+        except Exception:
+            await gen.aclose()
+            raise
 
         async def chain():
-            yield first
-            async for x in gen:
-                yield x
+            try:
+                yield first
+                async for x in gen:
+                    yield x
+            finally:
+                await gen.aclose()
         return StreamingResponse(chain(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
@@ -978,7 +1171,7 @@ async def anthropic_messages(request: Request):
     except MuseError as e:
         return _anth_err(502, str(e))
     finally:
-        pass
+        await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
 
     content: list = []
@@ -1002,13 +1195,13 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
     def ev(name: str, payload: dict) -> str:
         return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-    # message_start é o primeiro output (deferred commit)
-    yield ev("message_start", {"type": "message_start", "message": {
-        "id": mid, "type": "message", "role": "assistant", "model": model,
-        "content": [], "stop_reason": None, "stop_sequence": None,
-        "usage": {"input_tokens": 0, "output_tokens": 1}}})
-    yield ev("ping", {"type": "ping"})
+    def _msg_start() -> str:
+        return ev("message_start", {"type": "message_start", "message": {
+            "id": mid, "type": "message", "role": "assistant", "model": model,
+            "content": [], "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 1}}})
 
+    started = False
     block_open = False
     result: dict = {}
     agen = run_chat_round(request, body, "anthropic", result)
@@ -1018,6 +1211,9 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
                 item = await agen.__anext__()
             except StopAsyncIteration:
                 break
+            if not started:
+                started = True
+                yield _msg_start()
             kind, val = item
             if kind == "text":
                 if not block_open:
@@ -1033,6 +1229,10 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
+    if not started:
+        if not text and not calls:
+            return
+        yield _msg_start()
 
     if block_open:
         yield ev("content_block_stop", {"type": "content_block_stop", "index": 0})
@@ -1061,31 +1261,51 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
     yield ev("message_stop", {"type": "message_stop"})
 
 
+def _collect_text_blocks(content, parts: list[str]) -> None:
+    if isinstance(content, str):
+        if content:
+            parts.append(content)
+    elif isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, str):
+                if blk:
+                    parts.append(blk)
+            elif isinstance(blk, dict):
+                btype = blk.get("type")
+                if btype == "image":
+                    continue
+                if btype == "text" and isinstance(blk.get("text"), str):
+                    parts.append(blk["text"])
+                elif btype == "thinking" and isinstance(blk.get("thinking"), str):
+                    parts.append(blk["thinking"])
+                elif btype == "tool_use":
+                    name = blk.get("name")
+                    if isinstance(name, str):
+                        parts.append(name)
+                    inp = blk.get("input")
+                    if inp is not None:
+                        parts.append(json.dumps(inp, ensure_ascii=False))
+                elif btype == "tool_result":
+                    _collect_text_blocks(blk.get("content"), parts)
+                elif isinstance(blk.get("text"), str):
+                    parts.append(blk["text"])
+
+
 @app.post("/v1/messages/count_tokens")
 async def count_tokens(request: Request):
     try:
         body = await request.json()
     except Exception:
         return _anth_err(400, "invalid JSON", "invalid_request_error")
-    prompt, _, _ = await build_prompt(body, "anthropic")
-    return {"input_tokens": estimate_tokens(prompt)}
+    parts: list[str] = []
+    _collect_text_blocks(body.get("system"), parts)
+    for msg in body.get("messages") or []:
+        if isinstance(msg, dict):
+            _collect_text_blocks(msg.get("content"), parts)
+    return {"input_tokens": estimate_tokens("\n".join(parts))}
 
 
 # ---------------- infra ----------------
-
-@app.on_event("startup")
-async def startup() -> None:
-    if "sessions" not in state:
-        state["sessions"] = _load_sessions()
-    if "pool" not in state:
-        state["pool"] = ConnPool(
-            state["cookies_file"],
-            max_conns=int(os.environ.get("MUSE_MAX_CONNS", "6")))
-    state["pool"].start_idle_sweeper()
-    print(f"[startup] mode={state.get('session')} "
-          f"max_conns={state['pool'].max_conns} "
-          f"idle_close={os.environ.get('MUSE_IDLE_CLOSE', '300')}s "
-          f"cached_sessions={len(state['sessions'])}", flush=True)
 
 
 @app.get("/healthz")
@@ -1098,11 +1318,99 @@ async def healthz():
             client = entry.client
             status, body = await client.request("GET", "/identity", timeout=15)
             return {"ok": status == 200, "vm_id": client._vm_id,
-                    "noise": client.ws is not None, "version": "0.4.1",
+                    "noise": client.ws is not None, "version": "0.5.0",
                     "pool": pool.stats()}
     except Exception as e:
-        return {"ok": False, "error": str(e), "version": "0.4.1",
+        return {"ok": False, "error": str(e), "version": "0.5.0",
                 "pool": pool.stats()}
+
+
+@app.get("/debug/tasks")
+async def debug_tasks():
+    """Diagnostico: stacks das tasks asyncio suspensas + estado por entry.
+
+    Protegido pelo GatewayGuard (mesma API key do gateway). Uso: travamentos
+    de handler — mostra exatamente onde cada task esta esperando.
+    """
+    import asyncio
+    import traceback
+    pool: ConnPool = state["pool"]
+    entries = []
+    async with pool._slot_cond:
+        for key, e in pool.entries.items():
+            ws = e.client.ws
+            entries.append({
+                "key": key[:24], "slot": e.slot, "in_flight": e.in_flight,
+                "pending": len(e.pending_invoke_ids),
+                "closed": e.client._closed,
+                "ws_alive": __import__("muse.client", fromlist=["_ws_alive"])._ws_alive(ws) if ws else False,
+            })
+    tasks_out = []
+    cur = asyncio.current_task()
+
+    def _walk(c, maxdepth=60):
+        frames = []
+        last_frame = None
+        for _ in range(maxdepth):
+            if c is None:
+                break
+            ag_frame = getattr(c, "ag_frame", None)
+            if ag_frame is not None:
+                frames.append(f"  [agen] {ag_frame.f_code.co_filename}:"
+                              f"{ag_frame.f_lineno} {ag_frame.f_code.co_name}")
+                last_frame = ag_frame
+                c = getattr(c, "ag_coro", None)
+                continue
+            ag_coro = getattr(c, "ag_coro", None)
+            if ag_coro is not None and not hasattr(c, "cr_frame"):
+                c = ag_coro
+                continue
+            f = getattr(c, "cr_frame", None)
+            if f is not None:
+                frames.append(f"  {f.f_code.co_filename}:{f.f_lineno} "
+                              f"{f.f_code.co_name}")
+                last_frame = f
+                c = getattr(c, "cr_await", None)
+                continue
+            frames.append(f"  <nó não-coroutine: {type(c).__name__}>")
+            break
+        return frames, last_frame
+
+    def _scan_locals(f, depth=0):
+        """Abre async generators nos locals da frame (1-2 niveis)."""
+        extra = []
+        if f is None or depth > 2:
+            return extra
+        try:
+            items = list(f.f_locals.items())
+        except Exception:
+            return extra
+        for name, val in items:
+            agf = getattr(val, "ag_frame", None)
+            if agf is not None:
+                extra.append(f"  [local {name} → agen] "
+                             f"{agf.f_code.co_filename}:{agf.f_lineno} "
+                             f"{agf.f_code.co_name}")
+                agc = getattr(val, "ag_coro", None)
+                if agc is not None:
+                    sub, subf = _walk(agc, 60)
+                    extra.extend(sub)
+                    extra.extend(_scan_locals(subf, depth + 1))
+        return extra
+
+    for t in asyncio.all_tasks():
+        if t.done() or t is cur:
+            continue
+        coro = t.get_coro()
+        name = getattr(coro, "__qualname__", None) or str(coro)
+        try:
+            frames, last = _walk(coro)
+            frames.extend(_scan_locals(last))
+        except Exception as e:
+            frames = [f"  <erro ao caminhar: {e!r}>"]
+        tasks_out.append({"task": name[:100], "stack": "\n".join(frames)})
+    return {"entries": entries, "n_tasks": len(tasks_out),
+            "tasks": tasks_out[:40], "version": "0.5.0"}
 
 
 def main() -> None:

@@ -76,6 +76,23 @@ def _transcript_text(ev: dict) -> str:
     return "".join(parts)
 
 
+def _ws_alive(ws) -> bool:
+    if ws is None:
+        return False
+    state = getattr(ws, "state", None)
+    if state is not None:
+        name = getattr(state, "name", None) or str(state)
+        return name in ("OPEN", "State.OPEN", "1")
+    return bool(getattr(ws, "open", False)) and getattr(ws, "close_code", None) is None
+
+
+def _ndjson_lines(leftovers: dict, stream_id: int, body: bytes) -> list[str]:
+    data = leftovers.pop(stream_id, b"") + body
+    parts = data.split(b"\n")
+    leftovers[stream_id] = parts[-1]
+    return [p.decode("utf-8", "replace") for p in parts[:-1]]
+
+
 class _Waiter:
     def __init__(self, pred):
         self.pred = pred
@@ -112,12 +129,17 @@ class MuseClient:
         self._session_chat_stream: dict[str, int] = {}
         self._global_sub_stream: int | None = None
         self._primary_session_id: str | None = None
-        self._routed_invokes: set[str] = set()
+        self._routed_invokes: dict[str, None] = {}
+        self._gen = 0
+        self._global_subscribed = False
+        self._known_sessions: set[str] = set()
+        self._restoring = False
         # registro de device_commands por conexao (pool: 1 conversa por conn)
         self._reg_lock = asyncio.Lock()
         self._reg_gen = -1
         self._reg_commands: dict | None = None
         self._last_reg_args: tuple | None = None
+        self._reg_inflight = False
         self._cookies_mtime: int = 0
         self._heartbeat_task: asyncio.Task | None = None
         self._reader_task: asyncio.Task | None = None
@@ -210,7 +232,17 @@ class MuseClient:
             raise MuseError("client fechado")
         async with self._lock:
             if self.ws is not None:
-                return
+                if _ws_alive(self.ws):
+                    return
+                # zumbi: limpa inline (ja estamos sob _lock)
+                dead, self.ws, self.transport = self.ws, None, None
+                if self._reader_task and self._reader_task is not asyncio.current_task():
+                    self._reader_task.cancel()
+                self._reader_task = None
+                try:
+                    await dead.close()
+                except Exception:
+                    pass
             if force_new_token or not self._token_valid():
                 self._token, self._notary = await asyncio.to_thread(self._fresh_token)
                 self._token_at = time.time()
@@ -246,6 +278,7 @@ class MuseClient:
                 raise MuseError(f"handshake falhou: {e}")
             self.ws = ws
             self.transport = NoiseTransport(tx, rx)
+            self._known_sessions.update(self._subscribed)
             self._subscribed.clear()
             self._stream_to_session.clear()
             self._session_chat_stream.clear()
@@ -270,22 +303,59 @@ class MuseClient:
         self.ws = None
         self.transport = None
 
-    async def _disconnect(self) -> None:
+    async def _disconnect(self, gen: int | None = None) -> bool:
+        if gen is not None and gen != self._gen:
+            return False
         async with self._lock:
+            if gen is not None and gen != self._gen:
+                return False
             if self._reader_task:
-                self._reader_task.cancel()
+                if self._reader_task is not asyncio.current_task():
+                    self._reader_task.cancel()
                 self._reader_task = None
             if self.ws:
+                ws, self.ws, self.transport = self.ws, None, None
                 try:
-                    await self.ws.close()
+                    await ws.close()
                 except Exception:
                     pass
-                self.ws = None
+            else:
                 self.transport = None
+            return True
+
+    async def _after_reconnect(self) -> None:
+        if self._restoring or self.ws is None:
+            return
+        if getattr(self, "_reg_inflight", False):
+            # registro ja em voo neste call-chain (impl sob _reg_lock):
+            # re-registrar aqui deadlocksria na lock nao-reentrante
+            return
+        self._restoring = True
+        try:
+            for sid in list(self._known_sessions):
+                if sid not in self._subscribed:
+                    try:
+                        await self.subscribe(sid)
+                    except Exception as e:
+                        print(f"[client] re-subscribe {sid[:8]} falhou: {e!r}", flush=True)
+            if self._last_reg_args and self._reg_gen != self._gen:
+                cmds, nid, dn = self._last_reg_args
+                try:
+                    await self.register_device_commands(cmds, node_id=nid, display_name=dn)
+                except Exception as e:
+                    print(f"[client] re-registro pos-reconnect falhou: {e!r}", flush=True)
+        finally:
+            self._restoring = False
+
+    async def _connect_restored(self) -> None:
+        gen = self._gen
+        await self.connect()
+        if self._gen != gen and gen != 0:
+            await self._after_reconnect()
 
     async def _reader_loop(self) -> None:
         """Decodifica frames e faz broadcast para os waiters."""
-        ws, transport = self.ws, self.transport
+        ws, transport, gen = self.ws, self.transport, self._gen
         try:
             while True:
                 raw = bytes(await ws.recv())
@@ -300,23 +370,38 @@ class MuseClient:
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
-            return
+            pass
         finally:
-            # avisa todos os waiters
+            # avisa todos os waiters; guarda de geracao impede matar conn nova
             gone = Response("reset", 0, reset_reason="disconnected")
             for w in list(self._waiters):
                 w.queue.put_nowait(gone)
+            try:
+                await self._disconnect(gen=gen)
+            except Exception:
+                pass
 
     async def _heartbeat_loop(self) -> None:
+        fails = 0
         try:
             while True:
                 await asyncio.sleep(HEARTBEAT_S)
+                if self.ws is None:
+                    fails = 0
+                    continue
+                gen = self._gen
                 try:
-                    await self.request("POST", "/api/ping",
+                    status, _ = await self.request("POST", "/api/ping",
                                        body=b'{"presence":"away"}',
                                        timeout=15, _retry=False)
+                    if status != 200:
+                        raise MuseError(f"ping status {status}")
+                    fails = 0
                 except Exception:
-                    pass
+                    fails += 1
+                    if fails >= 2:
+                        fails = 0
+                        await self._disconnect(gen=gen)
         except asyncio.CancelledError:
             pass
 
@@ -345,27 +430,31 @@ class MuseClient:
         return h
 
     async def _send(self, method: str, path: str, body: bytes = b"") -> int:
-        assert self.transport and self.ws
-        stream_id, frames = self.transport.encrypt_http_request(
+        ws, transport = self.ws, self.transport
+        if ws is None or transport is None:
+            raise MuseError("_send sem conexao")
+        stream_id, frames = transport.encrypt_http_request(
             method, path, self._headers_for(method), body)
         for f in frames:
-            await self.ws.send(f)
+            await asyncio.wait_for(ws.send(f), timeout=30)
         return stream_id
 
     async def request(self, method: str, path: str, body: bytes = b"",
                       timeout: float = 60.0, _retry: bool = True):
         """Request/response unico (usa waiter por stream_id)."""
-        await self.connect()
-        stream_id = await self._send(method, path, body)
-        w = self._register(lambda r: r.stream_id == stream_id or r.reset_reason == "disconnected")
+        await self._connect_restored()
+        w = self._register(lambda r: True)  # antes do _send: nada se perde
         status, parts = 0, []
         try:
-            deadline = time.time() + timeout
-            while time.time() < deadline:
+            stream_id = await self._send(method, path, body)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
                 try:
-                    resp = await asyncio.wait_for(w.queue.get(), timeout=max(1, deadline - time.time()))
+                    resp = await asyncio.wait_for(w.queue.get(), timeout=max(0.1, deadline - time.monotonic()))
                 except asyncio.TimeoutError:
                     break
+                if resp.reset_reason != "disconnected" and resp.stream_id != stream_id:
+                    continue
                 if resp.kind == "response":
                     status = resp.status
                     if resp.body:
@@ -380,7 +469,7 @@ class MuseClient:
                 elif resp.kind == "reset":
                     if resp.reset_reason == "disconnected":
                         if _retry:
-                            await self._disconnect()
+                            # reader ja desconectou (gen); nao matar conn nova
                             return await self.request(method, path, body,
                                                       timeout, _retry=False)
                         break
@@ -392,24 +481,28 @@ class MuseClient:
 
     # ---------- chat ----------
 
-    async def _await_response(self, stream_id: int, timeout: float = 20):
+    async def _await_response(self, stream_id: int, timeout: float = 20, w=None):
         """Espera so o frame de response da stream (o corpo pode seguir vivo
         por horas — subscriptions nunca fecham end_body)."""
-        w = self._register(lambda r: r.stream_id == stream_id
-                           or r.reset_reason == "disconnected")
+        own = w is None
+        if own:
+            w = self._register(lambda r: True)
         try:
-            deadline = time.time() + timeout
-            while time.time() < deadline:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
                 try:
                     resp = await asyncio.wait_for(
-                        w.queue.get(), timeout=max(1, deadline - time.time()))
+                        w.queue.get(), timeout=max(0.1, deadline - time.monotonic()))
                 except asyncio.TimeoutError:
                     return None
+                if resp.reset_reason != "disconnected" and resp.stream_id != stream_id:
+                    continue
                 if resp.kind in ("response", "reset"):
                     return resp
             return None
         finally:
-            self._unregister(w)
+            if own:
+                self._unregister(w)
 
     async def _subscribe_stream(self, payload: dict) -> int:
         """POST /chat/subscribe devolvendo o stream_id (subscription viva).
@@ -417,8 +510,12 @@ class MuseClient:
         NAO usa request(): ele esperaria 30s por end_body que nunca chega.
         """
         body = json.dumps(payload).encode()
-        stream_id = await self._send("POST", "/chat/subscribe", body)
-        resp = await self._await_response(stream_id, timeout=30)
+        w = self._register(lambda r: True)
+        try:
+            stream_id = await self._send("POST", "/chat/subscribe", body)
+            resp = await self._await_response(stream_id, timeout=30, w=w)
+        finally:
+            self._unregister(w)
         if resp is None or resp.kind != "response":
             raise MuseError("subscribe: sem response (timeout)")
         if resp.status != 200:
@@ -431,6 +528,7 @@ class MuseClient:
         O mapeamento e o que roteia client.invoke (payload sem session_id)
         para a conversa certa quando ha turnos paralelos.
         """
+        self._known_sessions.add(session_id)
         if session_id in self._subscribed:
             return
         payload = {"session_id": session_id,
@@ -482,10 +580,9 @@ class MuseClient:
         if len(self._subscribed) <= 1:
             # conn dedicada: invoke na conn = invoke da sessao
             if inv_id:
-                self._routed_invokes.add(inv_id)
-                if len(self._routed_invokes) > 1000:
-                    for k in list(self._routed_invokes)[:500]:
-                        self._routed_invokes.discard(k)
+                self._routed_invokes[inv_id] = None
+                while len(self._routed_invokes) > 1000:
+                    self._routed_invokes.pop(next(iter(self._routed_invokes)))
             return True
         if own_stream is not None and frame_stream == own_stream:
             return True
@@ -506,8 +603,12 @@ class MuseClient:
                 body = json.dumps({"session_id": sid, "message": "ok",
                                    "capabilities": ["delta_stream",
                                                     "chat_cancel"]}).encode()
-                stream_id = await self._send("POST", "/chat/stream", body)
-                resp = await self._await_response(stream_id, timeout=20)
+                w = self._register(lambda r: True)
+                try:
+                    stream_id = await self._send("POST", "/chat/stream", body)
+                    resp = await self._await_response(stream_id, timeout=20, w=w)
+                finally:
+                    self._unregister(w)
                 if (resp is None or resp.kind != "response"
                         or resp.status != 200):
                     raise MuseError("open_session stream: "
@@ -548,8 +649,9 @@ class MuseClient:
         """
         retries = 0
         while retries < 3:
-            await self.connect()
+            await self._connect_restored()
             await self.subscribe(session_id)
+            turn_gen = self._gen
             payload = {"session_id": session_id,
                        "capabilities": ["delta_stream", "chat_cancel"]}
             if items:
@@ -565,6 +667,7 @@ class MuseClient:
                 got_text = False
                 reconnect = False
                 seen: set = set()
+                leftovers: dict[int, bytes] = {}
                 try:
                     try:
                         stream_id = await self._send("POST", "/chat/stream", body)
@@ -576,12 +679,12 @@ class MuseClient:
                         stream_id = None
                         reconnect = True
                     if stream_id is not None:
-                        deadline = time.time() + timeout
-                        while time.time() < deadline and outcome not in (
+                        deadline = time.monotonic() + timeout
+                        while time.monotonic() < deadline and outcome not in (
                                 "done", "invoke", "timeout"):
                             try:
                                 resp = await asyncio.wait_for(
-                                    w.queue.get(), timeout=idle_timeout)
+                                    w.queue.get(), timeout=min(idle_timeout, max(0.1, deadline - time.monotonic())))
                             except asyncio.TimeoutError:
                                 print(f"[client.chat] idle timeout "
                                       f"({idle_timeout}s) session={session_id[:8]}",
@@ -600,7 +703,7 @@ class MuseClient:
                                 continue
                             if resp.kind != "body_chunk" or not resp.body:
                                 continue
-                            for line in resp.body.decode("utf-8", "replace").splitlines():
+                            for line in _ndjson_lines(leftovers, resp.stream_id, resp.body):
                                 line = line.strip()
                                 if not line.startswith("{") or line in seen:
                                     continue
@@ -659,19 +762,9 @@ class MuseClient:
                         asyncio.get_running_loop().create_task(
                             self._cancel_chat(session_id))
             # caiu aqui: reconnect ou envio falhou
-            await self._disconnect()
+            await self._disconnect(gen=turn_gen)
             await self.connect(force_new_token=True)
-            # reconexao invalida o registro de device_commands no daemon
-            # (capabilities sao por conn_id) — re-registra antes de reenviar
-            if self._last_reg_args and self._reg_gen != self._gen:
-                cmds, nid, dn = self._last_reg_args
-                try:
-                    await self.register_device_commands(
-                        cmds, node_id=nid, display_name=dn)
-                    self._reg_gen = self._gen
-                except MuseError as e:
-                    print(f"[client.chat] re-registro pos-reconnect falhou: "
-                          f"{e!r}", flush=True)
+            await self._after_reconnect()
             retries += 1
             continue
         raise MuseError("chat: falhou apos reconexoes")
@@ -686,7 +779,7 @@ class MuseClient:
         pre_text) nao e propagado; a resposta final chega como deltas e/ou
         no transcript do message_done final.
         """
-        await self.connect()
+        await self._connect_restored()
         await self.subscribe(session_id)
         async with self._session_lock(session_id):
             w = self._register(lambda r: True)
@@ -694,19 +787,22 @@ class MuseClient:
             got_text = False
             last_done_text = ""
             seen: set = set()
+            leftovers: dict[int, bytes] = {}
             try:
-                for inv_id, payload in invoke_results:
+                async def _one(inv_id, payload):
                     try:
                         await self.invoke_result(inv_id, payload)
                     except Exception as e:
                         print(f"[client.continue] invoke_result "
                               f"{str(inv_id)[:8]} falhou: {e!r}", flush=True)
-                deadline = time.time() + timeout
-                while time.time() < deadline and outcome not in (
+                if invoke_results:
+                    await asyncio.gather(*[_one(i, p) for i, p in invoke_results])
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline and outcome not in (
                         "done", "invoke", "reconnect", "timeout"):
                     try:
                         resp = await asyncio.wait_for(
-                            w.queue.get(), timeout=idle_timeout)
+                            w.queue.get(), timeout=min(idle_timeout, max(0.1, deadline - time.monotonic())))
                     except asyncio.TimeoutError:
                         print(f"[client.continue] idle timeout "
                               f"({idle_timeout}s) session={session_id[:8]}",
@@ -719,7 +815,7 @@ class MuseClient:
                         continue
                     if resp.kind != "body_chunk" or not resp.body:
                         continue
-                    for line in resp.body.decode("utf-8", "replace").splitlines():
+                    for line in _ndjson_lines(leftovers, resp.stream_id, resp.body):
                         line = line.strip()
                         if not line.startswith("{") or line in seen:
                             continue
@@ -817,34 +913,52 @@ class MuseClient:
         commands: {command_id: {description, required:{name:{type,description}},
                                 optional:{...}, timeout_ms}}
         """
-        await self.connect()
-        await self._ensure_global_subscribe()
-        dev = {}
-        for cid, schema in commands.items():
-            dev[cid] = {
-                "description": schema.get("description", ""),
-                "required": schema.get("required", {}),
-                "optional": schema.get("optional", {}),
-                "permissions": [],
-                "timeout_ms": schema.get("timeout_ms", 300000),
-                "supports_background_execution": True,
-            }
-        body = json.dumps({
-            "client_id": node_id,
-            "platform": "web",
-            "display_name": display_name,
-            "version": "0.0.0",
-            "capabilities": {
-                "data_sources": {},
-                "device_commands": dev,
-                "hatch_app_commands": {},
-            },
-        }).encode()
-        status, resp = await self.request("POST", "/client/register-capabilities",
-                                          body, timeout=30)
-        if status != 200:
-            raise MuseError(f"register-capabilities: {status} {resp[:300]!r}")
-        return json.loads(resp)
+        async with self._reg_lock:
+            return await self._register_device_commands_impl(
+                commands, node_id=node_id, display_name=display_name)
+
+    async def _register_device_commands_impl(self, commands: dict, node_id: str,
+                                             display_name: str = "muse-gateway") -> dict:
+        """Corpo do registro — SEM adquirir _reg_lock (o caller segura).
+
+        Chame sob self._reg_lock (via register_device_commands ou do server,
+        que precisa de check-then-act atômico).
+        """
+        self._last_reg_args = (commands, node_id, display_name)
+        self._reg_commands = commands
+        self._reg_inflight = True
+        try:
+            await self.connect()
+            await self._ensure_global_subscribe()
+            dev = {}
+            for cid, schema in commands.items():
+                dev[cid] = {
+                    "description": schema.get("description", ""),
+                    "required": schema.get("required", {}),
+                    "optional": schema.get("optional", {}),
+                    "permissions": [],
+                    "timeout_ms": schema.get("timeout_ms", 300000),
+                    "supports_background_execution": True,
+                }
+            body = json.dumps({
+                "client_id": node_id,
+                "platform": "web",
+                "display_name": display_name,
+                "version": "0.0.0",
+                "capabilities": {
+                    "data_sources": {},
+                    "device_commands": dev,
+                    "hatch_app_commands": {},
+                },
+            }).encode()
+            status, resp = await self.request("POST", "/client/register-capabilities",
+                                              body, timeout=30)
+            if status != 200:
+                raise MuseError(f"register-capabilities: {status} {resp[:300]!r}")
+            self._reg_gen = self._gen
+            return json.loads(resp)
+        finally:
+            self._reg_inflight = False
 
     async def register_capabilities(self, commands: dict,
                                     client_id: str | None = None,
@@ -893,6 +1007,8 @@ class MuseClient:
                                           body, timeout=30)
         out = {"status": status, "body": resp.decode("utf-8", "replace")[:200]}
         print(f"[invoke_result] {invoke_id[:8]} -> {out}", flush=True)
+        if status != 200:
+            print(f"[invoke_result] ERRO {invoke_id[:8]} status={status} body={out['body']!r}", flush=True)
         return out
 
     async def chat_text(self, session_id: str, message: str,

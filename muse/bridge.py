@@ -32,7 +32,8 @@ _EXT_BY_MIME = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"
 def _image_item(mime: str, data_b64: str, idx: int) -> dict | None:
     if not data_b64:
         return None
-    ext = _EXT_BY_MIME.get(mime, ".img")
+    norm_mime = (mime or "").split(";")[0].strip().lower()
+    ext = _EXT_BY_MIME.get(norm_mime, ".img")
     return {"type": "image", "mime_type": mime, "data_base64": data_b64,
             "filename": f"image_{idx}{ext}"}
 
@@ -57,8 +58,11 @@ def _openai_image_part(c: dict, idx: int) -> tuple[dict | None, str]:
         url = im.get("url") if isinstance(im, dict) else im
     if not isinstance(url, str) or not url.strip():
         return None, "[image: unavailable]"
-    if url.strip().startswith("data:"):
+    url = url.strip()
+    if url.startswith("data:"):
         return _image_item_from_data_url(url, idx)
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return None, "[image: unavailable]"
     # http(s):// — resolvido pelo server (download) via _url
     return ({"type": "image", "_url": url},
             f"[image: {url[:100]}]")
@@ -248,7 +252,8 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
                         inner = "\n".join(x.get("text", "") for x in inner
                                           if isinstance(x, dict) and x.get("type") == "text")
                     tool_results.append({"tool_use_id": b.get("tool_use_id", ""),
-                                         "text": str(inner or "")})
+                                         "text": str(inner or ""),
+                                         "is_error": bool(b.get("is_error"))})
             if role == "assistant":
                 if tool_calls:
                     entry["tool_calls"] = tool_calls
@@ -263,24 +268,26 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
     return norm
 
 
-def flatten(norm: list[dict], tools_by_id: dict | None = None) -> str:
+def flatten(norm: list[dict], tools_by_id: dict | None = None,
+            max_chars: int = 500_000) -> str:
     """Historico normalizado -> prompt unico."""
     tools_by_id = tools_by_id or {}
-    parts = []
+    sys_parts: list[str] = []
+    body_parts: list[str] = []
     for e in norm:
         role = e.get("role", "user")
         text = e.get("text", "")
         if role == "system":
-            parts.append(f"[system instructions]\n{text}")
+            sys_parts.append(f"[system instructions]\n{text}")
         elif role == "user":
             results = e.get("tool_results")
             if results:
                 for tr in results:
                     label = f" name={tr.get('tool_use_id', '')}"
                     err = " error=true" if tr.get("error") or tr.get("is_error") else ""
-                    parts.append(f"[Tool Result{label}{err}]\n{tr.get('text', '')}")
+                    body_parts.append(f"[Tool Result{label}{err}]\n{tr.get('text', '')}")
             if text:
-                parts.append(f"[user]\n{text}")
+                body_parts.append(f"[user]\n{text}")
         elif role == "assistant":
             calls = e.get("tool_calls") or []
             if calls:
@@ -290,20 +297,44 @@ def flatten(norm: list[dict], tools_by_id: dict | None = None) -> str:
                     call_parts.append(f"{c['name']}({_json(c.get('arguments', {}))}){label}")
                 call_desc = "; ".join(call_parts)
                 if text:
-                    parts.append(f"[assistant]\n{text}\n[assistant tool calls] {call_desc}")
+                    body_parts.append(f"[assistant]\n{text}\n[assistant tool calls] {call_desc}")
                 else:
-                    parts.append(f"[assistant tool calls] {call_desc}")
+                    body_parts.append(f"[assistant tool calls] {call_desc}")
             elif text:
-                parts.append(f"[assistant]\n{text}")
+                body_parts.append(f"[assistant]\n{text}")
         elif role == "tool":
             tcid = e.get("tool_call_id", "")
             name = tools_by_id.get(tcid, "")
-            label = f" for {name}" if name else ""
-            parts.append(f"[tool result{label}]\n{text}")
-    parts.append(
+            if name:
+                label = f" for {name}"
+            elif tcid:
+                label = f" for id={tcid}"
+            else:
+                label = ""
+            body_parts.append(f"[tool result{label}]\n{text}")
+    body_parts.append(
         "[instructions] Answer as the assistant. "
         "Follow the tool protocol above if tools are available.")
-    return "\n\n".join(p for p in parts if p.strip())
+    sys_text = "\n\n".join(p for p in sys_parts if p.strip())
+    body_clean = [p for p in body_parts if p.strip()]
+    body_text = "\n\n".join(body_clean)
+    if max_chars is not None and max_chars >= 0 and len(body_text) > max_chars:
+        kept: list[str] = []
+        used = 0
+        for p in reversed(body_clean):
+            sep = 2 if kept else 0
+            if used + sep + len(p) <= max_chars:
+                kept.append(p)
+                used += sep + len(p)
+            else:
+                if not kept:
+                    kept.append(p[-max_chars:] if max_chars > 0 else "")
+                break
+        kept.reverse()
+        body_text = "\n\n".join(kept)
+    if sys_text and body_text:
+        return f"{sys_text}\n\n{body_text}"
+    return sys_text or body_text
 
 
 def _json(o) -> str:
@@ -336,19 +367,54 @@ def _command_id(name: str) -> str:
     return cid[:128]
 
 
+def _resolve_schema(spec: dict, defs: dict, depth: int = 0) -> dict:
+    if not isinstance(spec, dict) or depth >= 5:
+        return spec if isinstance(spec, dict) else {}
+    ref = spec.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        parts = ref[2:].split("/")
+        if len(parts) == 2 and parts[0] in ("$defs", "definitions"):
+            target = defs.get(parts[1])
+            if isinstance(target, dict):
+                resolved = _resolve_schema(target, defs, depth + 1)
+                merged = dict(resolved)
+                for k, v in spec.items():
+                    if k != "$ref":
+                        merged[k] = v
+                return merged
+    for key in ("anyOf", "oneOf"):
+        alts = spec.get(key)
+        if isinstance(alts, list) and alts:
+            first = next((a for a in alts if isinstance(a, dict)), None)
+            if first is not None:
+                resolved = _resolve_schema(first, defs, depth + 1)
+                merged = dict(resolved)
+                for k, v in spec.items():
+                    if k != key and k not in merged:
+                        merged[k] = v
+                return merged
+    return spec
+
+
 def openai_schema_to_command(fn: dict) -> dict:
     """{name, description, parameters} -> schema device_commands.
 
     A description embute os argumentos — e o principal texto que o modelo le.
     """
-    props = (fn.get("parameters") or {}).get("properties", {})
-    required_list = set((fn.get("parameters") or {}).get("required", []))
+    params = fn.get("parameters") or {}
+    defs = params.get("$defs") or params.get("definitions") or {}
+    props = params.get("properties", {})
+    required_list = set(params.get("required", []))
     required, optional = {}, {}
     arg_docs = []
     for name, spec in (props or {}).items():
-        if not isinstance(spec, dict):
-            spec = {}
-        typ = str(spec.get("type", "string"))
+        spec = _resolve_schema(spec, defs)
+        raw_typ = spec.get("type", "string")
+        if isinstance(raw_typ, list):
+            non_null = [str(t) for t in raw_typ if t != "null"]
+            typ = non_null[0] if non_null else (str(raw_typ[0]) if raw_typ else "string")
+        else:
+            typ = str(raw_typ)
         arg = {"type": _TYPE_MAP.get(typ, 1),
                "description": str(spec.get("description", ""))[:500],
                "enum_values": list(spec.get("enum", []) or [])}
@@ -379,10 +445,11 @@ def trailing_tool_results_openai(messages: list) -> list[dict]:
     out = []
     for m in reversed(messages or []):
         if m.get("role") == "tool":
-            out.insert(0, {"id": m.get("tool_call_id", ""),
-                           "text": m.get("content") or ""})
+            out.append({"id": m.get("tool_call_id", ""),
+                        "text": m.get("content") or ""})
         else:
             break
+    out.reverse()
     return out
 
 
