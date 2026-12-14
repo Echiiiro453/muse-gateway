@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 import time
 import uuid
 from urllib.parse import urlencode
@@ -109,10 +110,14 @@ class MuseClient:
     """Conexao Noise com a VM do Muse, com dispatcher de eventos."""
 
     def __init__(self, cookies_file: str, vm_id: str | None = None,
-                 origin: str = BASE):
+                 origin: str = BASE, shared: dict | None = None):
         self._cookies_file = cookies_file
         self._origin = origin
         self._vm_id = vm_id
+        # cache compartilhado de token/vm_id entre conexoes do pool:
+        # {"lock": threading.Lock, "vm_id", "token", "notary", "at"}
+        # evita repetir TLS + /api/session + /api/hatch/token por conexao.
+        self._shared = shared
         self._cookies: dict = {}
         self._http = requests.Session()
         self._token = ""
@@ -192,7 +197,25 @@ class MuseClient:
         self._vm_id = vm_id
         return vm_id
 
-    def _fresh_token(self) -> tuple[str, str]:
+    def _fresh_token(self, force: bool = False) -> tuple[str, str]:
+        sh = self._shared
+        if sh is not None and not force:
+            with sh["lock"]:
+                if not self._vm_id and sh.get("vm_id"):
+                    self._vm_id = sh["vm_id"]
+                if sh.get("token") and \
+                        (time.time() - sh.get("at", 0.0)) < TOKEN_TTL_S - 120:
+                    return sh["token"], sh.get("notary", "")
+        token, notary = self._fetch_token_remote()
+        if sh is not None:
+            with sh["lock"]:
+                sh["vm_id"] = self._vm_id
+                sh["token"] = token
+                sh["notary"] = notary
+                sh["at"] = time.time()
+        return token, notary
+
+    def _fetch_token_remote(self) -> tuple[str, str]:
         if not self._vm_id:
             self.discover_vm()
         data = self._api("POST", "/api/hatch/token",
@@ -244,7 +267,8 @@ class MuseClient:
                 except Exception:
                     pass
             if force_new_token or not self._token_valid():
-                self._token, self._notary = await asyncio.to_thread(self._fresh_token)
+                self._token, self._notary = await asyncio.to_thread(
+                    self._fresh_token, force_new_token)
                 self._token_at = time.time()
             try:
                 ws = await websockets.connect(

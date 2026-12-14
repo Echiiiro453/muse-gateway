@@ -27,10 +27,13 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, JSONResponse
@@ -49,6 +52,9 @@ def _state_file(name: str) -> Path:
 API_KEY_FILE = _state_file("gateway-api-key.txt")
 
 state: dict = {}
+
+# Dashboard /live: turnos em andamento e recentes (mais novo primeiro).
+LIVE_TURNS: deque = deque(maxlen=8)
 
 
 class GatewayGuard:
@@ -87,7 +93,9 @@ class GatewayGuard:
                              "host nao autorizado (somente loopback)")
             return
 
-        # 2. API key (Bearer do OpenAI SDK / x-api-key do Anthropic SDK)
+        # 2. API key (Bearer do OpenAI SDK / x-api-key do Anthropic SDK;
+        #    rotas /live* tambem aceitam ?key= para abrir o dashboard no
+        #    navegador — gateway e loopback-only, host ja foi validado acima)
         expected = self.state.get("api_key") or ""
         if not expected:
             # fail-closed: sem api key configurada, nenhuma requisicao passa
@@ -98,6 +106,9 @@ class GatewayGuard:
         auth = headers.get("authorization", "")
         token = auth[7:].strip() if auth.lower().startswith("bearer ") \
             else headers.get("x-api-key", "").strip()
+        if not token and (scope.get("path") or "").startswith("/live"):
+            token = (parse_qs(scope.get("query_string", b"").decode("latin-1"))
+                     .get("key") or [""])[0]
         if not token or not hmac.compare_digest(token, expected):
             await self._deny(send, 401, "api key invalida ou ausente")
             return
@@ -136,9 +147,11 @@ async def lifespan(_app: FastAPI):
             state["cookies_file"],
             max_conns=int(os.environ.get("MUSE_MAX_CONNS", "6")))
     state["pool"].start_idle_sweeper()
+    asyncio.get_running_loop().create_task(state["pool"].prewarm())
     print(f"[startup] mode={state.get('session')} "
           f"max_conns={state['pool'].max_conns} "
-          f"idle_close={os.environ.get('MUSE_IDLE_CLOSE', '300')}s "
+          f"idle_close={os.environ.get('MUSE_IDLE_CLOSE', '900')}s "
+          f"prewarm={os.environ.get('MUSE_PREWARM', '1')} "
           f"cached_sessions={len(state['sessions'])} "
           f"agent_discipline={AGENT_DISCIPLINE_ENABLED}", flush=True)
     try:
@@ -185,12 +198,14 @@ class ToolCallFilter:
             self.mode = "suppress"
             return ""
         if low.startswith("```"):
-            # cerca de código: pode ser toolcall JSON dentro — espera
-            if len(self.buf) > 160:
-                self.mode = "pass"
-                out, self.buf = self.buf, ""
-                return out
-            return ""
+            # cerca de codigo: sem hold. O tool-calling nativo (device_commands)
+            # nao parseia mais TOOLCALL de texto, e segurar ate 160 chars
+            # atrasava o 1o token de toda resposta que começa com ``` em
+            # ~um turno inteiro de geracao. Legado: MARKER solto ainda e
+            # suprimido pelo check de prefixo abaixo.
+            self.mode = "pass"
+            out, self.buf = self.buf, ""
+            return out
         if MARKER.startswith(low):
             return ""  # ainda pode virar 'TOOLCALL:'
         self.mode = "pass"
@@ -364,6 +379,10 @@ class ConnPool:
         self._init_locks: dict[str, asyncio.Lock] = {}
         self._free_slots: list[int] = list(range(len(self.nodes)))
         self._sweeper: asyncio.Task | None = None
+        # cache de token/vm_id compartilhado entre as conexoes do pool
+        # (evita TLS + /api/session + /api/hatch/token por conexao nova)
+        self.shared_token = {"lock": threading.Lock()}
+        self._prewarm_lock = asyncio.Lock()
 
     def stats(self) -> dict:
         return {"entries": len(self.entries), "max_conns": self.max_conns,
@@ -380,6 +399,23 @@ class ConnPool:
                 return e
         ilock = self._init_locks.setdefault(key, asyncio.Lock())
         async with ilock:
+            # adocao da conexao standby: 1a conversa que chega nao paga
+            # TLS + token + WSS + Noise (o prewarm fez isso em background)
+            if needs_node and key.startswith("conv:"):
+                async with self.lock:
+                    st = self.entries.get("__standby__")
+                    if (st is not None and st.in_flight == 0
+                            and not st.pending_invoke_ids):
+                        del self.entries["__standby__"]
+                        st.key = key
+                        st.in_flight = 1
+                        st.last_used = time.monotonic()
+                        self.entries[key] = st
+                        print(f"[pool] standby adotada por {key[:24]} "
+                              f"(slot {st.slot})", flush=True)
+                        asyncio.get_running_loop().create_task(
+                            self.prewarm())  # reabastece em background
+                        return st
             victim: PoolEntry | None = None
             slot: int | None = None
             deadline = time.monotonic() + self.SATURATED_WAIT_S
@@ -423,7 +459,10 @@ class ConnPool:
                     pass
                 print(f"[pool] evicted {victim.key[:20]} "
                       f"(slot {victim.slot})", flush=True)
-            e = PoolEntry(key, MuseClient(self.cookies_file),
+                if victim.key == "__standby__":
+                    asyncio.get_running_loop().create_task(self.prewarm())
+            e = PoolEntry(key, MuseClient(self.cookies_file,
+                                          shared=self.shared_token),
                           self.nodes[slot] if slot is not None else None,
                           slot, sticky=key in ("__control__", "__fixed__"))
             try:
@@ -468,8 +507,35 @@ class ConnPool:
                 if e.in_flight == 0 and not e.pending_invoke_ids:
                     self._slot_cond.notify_all()
 
+    async def prewarm(self) -> None:
+        """Mantem 1 conexao standby (conectada + Noise pronto) em background.
+
+        A primeira conversa que chegar a adota e pula TLS + token + WSS +
+        Noise (~1.5-4s no caminho frio). Falha e sempre nao-fatal: o caminho
+        on-demand atual continua como fallback. MUSE_PREWARM=0 desliga.
+        """
+        if os.environ.get("MUSE_PREWARM", "1") == "0":
+            return
+        async with self._prewarm_lock:
+            async with self.lock:
+                if "__standby__" in self.entries:
+                    return
+            try:
+                e = await self._get("__standby__", needs_node=True)
+                # solta in_flight sem fechar: a entrada fica conectada no pool
+                async with self._slot_cond:
+                    e.in_flight = max(0, e.in_flight - 1)
+                    e.last_used = time.monotonic()
+                    if e.in_flight == 0 and not e.pending_invoke_ids:
+                        self._slot_cond.notify_all()
+                print("[pool] standby pre-aquecida "
+                      f"(slot {e.slot})", flush=True)
+            except Exception as ex:
+                print(f"[pool] prewarm falhou (segue on-demand): {ex!r}",
+                      flush=True)
+
     def start_idle_sweeper(self) -> None:
-        """Fecha conexoes idle apos MUSE_IDLE_CLOSE segundos (default 300).
+        """Fecha conexoes idle apos MUSE_IDLE_CLOSE segundos (default 900).
 
         Sem conexao viva, o daemon ve o node como OFFLINE e invokes de
         outros clientes da conta (ex.: agente web) falham rapido — reduzem
@@ -488,13 +554,15 @@ class ConnPool:
         self._sweeper = asyncio.create_task(_sweep())
 
     async def _close_idle(self) -> None:
-        ttl = float(os.environ.get("MUSE_IDLE_CLOSE", "300"))
+        ttl = float(os.environ.get("MUSE_IDLE_CLOSE", "900"))
         if ttl <= 0:
             return
         now = time.monotonic()
         victims: list[PoolEntry] = []
         async with self._slot_cond:
             for key, e in list(self.entries.items()):
+                if key == "__standby__":
+                    continue  # conexao de pre-warm: mantida ate ser adotada
                 if (e.in_flight == 0 and not e.pending_invoke_ids
                         and now - e.last_used > ttl):
                     del self.entries[key]
@@ -774,6 +842,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     o waiter já registrado no client) e escuta a resposta final.
     items: anexos multimodais (imagens) — só no turno novo.
     Yields ("event", ev) | ("ping", None).
+
+    Cada turno também alimenta o dashboard /live (LIVE_TURNS).
     """
     if listen_only:
         print(f"[round] continue_turn session={session_id[:8]} "
@@ -784,6 +854,22 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
         print(f"[round] send prompt={len(prompt)} chars session={session_id[:8]}"
               + (f" + {len(items)} anexo(s)" if items else ""), flush=True)
         agen = client.chat(session_id, prompt, items=items)
+    rec = {
+        "session": (session_id or "?")[:8],
+        "mode": "continue" if listen_only else "new",
+        "prompt_chars": len(prompt) if not listen_only else 0,
+        "started": time.time(),
+        "phase": "continuing" if listen_only else "sent",
+        "ttft_ms": None,
+        "chunks": 0,
+        "chars": 0,
+        "text": "",
+        "tool": None,
+        "other_events": {},
+        "finished": None,
+    }
+    _t0 = time.monotonic()
+    LIVE_TURNS.appendleft(rec)  # maxlen evicta sozinho
     last = time.monotonic()
     nxt = asyncio.ensure_future(agen.__anext__())
     completed = False
@@ -792,6 +878,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
         while True:
             if await request.is_disconnected():
                 disconnected = True
+                rec["phase"] = "client gone"
                 return
             # asyncio.wait NAO cancela a task no timeout (wait_for cancelaria
             # o __anext__ e mataria o generator no meio do subscribe/envio)
@@ -800,6 +887,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 if time.monotonic() - last > idle:
                     last = time.monotonic()
                     yield ("ping", None)
+                if rec["phase"] == "sent":
+                    rec["phase"] = "thinking"
                 continue
             try:
                 ev = nxt.result()
@@ -816,8 +905,28 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                           flush=True)
                 if name in ("delta.message_done", "client.invoke"):
                     completed = True
+                # ---- dashboard /live ----
+                if name == "delta.text_append":
+                    if rec["ttft_ms"] is None:
+                        rec["ttft_ms"] = round((time.monotonic() - _t0) * 1000)
+                        rec["phase"] = "streaming"
+                    rec["chunks"] += 1
+                    txt = ev.get("payload", {}).get("text") or ""
+                    rec["chars"] += len(txt)
+                    rec["text"] = (rec["text"] + txt)[-600:]
+                elif name == "client.invoke":
+                    rec["phase"] = "tool_call -> client"
+                    rec["tool"] = ev.get("payload", {}).get("command_id")
+                elif name == "delta.message_done":
+                    rec["phase"] = (ev.get("payload", {}).get("status")
+                                    or "done")
+                elif name not in ("delta.tool_start", "delta.tool_done"):
+                    rec["other_events"][name] = \
+                        rec["other_events"].get(name, 0) + 1
+                # ---- fim dashboard ----
             yield ("event", ev)
             if completed:
+                rec["finished"] = time.time()
                 return
             nxt = asyncio.ensure_future(agen.__anext__())
     except (asyncio.CancelledError, GeneratorExit):
@@ -825,6 +934,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
         raise
     finally:
         if disconnected and not completed and session_id:
+            rec["phase"] = "aborted (client gone)"
             print(f"[round] cliente desconectou — cancelando turno "
                   f"session={session_id[:8]}", flush=True)
             try:
@@ -832,6 +942,10 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     client._cancel_chat(session_id))
             except Exception:
                 pass
+        elif not completed and not disconnected:
+            # excecao propagou: marca no dashboard em vez de pendurar ao vivo
+            rec["phase"] = "error"
+            rec["finished"] = time.time()
         nxt.cancel()
         await asyncio.gather(nxt, return_exceptions=True)
         try:
@@ -1035,30 +1149,50 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
     prompt, tools, items = await build_prompt(body, protocol)
     async with pool.acquire(pool_key) as entry:
         client = entry.client
+        reg_task: asyncio.Task | None = None
         if cfg != "auto":
             session_id = cfg if cfg != "primary" \
                 else await _get_primary_session(client)
         else:
             entry_data = sessions_map.get(conv_key)
-            if not (entry_data and entry_data.get("sid")):
-                # lock por conv: 2 requests simultaneos da mesma conversa
-                # nao abrem 2 sessoes
-                flock = state.setdefault("conv_locks", {}).setdefault(
-                    conv_key, asyncio.Lock())
-                async with flock:
-                    entry_data = sessions_map.get(conv_key)
-                    if not (entry_data and entry_data.get("sid")):
-                        sid = await client.open_session()
-                        ts = time.time()
-                        sessions_map[conv_key] = {"sid": sid, "created_at": ts,
-                                                  "last_used": ts}
-                        _save_sessions()
-                        print(f"[sessions] nova sessao {sid[:8]} "
-                              f"para conv={conv_key[:12]}", flush=True)
-            session_id = sessions_map[conv_key]["sid"]
-            sessions_map[conv_key]["last_used"] = time.time()
-        if tools:
+            needs_open = not (entry_data and entry_data.get("sid"))
+            try:
+                if tools and needs_open:
+                    # register-capabilities e global (nao depende do sid):
+                    # roda em paralelo com open_session e economiza ~2 RTTs
+                    # no caminho frio de conversa nova
+                    reg_task = asyncio.ensure_future(
+                        ensure_tools_registered(entry, tools))
+                if needs_open:
+                    # lock por conv: 2 requests simultaneos da mesma conversa
+                    # nao abrem 2 sessoes
+                    flock = state.setdefault("conv_locks", {}).setdefault(
+                        conv_key, asyncio.Lock())
+                    async with flock:
+                        entry_data = sessions_map.get(conv_key)
+                        if not (entry_data and entry_data.get("sid")):
+                            sid = await client.open_session()
+                            ts = time.time()
+                            sessions_map[conv_key] = {"sid": sid,
+                                                      "created_at": ts,
+                                                      "last_used": ts}
+                            _save_sessions()
+                            print(f"[sessions] nova sessao {sid[:8]} "
+                                  f"para conv={conv_key[:12]}", flush=True)
+                session_id = sessions_map[conv_key]["sid"]
+                sessions_map[conv_key]["last_used"] = time.time()
+                if reg_task is not None:
+                    await reg_task
+            except BaseException:
+                if reg_task is not None and not reg_task.done():
+                    reg_task.cancel()
+                raise
+        if tools and reg_task is None:
+            # registro sequencial: caminho fixo, ou caminho auto quente
+            # (sessao cacheada) sem spawn paralelo. Idempotente: no-op
+            # barato se a conexao ja tem os commands registrados.
             await ensure_tools_registered(entry, tools)
+        if tools:
             print(f"[round] tools registradas: "
                   f"{sorted(bridge._command_id(t['name']) for t in tools)[:12]}",
                   flush=True)
@@ -1492,6 +1626,82 @@ async def healthz():
     except Exception as e:
         return {"ok": False, "error": str(e), "version": "0.5.0",
                 "pool": pool.stats()}
+
+
+# ---------------- dashboard ao vivo (/live) ----------------
+
+
+_LIVE_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>muse-gateway — live</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+ body{background:#0d1117;color:#c9d1d9;font:14px/1.45 ui-monospace,Consolas,monospace;margin:24px}
+ h1{font-size:17px;margin:0 0 4px} .sub{color:#8b949e;font-size:12px;margin-bottom:18px}
+ table{border-collapse:collapse;width:100%}
+ th{color:#8b949e;text-align:left;font-weight:600;padding:6px 10px;border-bottom:1px solid #30363d;font-size:12px;text-transform:uppercase}
+ td{padding:7px 10px;border-bottom:1px solid #21262d;vertical-align:top}
+ tr.live td{background:#161b22}
+ .ph{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px}
+ .ph.thinking,.ph.sent,.ph.continuing{background:#3d2e00;color:#f0b72f}
+ .ph.streaming{background:#0c2d6b;color:#58a6ff}
+ .ph.tool_call{background:#3b1d5e;color:#bc8cff}
+ .ph.done,.ph.completed,.ph.end_turn{background:#0d3320;color:#3fb950}
+ .ph.aborted,.ph.client_gone{background:#4d0d12;color:#f85149}
+ .txt{color:#8b949e;max-width:420px;white-space:pre-wrap;word-break:break-word;font-size:12px}
+ .ev{color:#d29922;font-size:11px}
+ .ok{color:#3fb950}.warn{color:#f0b72f}
+ #err{color:#f85149;margin-top:14px;white-space:pre-wrap}
+</style></head><body>
+<h1>muse-gateway — live turns</h1>
+<div class="sub">o que a Muse está fazendo <i>agora</i>: fase, TTFT, chunks, chamadas de tool e eventos do daemon. Atualiza a cada 1s.</div>
+<table id="t"><thead><tr>
+ <th>idade</th><th>sessão</th><th>fase</th><th>ttft</th><th>chunks</th><th>chars</th><th>tool</th><th>outros eventos</th><th>texto (cauda)</th>
+</tr></thead><tbody id="b"></tbody></table>
+<div id="err"></div>
+<script>
+const qs = new URLSearchParams(location.search);
+const key = qs.get("key") || "";
+const fmtAge = s => s < 60 ? s.toFixed(0) + "s" : Math.floor(s/60) + "m" + (s%60).toFixed(0) + "s";
+const fmtMs = m => m == null ? "—" : (m < 1000 ? m + "ms" : (m/1000).toFixed(1) + "s");
+const esc = s => s.replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+async function tick(){
+  try{
+    const r = await fetch("/live/data?key=" + encodeURIComponent(key), {cache:"no-store"});
+    if (r.status !== 200){ document.getElementById("err").textContent = "HTTP " + r.status; return; }
+    const d = await r.json();
+    document.getElementById("err").textContent = "";
+    const b = document.getElementById("b");
+    const rows = d.turns.map(t => {
+      const age = (d.now - (t.finished || t.started));
+      const phase = (t.phase || "?").replace(/[^a-z_]/gi,"_").toLowerCase();
+      const live = !t.finished ? ' class="live"' : "";
+      const evs = Object.entries(t.other_events || {}).map(([k,v]) => k+"×"+v).join(", ");
+      return `<tr${live}><td>${fmtAge(age)}</td><td>${esc(t.session)}<br><small style="color:#8b949e">${t.mode}${t.prompt_chars ? " · " + t.prompt_chars + "ch" : ""}</small></td>` +
+        `<td><span class="ph ${phase}">${esc(t.phase)}</span></td><td>${fmtMs(t.ttft_ms)}</td><td>${t.chunks}</td><td>${t.chars}</td>` +
+        `<td>${t.tool ? esc(t.tool) : "—"}</td><td class="ev">${esc(evs) || "—"}</td><td class="txt">${esc(t.text || "")}</td></tr>`;
+    }).join("");
+    b.innerHTML = rows || '<tr><td colspan="9" style="color:#8b949e">nenhum turno ainda — mande um request pro gateway</td></tr>';
+    document.title = (d.turns.some(t => !t.finished) ? "● " : "") + "muse-gateway — live";
+  }catch(e){ document.getElementById("err").textContent = String(e); }
+}
+tick(); setInterval(tick, 1000);
+</script></body></html>"""
+
+
+@app.get("/live")
+async def live_page():
+    return StreamingResponse(iter([_LIVE_HTML]), media_type="text/html")
+
+
+@app.get("/live/data")
+async def live_data():
+    pool: ConnPool = state.get("pool")
+    return {
+        "now": time.time(),
+        "pool": pool.stats() if pool else None,
+        "turns": [dict(t) for t in LIVE_TURNS],
+    }
 
 
 @app.get("/debug/tasks")

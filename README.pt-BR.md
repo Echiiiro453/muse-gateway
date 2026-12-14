@@ -26,6 +26,8 @@ Idioma: [English](README.md) | **Português (BR)**
 | Isolamento de sessões | Cada conversa ganha sua sessão Muse e conexão dedicada (validado com subagents paralelos, zero cross-bleed) |
 | Confiabilidade de turno | Injeção de disciplina de agente + turnos de recuperação automáticos quando o modelo encerra o turno num preâmbulo em vez da resposta |
 | Visão | Imagens nas mensagens viram items multimodais nativos; o modelo enxerga de verdade |
+| Dashboard ao vivo | `GET /live` (HTML, refresh 1s) — veja o que o modelo está fazendo agora: fase, TTFT, chunks, tool calls, eventos crus do daemon |
+| Pré-aquecimento | Uma conexão standby mantida quente em background; a primeira conversa a adota em vez de pagar handshake TLS + Noise |
 | Segurança local | Bind em loopback, API key obrigatória, sem CORS, allowlist de Host |
 | Health check | `GET /healthz` com estatísticas do pool |
 
@@ -226,7 +228,8 @@ claude
 | `--api-key` / `MUSE_API_KEY` | gerada, persistida em `gateway-api-key.txt` | API key do gateway |
 | `MUSE_MAX_CONNS` | `6` | Maximo de conexoes simultaneas no pool |
 | `MUSE_DEVICE_NAME` | `muse-gateway` | Nome de exibicao do device nas configuracoes do Muse |
-| `MUSE_IDLE_CLOSE` | `300` | Segundos antes de fechar conexoes idle do pool (o node fica offline quando sem uso) |
+| `MUSE_IDLE_CLOSE` | `900` | Segundos antes de fechar conexoes idle do pool (o node fica offline quando sem uso; a conexao standby pre-aquecida fica isenta) |
+| `MUSE_PREWARM` | `1` | Mantem 1 conexao standby pre-aquecida (TLS + Noise feitos em background) que a primeira conversa que chega adota — remove ~1.5-4s do TTFT dela. `0` desliga |
 | `MUSE_AGENT_DISCIPLINE` | `1` | Injeta bloco de disciplina de agente no system de todo prompt (impede turnos de preambulo sem acao; use `0` para desativar) |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
@@ -338,8 +341,9 @@ O gateway expoe sua sessao Muse inteira, entao ele vem travado por padrao:
    proprio que nao bate com a sessao do turno atual, o invoke e rejeitado e
    logado. Invokes legitimos do turno batem, barrando apenas invokes de fora.
 6. **Fechamento de conexoes idle** — conexoes do pool sem uso por
-   `MUSE_IDLE_CLOSE` segundos (default 300) sao fechadas por um sweeper que
-   roda a cada 60s (nao fecha conexoes com invoke pendente ou turno em voo).
+   `MUSE_IDLE_CLOSE` segundos (default 900) sao fechadas por um sweeper que
+   roda a cada 60s (nao fecha conexoes com invoke pendente ou turno em voo,
+   nem a standby pre-aquecida).
    Sem conexao viva, o node fica offline na conta, diminuindo a janela de
    execucao cross-app. A conexao reabre on-demand na proxima conversa com
    re-registro automatico das tools.
