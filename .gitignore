@@ -23,3 +23,10 @@ Thumbs.db
 
 # logs
 *.log
+*.log.old
+
+# estado transitório
+sessions.*.tmp
+
+# ambiente
+.env*

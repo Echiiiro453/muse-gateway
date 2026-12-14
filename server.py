@@ -26,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -80,13 +81,18 @@ class GatewayGuard:
 
         # 2. API key (Bearer do OpenAI SDK / x-api-key do Anthropic SDK)
         expected = self.state.get("api_key") or ""
-        if expected:
-            auth = headers.get("authorization", "")
-            token = auth[7:].strip() if auth.lower().startswith("bearer ") \
-                else headers.get("x-api-key", "").strip()
-            if not token or not hmac.compare_digest(token, expected):
-                await self._deny(send, 401, "api key invalida ou ausente")
-                return
+        if not expected:
+            # fail-closed: sem api key configurada, nenhuma requisicao passa
+            await self._deny(send, 503,
+                             "auth nao inicializada (execute via python server.py)",
+                             etype="service_unavailable")
+            return
+        auth = headers.get("authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") \
+            else headers.get("x-api-key", "").strip()
+        if not token or not hmac.compare_digest(token, expected):
+            await self._deny(send, 401, "api key invalida ou ausente")
+            return
 
         # 3. Limite de tamanho do body (Content-Length > 64MB -> 413)
         cl = headers.get("content-length")
@@ -1589,6 +1595,7 @@ def main() -> None:
 
     # API key: flag/env > arquivo persistido > gera nova (secreta, aleatoria)
     api_key = args.api_key
+    api_key_fresh = False
     if not api_key and API_KEY_FILE.exists():
         try:
             api_key = API_KEY_FILE.read_text(encoding="utf-8").strip()
@@ -1596,12 +1603,19 @@ def main() -> None:
             api_key = ""
     if not api_key:
         api_key = secrets.token_urlsafe(24)
+        api_key_fresh = True
         try:
             API_KEY_FILE.write_text(api_key, encoding="utf-8")
         except Exception:
             pass
     state["api_key"] = api_key
-    print(f"[startup] API key: {api_key}", flush=True)
+    # a key nunca vai pra stdout em sessao capturada (logs gravam tudo);
+    # so e mostrada quando recem-gerada em TTY interativo
+    if api_key_fresh and sys.stdout.isatty():
+        print(f"[startup] API key (nova, gerada agora): {api_key}", flush=True)
+    else:
+        print(f"[startup] API key: consulte {API_KEY_FILE.name} "
+              "(nao impressa aqui para nao vazar em logs)", flush=True)
     print("[startup] auth: Bearer/x-api-key obrigatoria; "
           "hosts permitidos: 127.0.0.1, localhost", flush=True)
 
