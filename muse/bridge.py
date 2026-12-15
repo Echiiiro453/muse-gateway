@@ -445,42 +445,52 @@ def commands_from_tools(tools_norm: list[dict]) -> dict:
 # Quebrar a busca neles descartava o tool_result silenciosamente -> invoke
 # orfao -> backend estourava node_invoke_timeout (125s) e o gateway
 # reenviava o turno inteiro achatado (bug 14/12, prompt=17438 chars).
-_SYNTHETIC_MARKERS = ("<system-reminder>", "<system-update>",
-                      "<background-result>", "<task-notification>")
+# Regex aceita atributos XML (<background-result kind="subagent">).
+_SYN_TAG_RE = re.compile(
+    r"^<(system-reminder|system-update|background-result|"
+    r"task-notification)[\s>/]")
 
 
 def _synthetic_text(t: str) -> bool:
     t = t.strip()
-    return not t or t.startswith(_SYNTHETIC_MARKERS)
+    return not t or bool(_SYN_TAG_RE.match(t))
 
 
 def _synthetic_message(m: dict) -> bool:
     """True se a mensagem nao carrega fala real do usuario (so injecoes
     do harness ou conteudo vazio)."""
+    if m.get("tool_calls"):
+        return False  # assistant com tool_calls: NUNCA sintetica
     c = m.get("content")
+    if c is None:
+        return True
     if isinstance(c, str):
         return _synthetic_text(c)
     if isinstance(c, list):
-        return bool(c) and all(
+        if not c:
+            return True
+        return all(
             isinstance(b, dict) and b.get("type") == "text"
             and _synthetic_text(str(b.get("text", "")))
             for b in c)
-    return not c
+    return False
 
 
 def trailing_tool_results_openai(messages: list) -> list[dict]:
     """Se as ultimas mensagens sao role=tool, devolve [{id, text}].
 
-    Mensagens injetadas pelo harness DEPOIS dos tool results (system-
-    reminder, background results) sao puladas em vez de interromper a
-    busca — interromper fazia o resultado nunca chegar ao backend.
+    Mensagens user/system injetadas pelo harness DEPOIS dos tool results
+    (system-reminder, background results) sao puladas em vez de interromper
+    a busca. assistant NUNCA e pulado — pular assistant com content=None
+    (caso de toda cadeia de tool_calls) puxava tool results de turnos
+    ANTERIORES, gerando "invoke desconhecido" falso.
     """
     out = []
     for m in reversed(messages or []):
         if m.get("role") == "tool":
             out.append({"id": m.get("tool_call_id", ""),
                         "text": m.get("content") or ""})
-        elif _synthetic_message(m):
+        elif m.get("role") in ("user", "system") and _synthetic_message(m):
             continue
         else:
             break
@@ -491,17 +501,27 @@ def trailing_tool_results_openai(messages: list) -> list[dict]:
 def trailing_tool_results_anthropic(messages: list) -> list[dict]:
     """Devolve os tool_result blocks do fim do historico.
 
-    Tolerancias (bug 14/12): blocos tool_result misturados com text/image
-    na mesma mensagem user (o all() antigo descartava tudo), e mensagens
-    user sinteticas injetadas DEPOIS dos results. Para na primeira fala
+    Tolerancias (bug 14/12): blocos tool_result misturados com blocos text
+    SINTETICOS na mesma mensagem user (o all() antigo descartava tudo), e
+    mensagens user sinteticas injetadas DEPOIS dos results (incluindo
+    content: str). Fala REAL do usuario (texto ou imagem) junto do
+    tool_result NAO extrai — o achatamento preserva a fala (extrair e
+    descartar a fala silenciosamente seria pior). Para na primeira fala
     real do usuario.
     """
     for msg in reversed(messages or []):
-        if msg.get("role") != "user" or not isinstance(msg.get("content"),
-                                                       list):
+        if msg.get("role") != "user":
+            break
+        content = msg.get("content")
+        if not isinstance(content, list):
+            # content: str (valido na API) — sem tool_result possivel;
+            # sintetica -> pula e continua a busca
+            if _synthetic_message(msg):
+                continue
             break
         out = []
-        for b in msg["content"]:
+        fala_real = False
+        for b in content:
             if isinstance(b, dict) and b.get("type") == "tool_result":
                 inner = b.get("content")
                 if isinstance(inner, list):
@@ -510,10 +530,19 @@ def trailing_tool_results_anthropic(messages: list) -> list[dict]:
                                       and x.get("type") == "text")
                 out.append({"id": b.get("tool_use_id", ""),
                             "text": str(inner or "")})
-        if out:
+            elif (isinstance(b, dict) and b.get("type") == "text"
+                    and _synthetic_text(str(b.get("text", "")))):
+                continue  # system-reminder etc junto do result: ok
+            elif isinstance(b, dict) and b.get("type") == "text":
+                fala_real = True
+            else:
+                fala_real = True  # image/nao-dict: conservador
+        if out and not fala_real:
             return out
+        if out:
+            break  # fala real misturada: historico achatado preserva a fala
         if not _synthetic_message(msg):
-            break  # fala real do usuario sem tool_result: fim da busca
+            break
     return []
 
 

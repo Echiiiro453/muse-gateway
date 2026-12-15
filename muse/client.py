@@ -140,6 +140,7 @@ class MuseClient:
         self.transport: NoiseTransport | None = None
         self._lock = asyncio.Lock()
         self._waiters: list[_Waiter] = []
+        self._bg_tasks: set = set()  # POSTs de resultado em background
         self._subscribed: set[str] = set()
         # pool modo auto: conexao DEDICADA a uma unica conversa (conv:*) —
         # qualquer invoke que chegar nela (sem psid divergente) e da dona,
@@ -412,12 +413,14 @@ class MuseClient:
                             matched += 1
                     if (matched == 0 and resp.kind == "body_chunk"
                             and b'"client.invoke"' in resp.body):
-                        # invoke chegou sem nenhum waiter: fora da janela de
-                        # grace (multi-invoke atrasado) ou generator ja
-                        # fechado — o backend esperaria o resultado ate o
-                        # node_invoke_timeout sem NENHUMA pista no log
-                        print(f"[{_now()}] [reader.diag] client.invoke SEM "
-                              f"WAITER (dropped!) waiters=0", flush=True)
+                        # invoke chegou sem nenhum waiter casando: fora da
+                        # janela de grace (multi-invoke atrasado) ou
+                        # generator ja fechado — o backend esperaria o
+                        # resultado ate o node_invoke_timeout sem pista
+                        print(f"[{_now()}] [reader.diag] client.invoke "
+                              f"SEM WAITER (dropped!) "
+                              f"waiters={len(self._waiters)} "
+                              f"stream={resp.stream_id}", flush=True)
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
@@ -916,15 +919,18 @@ class MuseClient:
                         # cliente HTTP desconectou no meio do POST: o
                         # resultado TEM que chegar ao backend — abortar
                         # aqui deixava o turno pendurado ate o
-                        # node_invoke_timeout (125s) com o resultado
-                        # resolvido e nunca entregue
+                        # node_invoke_timeout (125s). Espera limitada de
+                        # 3s (POSTs normais levam ms); acima disso roda
+                        # em background — await sem limite prendia o
+                        # teardown segurando _session_lock por ate 60s
+                        # em rede lenta (review fa33ca2 achado 4A)
                         print(f"[client.continue] CANCELLED durante "
-                              f"invoke_result — POST mantido em "
-                              f"background", flush=True)
-                        try:
-                            await post
-                        except asyncio.CancelledError:
-                            pass
+                              f"invoke_result — entregando resultado "
+                              f"mesmo assim", flush=True)
+                        done, _ = await asyncio.wait({post}, timeout=3.0)
+                        if not done:
+                            self._bg_tasks.add(post)
+                            post.add_done_callback(self._bg_tasks.discard)
                         raise
                 deadline = time.monotonic() + timeout
                 grace_deadline: float | None = None

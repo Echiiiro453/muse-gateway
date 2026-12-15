@@ -668,15 +668,15 @@ class ConnPool:
 
     async def _close_idle(self) -> None:
         ttl = float(os.environ.get("MUSE_IDLE_CLOSE", "900"))
-        if ttl <= 0:
-            return
-        # purge de invokes orfaos tambem roda no sweeper (60s): sem novo
-        # request, _purge_expired_invokes so rodava na entrada de
-        # run_chat_round e invokes mortos penduravam entries pra sempre
+        # purge de invokes orfaos roda no sweeper (60s) INDEPENDENTE do
+        # MUSE_IDLE_CLOSE — antes, ttl<=0 desligava tambem o purge
+        # silenciosamente (review fa33ca2 achado 7A)
         try:
             _purge_expired_invokes(state.get("pending_invokes", {}))
         except Exception:
             pass
+        if ttl <= 0:
+            return
         now = time.monotonic()
         victims: list[PoolEntry] = []
         async with self._slot_cond:
@@ -717,12 +717,33 @@ class ConnPool:
                 pass
 
 
+# tasks best-effort em background com referencia forte (create_task sem
+# referencia pode ser coletado; excecao nao tratada gera "Task exception
+# was never retrieved" — review fa33ca2 achado 7A)
+_BG_TASKS: set = set()
+
+
+def _spawn_bg(coro) -> None:
+    t = asyncio.get_running_loop().create_task(coro)
+    _BG_TASKS.add(t)
+    t.add_done_callback(_BG_TASKS.discard)
+
+
+async def _send_expired_error(client, inv_id) -> None:
+    """Erro de invoke expirado, best-effort: NUNCA propaga (o turno ja
+    morreu; reconexao/retry aqui so geraria ruido ou exception orfa)."""
+    try:
+        await client.invoke_result(inv_id, {"error": "gateway timeout"})
+    except Exception:
+        pass
+
+
 def _purge_expired_invokes(pending: dict) -> None:
     """Expira invokes nunca resolvidos (cliente morreu antes do tool_result).
 
     Duas fases (o purge em fase única criava corrida com cliente legitimo
     lento: comando de 115s levava erro aos 110s e o resultado real aos
-    115s virava "invoke desconhecido" + turno achatado):
+    115s virava "invoke desconhecido"):
       Fase 1 (TTL 110s < 125s do node_invoke_timeout): envia resultado de
         ERRO best-effort ao backend e solta a entry (contra eviction) —
         MAS MANTENM o registro em pending, para um resultado tardio real
@@ -746,9 +767,7 @@ def _purge_expired_invokes(pending: dict) -> None:
             try:
                 if (entry is not None and entry.client.ws is not None
                         and not entry.client._closed):
-                    asyncio.get_running_loop().create_task(
-                        entry.client.invoke_result(
-                            inv_id, {"error": "gateway timeout"}))
+                    _spawn_bg(_send_expired_error(entry.client, inv_id))
             except Exception:
                 pass
             print(f"[{_now()}] [round] invoke {str(inv_id)[:8]} expirou "
@@ -1174,22 +1193,6 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
     pending: dict = state.setdefault("pending_invokes", {})
     _purge_expired_invokes(pending)
     tool_results = extract_tool_results(body, protocol)
-    if not tool_results and pending:
-        # diag perna de retorno: o cliente devolveu algo que extract_tool_
-        # results nao reconheceu; sem este log o invoke ficava orfao ate o
-        # backend dar node_invoke_timeout (125s) sem NENHUMA pista no log
-        msgs = body.get("messages", []) or []
-        last = msgs[-1] if msgs else {}
-        content = last.get("content")
-        if isinstance(content, list):
-            shapes = [b.get("type") if isinstance(b, dict) else type(b).__name__
-                      for b in content][-6:]
-        else:
-            shapes = type(content).__name__
-        print(f"[{_now()}] [round.diag] tool_results=[] mas "
-              f"pending={[str(k)[:8] for k in list(pending)[:3]]} "
-              f"last_role={last.get('role')!r} last_shapes={shapes}",
-              flush=True)
     calls = None
 
     if cfg != "auto":
@@ -1201,6 +1204,25 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
     sessions_map: dict = state.setdefault("sessions", {})
     if conv_key:
         _expire_stale_conv(sessions_map, conv_key)
+
+    if not tool_results and pending:
+        # diag perna de retorno (review fa33ca2 2B): filtrado por
+        # pool_key — pending e GLOBAL (todas as conversas); sem o filtro,
+        # request de conversa paralela gerava ruido falso
+        conv_pending = [str(k)[:8] for k, v in pending.items()
+                        if v.get("key") == pool_key or v.get("key") is None]
+        if conv_pending:
+            msgs = body.get("messages", []) or []
+            last = msgs[-1] if msgs else {}
+            content = last.get("content")
+            if isinstance(content, list):
+                shapes = [b.get("type") if isinstance(b, dict)
+                          else type(b).__name__ for b in content][-6:]
+            else:
+                shapes = type(content).__name__
+            print(f"[{_now()}] [round.diag] tool_results=[] mas pending="
+                  f"{conv_pending[:3]} last_role={last.get('role')!r} "
+                  f"last_shapes={shapes}", flush=True)
 
     # ---------- continuacao de turno (mensagens terminam com tool results) ----------
     if tool_results:
@@ -1215,13 +1237,6 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             and not r["entry"].client._closed
             and r["entry"].client._gen == r.get("conn_gen")
             for r in known)
-        # discard FORA do if alive: com alive=False o id ficava preso em
-        # entry.pending_invoke_ids para sempre (entry imune a eviction e
-        # idle close — vazamento de slot do pool, review 15/12)
-        for r in known:
-            e = r.get("entry")
-            if e is not None:
-                e.pending_invoke_ids.discard(r["invoke_id"])
         if known and not alive:
             e0 = known[0].get("entry")
             print(f"[{_now()}] [round.diag] continuacao inviavel "
@@ -1229,6 +1244,17 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                   f"gen_client={getattr(e0.client, '_gen', '?') if e0 else '-'} "
                   f"gen_conn={known[0].get('conn_gen')}",
                   flush=True)
+            # anti-leak (review 15/12): no caminho INVIavel o discard tem
+            # que rodar fora do acquire, senao o id fica preso na entry
+            # para sempre (imune a eviction/idle-close)
+            for r in known:
+                e = r.get("entry")
+                if e is not None:
+                    e.pending_invoke_ids.discard(r["invoke_id"])
+        # caminho alive: discard DENTRO do pool.acquire — antes do lock a
+        # entry ficaria com in_flight=0 + pending vazio numa janela em que
+        # LRU/idle-close podia evita-la e o continue_turn abriria conn nova
+        # (review fa33ca2 achado 2A)
         if alive:
             r0 = known[0]
             session_id = r0["session_id"]
@@ -1238,7 +1264,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             print(f"[{_now()}] [round] tool_results={[i[:8] for i, _ in to_send]} "
                   f"session={session_id[:8]} conn={r0['key'][:16]}", flush=True)
             async with pool.acquire(r0["key"]) as entry:
-                # discard ja feito acima (fora do if alive — anti-leak)
+                for r in known:
+                    entry.pending_invoke_ids.discard(r["invoke_id"])
                 flt = ToolCallFilter()
                 full = ""
                 try:

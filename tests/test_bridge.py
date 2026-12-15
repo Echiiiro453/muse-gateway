@@ -315,6 +315,79 @@ def test_anthropic_para_em_fala_real_sem_tool_result():
     assert trailing_tool_results_anthropic(messages) == []
 
 
+# ---------- hotfix review fa33ca2 ----------
+
+def test_openai_nao_atravessa_assistant_com_tool_calls():
+    # review fa33ca2 1A: assistant com content=None (todo tool-call chain)
+    # era pulado como "sintetico" e puxava tool results de turnos ANTERIORES
+    messages = [
+        {"role": "user", "content": "pergunta antiga"},
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "call_antigo", "function": {"name": "f"}}]},
+        {"role": "tool", "tool_call_id": "call_antigo", "content": "velho"},
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "call_novo", "function": {"name": "f"}}]},
+        {"role": "tool", "tool_call_id": "call_novo", "content": "novo"},
+    ]
+    assert trailing_tool_results_openai(messages) == [
+        {"id": "call_novo", "text": "novo"},
+    ]
+
+
+def test_openai_assistant_com_texto_para_a_busca():
+    messages = [
+        {"role": "tool", "tool_call_id": "call_1", "content": "r1"},
+        {"role": "assistant", "content": "texto real"},
+    ]
+    assert trailing_tool_results_openai(messages) == []
+
+
+def test_marker_com_atributo_xml_e_sintetico():
+    # review fa33ca2 1B: o harness injeta <background-result kind="...">
+    # com atributos — startswith("<background-result>") dava False
+    from muse.bridge import _synthetic_message
+    assert _synthetic_message(
+        {"role": "user", "content": '<background-result kind="subagent">x</background-result>'})
+    assert _synthetic_message(
+        {"role": "user", "content": "<system-reminder >com espaco</system-reminder>"})
+
+
+def test_anthropic_user_sintetica_com_content_str_e_pulada():
+    # review fa33ca2 1B: content str em user anthropic quebrava o loop
+    messages = [
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "r1"},
+        ]},
+        {"role": "user", "content": "<system-reminder>nota</system-reminder>"},
+    ]
+    assert trailing_tool_results_anthropic(messages) == [
+        {"id": "tu_1", "text": "r1"},
+    ]
+
+
+def test_anthropic_fala_real_misturada_nao_extrai_nem_descarta():
+    # review fa33ca2 1C: tool_result + texto REAL na mesma mensagem —
+    # extrair e descartar a fala silenciosamente seria pior que achatamento
+    messages = [
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "r1"},
+            {"type": "text", "text": "pare e faca outra coisa"},
+        ]},
+    ]
+    assert trailing_tool_results_anthropic(messages) == []
+
+
+def test_synthetic_message_edge_types():
+    # review fa33ca2 1D: None sintetico; tool_calls nunca; tipos atipicos
+    from muse.bridge import _synthetic_message
+    assert _synthetic_message({"role": "user", "content": None})
+    assert not _synthetic_message({"role": "user", "content": 123})
+    assert not _synthetic_message(
+        {"role": "assistant", "tool_calls": [{"id": "x"}], "content": None})
+    assert _synthetic_message({"role": "user", "content": []})
+    assert not _synthetic_message({"role": "user", "content": {}})
+
+
 # ---------- last_user_images ----------
 
 def test_last_user_images_so_da_ultima_mensagem():
