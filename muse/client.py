@@ -28,6 +28,12 @@ APP_ID = "hatch-web"
 APP_VERSION = "2"
 BASE = "https://muse.ai"
 
+# Defaults de chat() via env (QoS 15/12): deadline global do turno e idle
+# de "pensando". Nunca dispararam em producao (0 no log inteiro), mas
+# geracao lenta do backend nao deve exigir redeploy pra folgar.
+CHAT_TIMEOUT_DEFAULT = float(os.environ.get("MUSE_CHAT_TIMEOUT") or 300)
+CHAT_IDLE_DEFAULT = float(os.environ.get("MUSE_CHAT_IDLE") or 90)
+
 
 def _now() -> str:
     """Timestamp local HH:MM:SS para as linhas de Invoke (pericia de
@@ -706,8 +712,9 @@ class MuseClient:
                 await self.connect(force_new_token=True)
         raise MuseError("open_session: inalcancavel")
 
-    async def chat(self, session_id: str, message: str, timeout: float = 300.0,
-                   idle_timeout: float = 90.0, items: list | None = None):
+    async def chat(self, session_id: str, message: str,
+                   timeout: float | None = None,
+                   idle_timeout: float | None = None, items: list | None = None):
         """Async generator de eventos NDJSON do chat, filtrados por sessao.
 
         Lock POR SESSAO: conversas diferentes rodam em paralelo sem misturar
@@ -715,11 +722,19 @@ class MuseClient:
         local) ou delta.message_done final (com fallback de texto via
         transcript se nada streamou).
 
+        timeout/idle_timeout default via env (MUSE_CHAT_TIMEOUT /
+        MUSE_CHAT_IDLE): geracoes longas (relatorios de 2k+ palavras medidos
+        a 35s) estao MUITO longe dos defaults 300s/90s, mas um backend lento
+        pode precisar de folga sem redeploy — configuravel por ambiente.
+
         items: anexos multimodais (schema nativo do chat.stream):
           {type: "image", mime_type, data_base64, filename}       (< 10 MB)
           {type: "file",   mime_type, data_base64, filename}      (inline)
           {type: "file_ref", mime_type, path, filename}           (pos upload)
         """
+        timeout = CHAT_TIMEOUT_DEFAULT if timeout is None else timeout
+        idle_timeout = (CHAT_IDLE_DEFAULT if idle_timeout is None
+                        else idle_timeout)
         retries = 0
         while retries < 3:
             await self._connect_restored()

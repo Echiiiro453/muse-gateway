@@ -262,11 +262,18 @@ def _save_sessions() -> None:
 
 
 def compute_conv_key(body: dict, protocol: str) -> str:
-    """Chave estavel da conversa: sha256(system + primeiro user)[:24].
+    """Chave estavel da conversa: sha256(user + system + primeiro user)[:24].
 
     O OpenCode envia o historico completo a cada turno, entao o prefixo
     (system + 1a mensagem user) e estavel dentro de uma conversa e distinto
     entre conversas paralelas (incl. subagents).
+
+    O campo padrao ``user`` (OpenAI) / ``metadata.user_id`` (Anthropic),
+    quando presente, entra no seed: 2 clientes diferentes com system+
+    primeira-mensagem IDENTICOS (ex.: 2 scripts de bateria repetidos)
+    colidiam na MESMA chave e retomavam a mesma sessao emaranhada — o
+    dogfood trunc 15/12 repetiu respostas por causa disso. Clientes que
+    nao mandam ``user`` (OpenCode) tem hash identico ao de antes.
     """
     if protocol == "openai":
         norm = bridge.openai_messages_to_norm(body.get("messages", []))
@@ -280,7 +287,9 @@ def compute_conv_key(body: dict, protocol: str) -> str:
         if e.get("role") == "user" and e.get("text", "").strip():
             first_user = e["text"].strip()
             break
-    seed = f"{sys_text}\n---\n{first_user}"
+    user = str(body.get("user")
+               or (body.get("metadata") or {}).get("user_id") or "").strip()
+    seed = f"{user}\n---\n{sys_text}\n---\n{first_user}"
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
@@ -795,7 +804,8 @@ AGENT_DISCIPLINE = """DISCIPLINA DE AGENTE — OBRIGATÓRIA, aplica-se a todo o 
 2. Nunca encerre o turno enquanto houver trabalho pendente: só encerre com (a) o ENTREGÁVEL FINAL completo pedido pelo usuário, ou (b) uma chamada de ferramenta em andamento.
 3. Texto é entregável: só escreva quando for o resultado final ou um resultado parcial JÁ concluído. Anúncio de ação sem execução é proibido.
 4. Continue trabalhando até a tarefa estar 100% concluída — não pare pedindo permissão ou confirmação para prosseguir.
-5. Passo falhou? Tente a alternativa imediatamente no mesmo turno; só relate a falha se TODAS as alternativas razoáveis esgotarem."""
+5. Passo falhou? Tente a alternativa imediatamente no mesmo turno; só relate a falha se TODAS as alternativas razoáveis esgotarem.
+6. Ações independentes entre si? Emita TODAS as chamadas de ferramenta NO MESMO turno (em paralelo, num único bloco) — NÃO espere o resultado de uma para emitir a outra. Só serialize quando uma chamada depender da saída da anterior. Exemplo: ler dois arquivos distintos = 2 chamadas no mesmo turno."""
 
 # Turno de recuperacao: disparado pelo gateway quando uma continuacao apos
 # tool results termina em silencio ou num ANUNCIO (o modelo às vezes encerra
@@ -814,6 +824,13 @@ _PREAMBLE_RE = re.compile(
     r"let me |i'll |i will |reading |first[,.:] |primeiro[,.:] |iniciando |"
     r"comec|agora vou|agora vamos|deixa (eu )?(vou|ver|ler|confer))",
     re.IGNORECASE)
+
+# Observabilidade do resgate (dogfood trunc 15/12): quantos cortes do
+# backend, quantos nudges dispararam e como cada um terminou. Exposto no
+# /healthz ("rescue") — na bateria de estresse os mecanismos rodaram
+# invisiveis; com os contadores, taxa de resgate vira leitura, nao inference.
+_RESCUE = {"interrupted_vistos": 0, "nudges": 0, "retry_vazio": 0,
+           "nudge_skip": 0, "nudge_suffix": 0, "nudge_replace": 0}
 
 
 def _deve_nudge(full: str, calls, md_status: str) -> bool:
@@ -893,8 +910,10 @@ def _nudge_delivery(full: str, best: str) -> tuple[str, str]:
     """
     f, b = full.strip(), best.strip()
     if f and b == f:
+        _RESCUE["nudge_skip"] += 1
         return "skip", ""
     if f and b.startswith(f):
+        _RESCUE["nudge_suffix"] += 1
         return "suffix", b[len(f):]
     if f and len(f) >= 30:
         # preambulo re-emitido com pequenas variacoes no inicio do best
@@ -902,11 +921,14 @@ def _nudge_delivery(full: str, best: str) -> tuple[str, str]:
         # tudo ate o fim da ocorrencia literal do texto ja entregue
         idx = b.find(f)
         if 0 < idx <= 60:
+            _RESCUE["nudge_suffix"] += 1
             return "suffix", b[idx + len(f):]
     if f:
+        _RESCUE["nudge_replace"] += 1
         return "replace", "\n\n" + best
     # nada foi entregue ainda (continuacao silenciosa/suprimida): o
     # entregavel entra limpo, sem separador
+    _RESCUE["nudge_replace"] += 1
     return "replace", best
 
 # Lembrete de recencia: colado no FIM do prompt achatado (modelos pesam o
@@ -1169,6 +1191,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 if name == "delta.message_done":
                     completed = True
                     st = (ev.get("payload") or {}).get("status")
+                    if st == "interrupted":
+                        _RESCUE["interrupted_vistos"] += 1
                     if st == "interrupted" and rec["chars"]:
                         # dogfood trunc 15/12: distinguir "backend cortou no
                         # meio com texto parcial" de corte no gateway
@@ -1431,6 +1455,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                               f"{'silenciosa' if not full else 'preambulo'}"
                               f"{' interrupted' if md_status == 'interrupted' else ''}"
                               f" — nudge (text_len={len(full)})", flush=True)
+                        _RESCUE["nudges"] += 1
                         flt_n = ToolCallFilter()
                         best = ""
                         nudge_status = "?"
@@ -1639,6 +1664,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                     break
                 print(f"[round] resposta vazia — retry 1/1 "
                       f"session={session_id[:8]}", flush=True)
+                _RESCUE["retry_vazio"] += 1
             # resgate de turno NOVO: o modelo anuncia e encerra sem
             # entregavel (falso-sucesso A/A2) ou o backend corta no meio
             # (interrupted). Mesma maquinaria da continuacao pos-tool —
@@ -1652,6 +1678,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                       f"{'silencioso' if not full else 'preambulo'}"
                       f"{' interrupted' if md_status == 'interrupted' else ''}"
                       f" — nudge (text_len={len(full)})", flush=True)
+                _RESCUE["nudges"] += 1
                 best = ""
                 nudge_status = "?"
                 for n_att in range(2):
@@ -2127,10 +2154,10 @@ async def healthz():
             status, body = await client.request("GET", "/identity", timeout=15)
             return {"ok": status == 200, "vm_id": client._vm_id,
                     "noise": client.ws is not None, "version": "0.5.0",
-                    "pool": pool.stats()}
+                    "pool": pool.stats(), "rescue": dict(_RESCUE)}
     except Exception as e:
         return {"ok": False, "error": str(e), "version": "0.5.0",
-                "pool": pool.stats()}
+                "pool": pool.stats(), "rescue": dict(_RESCUE)}
 
 
 # ---------------- dashboard ao vivo (/live) ----------------
