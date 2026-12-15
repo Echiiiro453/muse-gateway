@@ -36,6 +36,32 @@ Works with tools that speak the OpenAI or Anthropic wire protocols:
 
 ## How it works
 
+```mermaid
+flowchart LR
+    C["Agent harnesses<br/>OpenCode · Claude Code · OpenAI/Anthropic SDKs"]
+
+    subgraph GW["muse-gateway · 127.0.0.1:18081"]
+        AUTH["GatewayGuard<br/>loopback bind · Bearer/x-api-key · host allowlist"]
+        POOL["ConnPool (max_conns=6)<br/>1 conversation = 1 dedicated connection<br/>standby pre-warmed with pre-materialized sessions"]
+        RESC["Turn-rescue machinery<br/>empty-retry · nudges · reannouncer"]
+        KEEP["Cookie keepalive loop<br/>rotates session cookies every 600s"]
+    end
+
+    subgraph M["Meta Muse backend (muse.ai)"]
+        TOK["/api/hatch/token<br/>auth_token ~25 min"]
+        WS["wss:// Noise_XX_25519 handshake<br/>protobuf RPC: chat/subscribe · register-capabilities ·<br/>chat/stream · client.invoke ⇄ invoke-result (native tools)"]
+    end
+
+    C -->|"OpenAI / Anthropic wire protocol"| AUTH
+    AUTH --> POOL
+    POOL --> RESC
+    POOL -->|"lazy refresh + keepalive"| TOK
+    POOL -->|"encrypted protobuf frames — no browser, no Chromium"| WS
+    KEEP -.->|"/api/session"| M
+```
+
+Raw protocol flow:
+
 ```
 Browser session (cookies)
         |

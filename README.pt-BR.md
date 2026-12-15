@@ -37,6 +37,32 @@ etc.
 
 ## Como funciona
 
+```mermaid
+flowchart LR
+    C["Agentes / harnesses<br/>OpenCode · Claude Code · SDKs OpenAI/Anthropic"]
+
+    subgraph GW["muse-gateway · 127.0.0.1:18081"]
+        AUTH["GatewayGuard<br/>bind loopback · Bearer/x-api-key · allowlist de hosts"]
+        POOL["ConnPool (max_conns=6)<br/>1 conversa = 1 conexao dedicada<br/>standby pre-aquecida com sessoes pre-materializadas"]
+        RESC["Maquinaria de resgate de turnos<br/>retry vazio · nudges · reannouncer"]
+        KEEP["Loop de keepalive de cookies<br/>rotaciona cookies de sessao a cada 600s"]
+    end
+
+    subgraph M["Backend Meta Muse (muse.ai)"]
+        TOK["/api/hatch/token<br/>auth_token ~25 min"]
+        WS["wss:// handshake Noise_XX_25519<br/>RPC protobuf: chat/subscribe · register-capabilities ·<br/>chat/stream · client.invoke ⇄ invoke-result (tools nativas)"]
+    end
+
+    C -->|"protocolo wire OpenAI / Anthropic"| AUTH
+    AUTH --> POOL
+    POOL --> RESC
+    POOL -->|"refresh preguicoso + keepalive"| TOK
+    POOL -->|"frames protobuf criptografados — sem browser, sem Chromium"| WS
+    KEEP -.->|"/api/session"| M
+```
+
+Fluxo bruto do protocolo:
+
 ```
 Sessao do browser (cookies)
         |
