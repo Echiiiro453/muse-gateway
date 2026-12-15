@@ -954,6 +954,12 @@ async def ensure_tools_registered(entry: PoolEntry, tools: list[dict]) -> dict:
     return {"registered": len(wanted)}
 
 
+def _now() -> str:
+    """Timestamp local HH:MM:SS para as linhas de invoke (pericia de
+    timing da perna de retorno — node_invoke_timeout de 125s)."""
+    return time.strftime("%H:%M:%S")
+
+
 def extract_tool_results(body: dict, protocol: str) -> list[dict]:
     if protocol == "openai":
         return bridge.trailing_tool_results_openai(body.get("messages", []))
@@ -997,7 +1003,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     Cada turno também alimenta o dashboard /live (LIVE_TURNS).
     """
     if listen_only:
-        print(f"[round] continue_turn session={session_id[:8]} "
+        print(f"[{_now()}] [round] continue_turn session={session_id[:8]} "
               f"results={len(invoke_results or [])}", flush=True)
         agen = client.continue_turn(session_id, invoke_results or [],
                                     pre_text=pre_text)
@@ -1172,7 +1178,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             pre_text = known[-1].get("pre_text") or ""
             to_send = [(r["invoke_id"], tr["text"])
                        for r, tr in zip(inv_recs, tool_results) if r]
-            print(f"[round] tool_results={[i[:8] for i, _ in to_send]} "
+            print(f"[{_now()}] [round] tool_results={[i[:8] for i, _ in to_send]} "
                   f"session={session_id[:8]} conn={r0['key'][:16]}", flush=True)
             async with pool.acquire(r0["key"]) as entry:
                 for r in known:

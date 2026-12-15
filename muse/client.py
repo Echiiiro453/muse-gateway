@@ -27,6 +27,12 @@ NOISE_PATH = "/v1/noise"
 APP_ID = "hatch-web"
 APP_VERSION = "2"
 BASE = "https://muse.ai"
+
+
+def _now() -> str:
+    """Timestamp local HH:MM:SS para as linhas de Invoke (pericia de
+    timing da perna de retorno — node_invoke_timeout de 125s)."""
+    return time.strftime("%H:%M:%S")
 TOKEN_TTL_S = 25 * 60
 HEARTBEAT_S = 20
 
@@ -803,7 +809,7 @@ class MuseClient:
                                     mine = self._invoke_mine(
                                         resp.stream_id, p, session_id,
                                         own_stream=stream_id)
-                                    print(f"[client.invoke seen] "
+                                    print(f"[{_now()}] [client.invoke seen] "
                                           f"stream={resp.stream_id} "
                                           f"invoke={str(p.get('invoke_id'))[:8]} "
                                           f"cmd={p.get('command_id')} "
@@ -950,7 +956,7 @@ class MuseClient:
                                 resp.stream_id, p, session_id,
                                 own_stream=self._session_chat_stream.get(
                                     session_id))
-                            print(f"[client.invoke seen] "
+                            print(f"[{_now()}] [client.invoke seen] "
                                   f"stream={resp.stream_id} "
                                   f"invoke={str(p.get('invoke_id'))[:8]} "
                                   f"cmd={p.get('command_id')} "
@@ -1135,9 +1141,9 @@ class MuseClient:
         status, resp = await self.request("POST", "/client/invoke-result",
                                           body, timeout=30)
         out = {"status": status, "body": resp.decode("utf-8", "replace")[:200]}
-        print(f"[invoke_result] {invoke_id[:8]} -> {out}", flush=True)
+        print(f"[{_now()}] [invoke_result] {invoke_id[:8]} -> {out}", flush=True)
         if status != 200:
-            print(f"[invoke_result] ERRO {invoke_id[:8]} status={status} body={out['body']!r}", flush=True)
+            print(f"[{_now()}] [invoke_result] ERRO {invoke_id[:8]} status={status} body={out['body']!r}", flush=True)
         return out
 
     async def chat_text(self, session_id: str, message: str,
