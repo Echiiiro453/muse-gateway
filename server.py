@@ -816,6 +816,43 @@ _PREAMBLE_RE = re.compile(
     re.IGNORECASE)
 
 
+def _reannouncer(pre_text: str):
+    """Fábrica do supressor de re-anúncio na continuação.
+
+    O modelo costuma repetir na continuacao a MESMA abertura que ja
+    streamou no turno do invoke (pre_text) — o cliente via o preambulo
+    2x (dogfood trunc B1: 89 chars duplicados). Consome o texto chunk a
+    chunk enquanto casa literalmente com pre_text; se divergir, devolve
+    tudo o que foi suprimido (nao era re-anuncio). Limite de 400 chars:
+    pre_text pode conter mais que o preambulo, e re-anuncio longo demais
+    ja nao e abertura.
+    """
+    pre = pre_text[:400] if pre_text else ""
+    state = {"consumed": 0, "diverged": not pre}
+
+    def feed(vis: str) -> str:
+        if state["diverged"] or not vis:
+            return vis
+        k = 0
+        consumed = state["consumed"]
+        while (k < len(vis) and consumed + k < len(pre)
+               and vis[k] == pre[consumed + k]):
+            k += 1
+        if k == len(vis) and consumed + k < len(pre):
+            # chunk inteiro faz parte do re-anuncio: suprime
+            state["consumed"] = consumed + k
+            return ""
+        if consumed + k >= len(pre):
+            # re-anuncio completo dentro deste chunk: emite o resto
+            state["diverged"] = True
+            return vis[k:]
+        # divergiu no meio do chunk: restaura o suprimido + resto
+        state["diverged"] = True
+        return pre[:consumed + k] + vis[k:]
+
+    return feed
+
+
 def _nudge_delivery(full: str, best: str) -> tuple[str, str]:
     """Como entregar o texto do nudge dado o que ja foi streamado ao cliente.
 
@@ -1105,11 +1142,20 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 name = ev.get("event")
                 if name in ("client.invoke", "delta.message_done",
                             "delta.tool_start", "delta.tool_done"):
+                    extra = (f"text_len={rec['chars']}"
+                             if name == "delta.message_done" else "")
                     print(f"[chat_ev] {name} session={session_id[:8]} "
-                          f"{_short_payload(ev.get('payload', {}))}",
+                          f"{_short_payload(ev.get('payload', {}))} {extra}",
                           flush=True)
                 if name == "delta.message_done":
                     completed = True
+                    st = (ev.get("payload") or {}).get("status")
+                    if st == "interrupted" and rec["chars"]:
+                        # dogfood trunc 15/12: distinguir "backend cortou no
+                        # meio com texto parcial" de corte no gateway
+                        print(f"[chat_ev] DIAG: turno interrupted COM texto "
+                              f"parcial ({rec['chars']} chars) — corte no "
+                              f"BACKEND, nao no gateway", flush=True)
                 # client.invoke NAO encerra aqui: o generator do client fica
                 # vivo na janela de grace coletando invokes PARALELOS e
                 # encerra sozinho (StopAsyncIteration -> completed acima).
@@ -1300,6 +1346,10 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                 full = ""
                 try:
                     streamed = ""  # o que o cliente EFETIVAMENTE recebeu
+                    # supressao do re-anuncio: o modelo repete a abertura
+                    # do turno do invoke na continuacao (pre_text) e o
+                    # cliente via o preambulo 2x (dogfood trunc B1)
+                    reann = _reannouncer(pre_text)
                     async for kind, ev in chat_events(
                             request, entry.client, "", listen_only=True,
                             session_id=session_id,
@@ -1333,6 +1383,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                             full += t
                             vis = flt.feed(t)
                             if vis:
+                                vis = reann(vis)
+                            if vis:
                                 streamed += vis
                                 yield ("text", vis)
                     # flush do filtro ANTES do nudge: o tail pertence ao 1o
@@ -1340,8 +1392,10 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                     # chunks no SSE (achado 4 do review 15/12)
                     tail = flt.flush()
                     if tail:
-                        streamed += tail
-                        yield ("text", tail)
+                        tail = reann(tail)
+                        if tail:
+                            streamed += tail
+                            yield ("text", tail)
                     if not calls and (len(full) < 250 or
                                       (len(full) < 400 and
                                        _PREAMBLE_RE.search(full[:120]))) and \
