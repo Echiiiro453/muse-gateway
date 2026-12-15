@@ -229,6 +229,8 @@ claude
 | `MUSE_PREWARM` | `1` | Keep standby connections pre-warmed (TLS + Noise + empty session done in background); arriving conversations inherit them — removes ~3-5s from first-turn latency. `0` disables |
 | `MUSE_PREWARM_N` | `2` | Number of standby connections. `2` covers the OpenCode pattern: a session's first run fires a title-generation request (no tools) and the main agent request together — each inherits one |
 | `MUSE_AGENT_DISCIPLINE` | `1` | Inject an agent-discipline block into every prompt's system section (stops intent-only preamble turns; set `0` to disable) |
+| `MUSE_KEEPALIVE_S` | `600` | Seconds between cookie-session renewals (`GET /api/session`, rotated cookies merged back into the cookie file atomically). `0` disables |
+| `MUSE_SSE_KEEPALIVE_S` | `15` | Seconds between SSE `: keepalive` comments while waiting for the first token. `0` disables |
 
 `GET /healthz` (requires the API key) reports VM status, Noise state and pool
 statistics. `GET /debug/tasks` (same API key) dumps suspended asyncio task

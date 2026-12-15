@@ -57,6 +57,73 @@ state: dict = {}
 LIVE_TURNS: deque = deque(maxlen=8)
 
 
+def _env_seconds(name: str, default: float) -> float:
+    """Segundos via env, 0 = desabilitado; invalido/negativo = default."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if val >= 0 else default
+
+
+class PoolBusyError(MuseError):
+    """Pool saturado sem chance de liberar no horizonte: HTTP 429."""
+
+    def __init__(self, message: str):
+        super().__init__(message, status=429, kind="pool_busy")
+
+
+# Keepalive de cookies (A): contadores expostos no /healthz.
+_KEEPALIVE = {"renovacoes": 0, "falhas": 0, "ultimo_ts": None}
+
+
+async def _keepalive_once(client=None) -> bool:
+    """Uma renovacao de cookies; nunca levanta (loop segue vivo)."""
+    client = client or state.get("keepalive_client")
+    if client is None:
+        return False
+    try:
+        status, changed = await asyncio.to_thread(
+            client.renew_session_cookies)
+    except Exception as e:
+        _KEEPALIVE["falhas"] += 1
+        _KEEPALIVE["ultimo_ts"] = time.time()
+        print(f"[keepalive] falha: {e!r}", flush=True)
+        return False
+    _KEEPALIVE["ultimo_ts"] = time.time()
+    if status == 200:
+        _KEEPALIVE["renovacoes"] += 1
+        print(f"[keepalive] sessao renovada "
+              f"(cookies_mudaram={changed})", flush=True)
+        return True
+    _KEEPALIVE["falhas"] += 1
+    if status in (401, 403):
+        # sessao logada expirou de verdade: estado legitimo que o
+        # operador precisa ver (arquivo de cookies novo), sem crash
+        print(f"[keepalive] sessao rejeitada (HTTP {status})", flush=True)
+    else:
+        print(f"[keepalive] falha: HTTP {status}", flush=True)
+    return False
+
+
+async def _keepalive_loop(interval: float | None = None) -> None:
+    """Renova os cookies a cada MUSE_KEEPALIVE_S (default 600, 0=off).
+
+    Dorme primeiro (padrao muse2api): o startup ja exercita a sessao
+    via prewarm/token; a renovacao importa na escala de dias.
+    """
+    if interval is None:
+        interval = _env_seconds("MUSE_KEEPALIVE_S", 600.0)
+    if interval <= 0:
+        return
+    while True:
+        await asyncio.sleep(interval)
+        await _keepalive_once()
+
+
 class _BodyTooLarge(Exception):
     """Body excedeu 64MB lendo em chunks (S2 do review seguranca)."""
 
@@ -178,16 +245,37 @@ async def lifespan(_app: FastAPI):
             max_conns=int(os.environ.get("MUSE_MAX_CONNS", "6")))
     state["pool"].start_idle_sweeper()
     asyncio.get_running_loop().create_task(state["pool"].prewarm())
+    # keepalive de cookies (A): client dedicado (nao ocupa slot do pool);
+    # merge no arquivo e os clients do pool pegam pelo hot-reload de mtime
+    keepalive_s = _env_seconds("MUSE_KEEPALIVE_S", 600.0)
+    if keepalive_s > 0 and "keepalive_task" not in state:
+        state["keepalive_client"] = MuseClient(
+            state["cookies_file"], shared=state["pool"].shared_token)
+        state["keepalive_task"] = asyncio.get_running_loop().create_task(
+            _keepalive_loop(keepalive_s))
     print(f"[startup] mode={state.get('session')} "
           f"max_conns={state['pool'].max_conns} "
           f"idle_close={os.environ.get('MUSE_IDLE_CLOSE', '900')}s "
           f"prewarm={os.environ.get('MUSE_PREWARM', '1')}"
           f"(N={state['pool'].standby_n}) "
           f"cached_sessions={len(state['sessions'])} "
-          f"agent_discipline={AGENT_DISCIPLINE_ENABLED}", flush=True)
+          f"agent_discipline={AGENT_DISCIPLINE_ENABLED} "
+          f"keepalive={_env_seconds('MUSE_KEEPALIVE_S', 600.0):g}s "
+          f"sse_keepalive={_env_seconds('MUSE_SSE_KEEPALIVE_S', 15.0):g}s",
+          flush=True)
     try:
         yield
     finally:
+        ka_task = state.pop("keepalive_task", None)
+        if ka_task is not None:
+            ka_task.cancel()
+            await asyncio.gather(ka_task, return_exceptions=True)
+        ka_client = state.pop("keepalive_client", None)
+        if ka_client is not None:
+            try:
+                ka_client._http.close()
+            except Exception:
+                pass
         pool = state.get("pool")
         if pool is not None:
             await pool.close_all()
@@ -433,6 +521,25 @@ class PoolEntry:
         self.standby_sid_at: float = 0.0  # monotonic da materializacao
 
 
+def _is_session_invalid(e: BaseException) -> bool:
+    """Erro que invalida o mapeamento conversa->sessao/conexao (D).
+
+    chat.stream com status != 200 (apos os retries do client) ou falha
+    de auth (401/403 em API/subscribe/open_session). PoolBusy e erros
+    genericos NAO derrubam a conversa.
+    """
+    if not isinstance(e, MuseError) or isinstance(e, PoolBusyError):
+        return False
+    if getattr(e, "kind", None) == "chat_stream":
+        return True
+    if getattr(e, "status", None) in (401, 403):
+        return True
+    msg = str(e)
+    return msg.startswith("chat.stream:") or "401" in msg and (
+        "API /api/" in msg or "subscribe" in msg) or "403" in msg and (
+        "API /api/" in msg or "subscribe" in msg)
+
+
 class ConnPool:
     """Pool de conexoes Muse — 1 por conversa (modo auto).
 
@@ -477,6 +584,12 @@ class ConnPool:
                                        for e in self.entries.values()),
                 "standby": sum(1 for k in self.entries
                                if k.startswith(self.STANDBY_PREFIX))}
+
+    def _pool_busy_error(self) -> PoolBusyError:
+        occupied = self.max_conns - len(self._free_slots)
+        return PoolBusyError(
+            f"pool ocupado ({occupied}/{self.max_conns} conexoes em uso) "
+            f"— tente de novo em instantes ou aumente MUSE_MAX_CONNS")
 
     async def _get(self, key: str, needs_node: bool) -> PoolEntry:
         async with self.lock:
@@ -578,10 +691,19 @@ class ConnPool:
                         slot = victim.slot
                         break
                     remaining = deadline - time.monotonic()
+                    # Fail-fast (C): todas as conexoes ocupadas ha pelo
+                    # menos o horizonte de espera inteiro = turnos longos,
+                    # nenhuma tende a liberar dentro do timeout. Esperar
+                    # so atrasaria o 429 (padrao _fail_fast do muse2api).
+                    # Burst recente (< horizonte) ainda espera: turno
+                    # curto pode liberar a qualquer momento.
+                    blockers = list(self.entries.values())
+                    if blockers and all(
+                            time.monotonic() - c.last_used
+                            >= self.SATURATED_WAIT_S for c in blockers):
+                        raise self._pool_busy_error()
                     if remaining <= 0:
-                        raise MuseError(
-                            "pool de conexoes saturado (todos os turnos "
-                            "ativos) — aumente MUSE_MAX_CONNS")
+                        raise self._pool_busy_error()
                     try:
                         await asyncio.wait_for(
                             self._slot_cond.wait(), timeout=remaining)
@@ -632,11 +754,35 @@ class ConnPool:
         except Exception:
             pass
 
+    async def _drop_conv(self, key: str, entry: PoolEntry | None) -> None:
+        """Purga mapeamento stale da conversa (D): entry do pool +
+        sid persistido, em vez de esperar o TTL de 45min. Com invokes
+        pendentes a entry fica (a continuacao depende dela)."""
+        conv_key = key[5:] if key.startswith("conv:") else None
+        if conv_key:
+            smap = state.get("sessions")
+            if isinstance(smap, dict) and smap.pop(conv_key, None) is not None:
+                _save_sessions()
+        if (entry is not None and not entry.pending_invoke_ids
+                and entry.in_flight <= 1):
+            await self._drop(entry)
+        print(f"[pool] drop {key[:24]} por erro de sessao invalida",
+              flush=True)
+
     @asynccontextmanager
-    async def acquire(self, key: str):
-        e = await self._get(key, needs_node=key != "__control__")
+    async def acquire(self, key: str, drop_on_session_error: bool = False):
+        try:
+            e = await self._get(key, needs_node=key != "__control__")
+        except MuseError as ex:
+            if drop_on_session_error and _is_session_invalid(ex):
+                await self._drop_conv(key, self.entries.get(key))
+            raise
         try:
             yield e
+        except MuseError as ex:
+            if drop_on_session_error and _is_session_invalid(ex):
+                await self._drop_conv(key, e)
+            raise
         finally:
             async with self._slot_cond:
                 e.in_flight = max(0, e.in_flight - 1)
@@ -1257,7 +1403,7 @@ def _short_payload(p) -> str:
 
 
 async def chat_events(request: Request, client: MuseClient, prompt: str,
-                      idle: float = 15.0, listen_only: bool = False,
+                      idle: float | None = None, listen_only: bool = False,
                       session_id: str | None = None,
                       invoke_results: list | None = None,
                       pre_text: str = "",
@@ -1296,6 +1442,11 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     }
     _t0 = time.monotonic()
     LIVE_TURNS.appendleft(rec)  # maxlen evicta sozinho
+    # SSE keepalive (B): ping so ANTES do 1o token/invoke, a cada
+    # MUSE_SSE_KEEPALIVE_S (default 15, 0 desabilita)
+    if idle is None:
+        idle = _env_seconds("MUSE_SSE_KEEPALIVE_S", 15.0)
+    got_output = False
     last = time.monotonic()
     nxt = asyncio.ensure_future(agen.__anext__())
     completed = False
@@ -1310,9 +1461,13 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 return
             # asyncio.wait NAO cancela a task no timeout (wait_for cancelaria
             # o __anext__ e mataria o generator no meio do subscribe/envio)
-            done, _ = await asyncio.wait({nxt}, timeout=1.0)
+            wait_t = 1.0
+            if idle > 0 and not got_output:
+                wait_t = min(1.0, max(0.01, idle))
+            done, _ = await asyncio.wait({nxt}, timeout=wait_t)
             if not done:
-                if time.monotonic() - last > idle:
+                if (idle > 0 and not got_output
+                        and time.monotonic() - last > idle):
                     last = time.monotonic()
                     yield ("ping", None)
                 if rec["phase"] == "sent":
@@ -1351,6 +1506,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # Fechar no 1o invoke descartava o 2o (review 15/12)
                 # ---- dashboard /live ----
                 if name == "delta.text_append":
+                    if (ev.get("payload") or {}).get("text"):
+                        got_output = True
                     if rec["ttft_ms"] is None:
                         rec["ttft_ms"] = round((time.monotonic() - _t0) * 1000)
                         rec["phase"] = "streaming"
@@ -1359,6 +1516,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     rec["chars"] += len(txt)
                     rec["text"] = (rec["text"] + txt)[-600:]
                 elif name == "client.invoke":
+                    got_output = True
                     rec["phase"] = "tool_call -> client"
                     rec["tool"] = ev.get("payload", {}).get("command_id")
                 elif name == "delta.message_done":
@@ -1528,7 +1686,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                        for r, tr in zip(inv_recs, tool_results) if r]
             print(f"[{_now()}] [round] tool_results={[i[:8] for i, _ in to_send]} "
                   f"session={session_id[:8]} conn={r0['key'][:16]}", flush=True)
-            async with pool.acquire(r0["key"]) as entry:
+            async with pool.acquire(r0["key"],
+                                    drop_on_session_error=True) as entry:
                 for r in known:
                     entry.pending_invoke_ids.discard(r["invoke_id"])
                 flt = ToolCallFilter()
@@ -1738,7 +1897,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
 
     # ---------- rodada nova ----------
     prompt, tools, items = await build_prompt(body, protocol)
-    async with pool.acquire(pool_key) as entry:
+    async with pool.acquire(pool_key,
+                            drop_on_session_error=conv_key is not None) as entry:
         client = entry.client
         reg_task: asyncio.Task | None = None
         if cfg != "auto":
@@ -2092,6 +2252,8 @@ async def oa_chat(request: Request):
             return _oa_err(502, "resposta vazia do Muse", "api_error")
         except MuseError as e:
             await gen.aclose()
+            if isinstance(e, PoolBusyError):
+                return _oa_err(429, str(e), "rate_limit_error")
             return _oa_err(502, str(e), "api_error")
         except Exception:
             await gen.aclose()
@@ -2116,6 +2278,8 @@ async def oa_chat(request: Request):
         async for _ in agen:
             pass
     except MuseError as e:
+        if isinstance(e, PoolBusyError):
+            return _oa_err(429, str(e), "rate_limit_error")
         return _oa_err(502, str(e), "api_error")
     finally:
         await agen.aclose()
@@ -2152,15 +2316,18 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
                 item = await agen.__anext__()
             except StopAsyncIteration:
                 break
+            kind, val = item
+            if kind == "ping":
+                # comentario SSE (B): valido OpenAI/Anthropic, nao e token
+                print(f"[sse] keepalive ao cliente t={time.time():.0f}",
+                      flush=True)
+                yield ": keepalive\n\n"
+                continue
             if first:
                 first = False
                 yield _sse(_oa_chunk(cid, model, {"role": "assistant", "content": ""}))
-            kind, val = item
             if kind == "text":
                 yield _sse(_oa_chunk(cid, model, {"content": val}))
-            elif kind == "ping":
-                print(f"[sse] ping ao cliente t={time.time():.0f}", flush=True)
-                yield ": ping\n\n"
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
@@ -2235,6 +2402,8 @@ async def anthropic_messages(request: Request):
             return _anth_err(502, "resposta vazia do Muse")
         except MuseError as e:
             await gen.aclose()
+            if isinstance(e, PoolBusyError):
+                return _anth_err(429, str(e), "rate_limit_error")
             return _anth_err(502, str(e))
         except Exception:
             await gen.aclose()
@@ -2258,6 +2427,8 @@ async def anthropic_messages(request: Request):
         async for _ in agen:
             pass
     except MuseError as e:
+        if isinstance(e, PoolBusyError):
+            return _anth_err(429, str(e), "rate_limit_error")
         return _anth_err(502, str(e))
     finally:
         await agen.aclose()
@@ -2300,10 +2471,13 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
                 item = await agen.__anext__()
             except StopAsyncIteration:
                 break
+            kind, val = item
+            if kind == "ping":
+                yield ": keepalive\n\n"
+                continue
             if not started:
                 started = True
                 yield _msg_start()
-            kind, val = item
             if kind == "text":
                 if not block_open:
                     block_open = True
@@ -2313,8 +2487,6 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
                 yield ev("content_block_delta", {
                     "type": "content_block_delta", "index": 0,
                     "delta": {"type": "text_delta", "text": val}})
-            elif kind == "ping":
-                yield ev("ping", {"type": "ping"})
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
@@ -2413,10 +2585,12 @@ async def healthz():
             status, body = await client.request("GET", "/identity", timeout=15)
             return {"ok": status == 200, "vm_id": client._vm_id,
                     "noise": client.ws is not None, "version": "0.5.0",
-                    "pool": pool.stats(), "rescue": dict(_RESCUE)}
+                    "pool": pool.stats(), "rescue": dict(_RESCUE),
+                    "keepalive": dict(_KEEPALIVE)}
     except Exception as e:
         return {"ok": False, "error": str(e), "version": "0.5.0",
-                "pool": pool.stats(), "rescue": dict(_RESCUE)}
+                "pool": pool.stats(), "rescue": dict(_RESCUE),
+                "keepalive": dict(_KEEPALIVE)}
 
 
 # ---------------- dashboard ao vivo (/live) ----------------

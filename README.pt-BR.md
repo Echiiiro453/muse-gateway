@@ -232,6 +232,8 @@ claude
 | `MUSE_PREWARM` | `1` | Mantem conexoes standby pre-aquecidas (TLS + Noise + sessao vazia feitos em background); as conversas que chegam herdam — remove ~3-5s do TTFT do 1o turno. `0` desliga |
 | `MUSE_PREWARM_N` | `2` | Quantidade de conexoes standby. `2` cobre o padrao do OpenCode: o 1o run de uma sessao dispara geracao de titulo (sem tools) e o request principal juntos — cada um herda uma |
 | `MUSE_AGENT_DISCIPLINE` | `1` | Injeta bloco de disciplina de agente no system de todo prompt (impede turnos de preambulo sem acao; use `0` para desativar) |
+| `MUSE_KEEPALIVE_S` | `600` | Segundos entre renovacoes da sessao de cookies (`GET /api/session`, cookies rotacionados mergeados de volta no arquivo atomicamente). `0` desliga |
+| `MUSE_SSE_KEEPALIVE_S` | `15` | Segundos entre comentarios SSE `: keepalive` enquanto espera o primeiro token. `0` desliga |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
 estatisticas do pool. `GET /debug/tasks` (mesma API key) despeja as stacks

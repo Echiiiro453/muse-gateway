@@ -70,7 +70,96 @@ def load_cookies(path: str) -> dict:
 
 
 class MuseError(Exception):
-    pass
+    """Erro do backend Muse.
+
+    ``status``/``kind`` estruturam a classificacao no server (ex.: drop da
+    conversa em erro de sessao invalida) sem depender so de parsing da
+    mensagem. Ambos opcionais: raises antigos seguem funcionando.
+    """
+
+    def __init__(self, message: str = "", *, status: int | None = None,
+                 kind: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.kind = kind
+
+
+def _response_cookies(resp) -> dict:
+    """Cookies Set-Cookie de uma resposta requests (ou fake de teste)."""
+    jar = getattr(resp, "cookies", None)
+    if jar is None:
+        return {}
+    get_dict = getattr(jar, "get_dict", None)
+    if callable(get_dict):
+        try:
+            return {str(k): str(v) for k, v in get_dict().items()}
+        except Exception:
+            pass
+    if isinstance(jar, dict):
+        return {str(k): str(v) for k, v in jar.items()}
+    out = {}
+    try:
+        for c in jar:
+            name = getattr(c, "name", None)
+            value = getattr(c, "value", None)
+            if name is not None and value is not None:
+                out[str(name)] = str(value)
+    except TypeError:
+        pass
+    return out
+
+
+def write_cookies_atomic(path: str, updates: dict) -> bool:
+    """Merge de cookies rotacionados no arquivo Netscape, atomicamente.
+
+    Preserva comentarios, ordem e os 7 campos de cada linha existente
+    (so o valor, campo 7, muda). Cookie novo entra como linha muse.ai.
+    Escreve tmp no mesmo diretorio + os.replace: leitor concorrente
+    (hot-reload por mtime dos outros clients) nunca ve arquivo parcial.
+    Retorna True se algo mudou (e o arquivo foi regravado).
+    """
+    if not updates:
+        return False
+    with open(path, encoding="utf-8") as f:
+        raw = f.read()
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    lines = raw.splitlines()
+    seen: set[str] = set()
+    changed = False
+    out_lines = []
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) == 7 and (not line.startswith("#")
+                                or line.startswith("#HttpOnly_")):
+            name = parts[5]
+            if name in updates:
+                seen.add(name)
+                if parts[6] != updates[name]:
+                    parts[6] = updates[name]
+                    changed = True
+                    line = "\t".join(parts)
+        out_lines.append(line)
+    for name, value in updates.items():
+        if name not in seen:
+            out_lines.append(
+                f".muse.ai\tTRUE\t/\tTRUE\t0\t{name}\t{value}")
+            changed = True
+    if not changed:
+        return False
+    tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(newline.join(out_lines) + newline)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return True
 
 
 def _event_session_id(ev: dict) -> str | None:
@@ -191,6 +280,7 @@ class MuseClient:
     # ---------- HTTPS (autenticacao) ----------
 
     def _ensure_http(self) -> None:
+        mtime = self._cookies_mtime
         try:
             mtime = os.stat(self._cookies_file).st_mtime_ns
             hot = mtime != self._cookies_mtime
@@ -210,17 +300,58 @@ class MuseClient:
                 "Accept-Language": "pt-BR,pt;q=0.9",
             })
 
+    def renew_session_cookies(self) -> tuple[int, bool]:
+        """Keepalive da sessao logada: GET /api/session rotaciona os
+        cookies de curta duracao via Set-Cookie (padrao muse2api
+        renew_session). Sem isso a sessao expira em ~7 dias e so um
+        arquivo de cookies novo resolve.
+
+        200: merge dos Set-Cookie no jar + arquivo regravado
+        atomicamente se algo mudou (os outros clients pegam pelo
+        hot-reload de mtime). 401/403: sessao rejeitada de verdade —
+        retorna o status sem levantar, quem chama loga/conta.
+        Retorna (status_http, cookies_mudaram). Sincrono (requests):
+        chamar via asyncio.to_thread.
+        """
+        self._ensure_http()
+        before = dict(self._cookies)
+        resp = self._http.get(f"{self._origin}/api/session", timeout=20)
+        status = int(resp.status_code)
+        if status != 200:
+            return status, False
+        rotated = _response_cookies(resp)
+        updates = {k: v for k, v in rotated.items()
+                   if before.get(k) != v}
+        if not updates:
+            return status, False
+        self._cookies.update(updates)
+        try:
+            self._http.cookies.update(updates)
+        except Exception:
+            pass  # jar ja mergeou via requests; arquivo e a fonte
+        changed = write_cookies_atomic(self._cookies_file, updates)
+        if changed:
+            try:
+                self._cookies_mtime = os.stat(
+                    self._cookies_file).st_mtime_ns
+            except OSError:
+                pass
+        return status, changed
+
     def _api(self, method: str, path: str, json_body=None, retries: int = 5):
         self._ensure_http()
         last = None
+        last_status = None
         for i in range(retries):
             r = self._http.request(method, f"{self._origin}{path}",
                                    json=json_body, timeout=20)
             if r.status_code == 200 and "json" in (r.headers.get("content-type") or ""):
                 return r.json()
+            last_status = int(r.status_code)
             last = f"{r.status_code}: {r.text[:120]}"
             time.sleep(2 + 2 * i)
-        raise MuseError(f"API {path} falhou: {last}")
+        raise MuseError(f"API {path} falhou: {last}",
+                        status=last_status, kind="api")
 
     def discover_vm(self) -> str:
         data = self._api("GET", "/api/session")
@@ -605,7 +736,9 @@ class MuseClient:
         if resp is None or resp.kind != "response":
             raise MuseError("subscribe: sem response (timeout)")
         if resp.status != 200:
-            raise MuseError(f"subscribe falhou: {resp.status} {resp.body[:200]!r}")
+            raise MuseError(
+                f"subscribe falhou: {resp.status} {resp.body[:200]!r}",
+                status=int(resp.status), kind="subscribe")
         return stream_id
 
     async def subscribe(self, session_id: str) -> None:
@@ -716,8 +849,11 @@ class MuseClient:
                     self._unregister(w)
                 if (resp is None or resp.kind != "response"
                         or resp.status != 200):
-                    raise MuseError("open_session stream: "
-                                    f"{getattr(resp, 'status', None)}")
+                    st = getattr(resp, "status", None)
+                    raise MuseError(
+                        f"open_session stream: {st}",
+                        status=int(st) if st is not None else None,
+                        kind="open_session")
                 # cancela o turno throwaway (materializacao limpa)
                 cbody = json.dumps({"session_id": sid}).encode()
                 cstatus, _ = await self.request("POST", "/chat/cancel",
@@ -731,7 +867,10 @@ class MuseClient:
                 return sid
             except Exception as e:
                 if attempt == 2:
-                    raise MuseError(f"open_session falhou: {e!r}")
+                    raise MuseError(
+                        f"open_session falhou: {e!r}",
+                        status=getattr(e, "status", None),
+                        kind=getattr(e, "kind", None) or "open_session")
                 print(f"[client.open_session] retry {attempt + 1}: {e!r}",
                       flush=True)
                 await self._disconnect()
@@ -762,6 +901,7 @@ class MuseClient:
         idle_timeout = (CHAT_IDLE_DEFAULT if idle_timeout is None
                         else idle_timeout)
         retries = 0
+        emitted = False  # qualquer yield ao consumidor, entre tentativas
         while retries < 3:
             await self._connect_restored()
             await self.subscribe(session_id)
@@ -839,8 +979,26 @@ class MuseClient:
                                 continue
                             if resp.stream_id == stream_id and resp.kind == "response":
                                 if resp.status != 200:
+                                    # Retry (E): status != 200 sem NADA
+                                    # emitido = turno nao comecou; token
+                                    # novo + reenvio nao duplica output.
+                                    # Ja emitiu: levanta (reenvio duplicaria).
+                                    if not emitted and retries < 2:
+                                        print(
+                                            f"[client.chat] chat.stream "
+                                            f"{resp.status} sem emissao — "
+                                            f"retry {retries + 1}/2 com "
+                                            f"token novo "
+                                            f"session={session_id[:8]}",
+                                            flush=True)
+                                        reconnect = True
+                                        outcome = "reconnect"
+                                        break
                                     raise MuseError(
-                                        f"chat.stream: {resp.status} {resp.body[:200]!r}")
+                                        f"chat.stream: {resp.status} "
+                                        f"{resp.body[:200]!r}",
+                                        status=int(resp.status),
+                                        kind="chat_stream")
                                 continue
                             if resp.kind != "body_chunk" or not resp.body:
                                 continue
@@ -873,6 +1031,7 @@ class MuseClient:
                                         continue
                                     p.setdefault("session_id", session_id)
                                     outcome = "invoke"
+                                    emitted = True
                                     yield ev
                                     # NAO retornar: as linhas restantes do
                                     # chunk (e os chunks dentro da grace)
@@ -900,10 +1059,12 @@ class MuseClient:
                                         txt = _transcript_text(ev)
                                         if txt:
                                             got_text = True
+                                            emitted = True
                                             yield {"type": "event",
                                                    "event": "delta.text_append",
                                                    "payload": {"session_id": session_id,
                                                                "text": txt}}
+                                emitted = True
                                 yield ev
                                 if name == "delta.message_done" and \
                                         outcome == "done":
@@ -912,8 +1073,10 @@ class MuseClient:
                         return
                 finally:
                     self._unregister(w)
-                    if outcome not in ("done", "invoke"):
-                        # consumidor saiu cedo ou timeout: cancela a geracao
+                    if outcome not in ("done", "invoke", "reconnect"):
+                        # consumidor saiu cedo ou timeout: cancela a geracao.
+                        # reconnect NAO cancela: a task rodaria apos a
+                        # reconexao e mataria o turno reenviado (retry E).
                         asyncio.get_running_loop().create_task(
                             self._cancel_chat(session_id))
             # caiu aqui: reconnect ou envio falhou
