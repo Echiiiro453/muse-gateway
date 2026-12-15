@@ -43,11 +43,13 @@ def test_sem_pre_text_passthrough():
     assert r("qualquer coisa") == "qualquer coisa"
 
 
-def test_pre_text_maior_que_400_limitado():
+def test_pre_text_maior_que_400_desativa_supressao():
+    # achado 11 do review: pre_text > 400 nao e preambulo — suprimir
+    # cortaria o re-anuncio no meio da frase; desativa
     pre = "A" * 500
-    r = _reannouncer(pre)  # so os primeiros 400 sao considerados
-    assert r("A" * 400) == ""
-    assert r("A" * 50) == "A" * 50  # divergiu: passou direto
+    r = _reannouncer(pre)
+    assert r("A" * 100) == "A" * 100
+    assert r("texto normal") == "texto normal"
 
 
 def test_reanuncio_e_depois_nada_mais_e_consumido():

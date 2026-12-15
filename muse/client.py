@@ -28,11 +28,25 @@ APP_ID = "hatch-web"
 APP_VERSION = "2"
 BASE = "https://muse.ai"
 
-# Defaults de chat() via env (QoS 15/12): deadline global do turno e idle
-# de "pensando". Nunca dispararam em producao (0 no log inteiro), mas
-# geracao lenta do backend nao deve exigir redeploy pra folgar.
-CHAT_TIMEOUT_DEFAULT = float(os.environ.get("MUSE_CHAT_TIMEOUT") or 300)
-CHAT_IDLE_DEFAULT = float(os.environ.get("MUSE_CHAT_IDLE") or 90)
+# Defaults de chat()/continue_turn() via env (QoS 15/12): deadline global
+# do turno e idle de "pensando". Nunca dispararam em producao (0 no log
+# inteiro), mas geracao lenta do backend nao deve exigir redeploy pra
+# folgar. Parse seguro (achado 5 do review): string invalida / <= 0 /
+# NaN cai no default em vez de crashar o import ou quebrar o loop.
+def _env_pos_float(name: str, default: float) -> float:
+    import math
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if math.isfinite(val) and val > 0 else default
+
+
+CHAT_TIMEOUT_DEFAULT = _env_pos_float("MUSE_CHAT_TIMEOUT", 300.0)
+CHAT_IDLE_DEFAULT = _env_pos_float("MUSE_CHAT_IDLE", 90.0)
 
 
 def _now() -> str:
@@ -899,15 +913,19 @@ class MuseClient:
         raise MuseError("chat: falhou apos reconexoes")
 
     async def continue_turn(self, session_id: str, invoke_results: list,
-                            pre_text: str = "", timeout: float = 300.0,
-                            idle_timeout: float = 90.0):
+                            pre_text: str = "", timeout: float | None = None,
+                            idle_timeout: float | None = None):
         """Continuacao pos-invoke: envia invoke-results e escuta a resposta.
 
         O waiter e registrado ANTES dos invoke-results (nao perde eventos).
         O message_done INTERMEDIARIO (mensagem do tool-call, texto ==
         pre_text) nao e propagado; a resposta final chega como deltas e/ou
-        no transcript do message_done final.
+        no transcript do message_done final. timeout/idle_timeout None =
+        defaults via env (mesmos de chat(), achado 5 do review).
         """
+        timeout = CHAT_TIMEOUT_DEFAULT if timeout is None else timeout
+        idle_timeout = (CHAT_IDLE_DEFAULT if idle_timeout is None
+                        else idle_timeout)
         await self._connect_restored()
         await self.subscribe(session_id)
         async with self._session_lock(session_id):

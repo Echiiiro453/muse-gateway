@@ -2,8 +2,11 @@
 """QoS 15/12: isolamento por user na conv_key, disciplina de paralelismo,
 contadores de resgate e defaults de timeout via env.
 """
+import hashlib
+
 import server
-from server import compute_conv_key, _nudge_delivery, _RESCUE, AGENT_DISCIPLINE
+from server import compute_conv_key, _nudge_delivery, _RESCUE, AGENT_DISCIPLINE, \
+    _tool_choice_mode
 
 
 def _body(user=None):
@@ -16,10 +19,20 @@ def _body(user=None):
     return b
 
 
-def test_conv_key_sem_user_estavel():
-    # OpenCode nao manda user: hash identico ao comportamento anterior
-    assert compute_conv_key(_body(), "openai") == \
-        compute_conv_key(_body(), "openai")
+def test_conv_key_sem_user_hash_identico_ao_pre_10af867():
+    # achado 1 ALTA do review gemini: sem user, o seed tem que ser
+    # EXATAMENTE o da formula anterior — mudar 1 byte orfana todas as
+    # entradas de sessions.json no restart (teste do gemini era
+    # tautologia; este compara contra o hash antigo explicitamente)
+    body = _body()
+    norm = server.bridge.openai_messages_to_norm(body["messages"])
+    sys_text = "\n".join(e.get("text", "").strip() for e in norm
+                         if e.get("role") == "system" and e.get("text"))
+    first_user = next(e["text"].strip() for e in norm
+                      if e.get("role") == "user" and e.get("text", "").strip())
+    seed_antigo = f"{sys_text}\n---\n{first_user}"
+    esperado = hashlib.sha256(seed_antigo.encode("utf-8")).hexdigest()[:24]
+    assert compute_conv_key(body, "openai") == esperado
 
 
 def test_conv_key_users_diferentes_nao_colidem():
@@ -48,6 +61,41 @@ def test_conv_key_anthropic_metadata_user_id():
     assert compute_conv_key(b, "anthropic") != compute_conv_key(b2, "anthropic")
 
 
+def test_conv_key_metadata_nao_dict_nao_crasha():
+    # achado 8 do review: metadata truthy nao-dict ("tag", [], 1) tinha
+    # que dar 500 — tem que tratar e seguir
+    b = {"messages": [{"role": "user", "content": "oi"}], "metadata": "tag"}
+    k1 = compute_conv_key(b, "anthropic")
+    b2 = {"messages": [{"role": "user", "content": "oi"}], "metadata": []}
+    k2 = compute_conv_key(b2, "anthropic")
+    b3 = {"messages": [{"role": "user", "content": "oi"}]}
+    k3 = compute_conv_key(b3, "anthropic")
+    assert k1 == k2 == k3  # metadata lixo = sem user
+
+
+def test_tool_choice_mode_matriz_protocolos():
+    # achado 2 ALTA do review: isinstance(dict) tratava auto/none do
+    # anthropic como required
+    f = _tool_choice_mode
+    # openai
+    assert f(None, "openai") == "auto"
+    assert f("required", "openai") == "required"
+    assert f("none", "openai") == "none"
+    assert f("auto", "openai") == "auto"
+    assert f({"type": "function", "function": {"name": "x"}},
+             "openai") == "required"
+    assert f({"type": "custom"}, "openai") == "required"
+    assert f({"type": "allowed_tools", "allowed_tools": {"mode": "required"}},
+             "openai") == "required"
+    assert f({"type": "allowed_tools", "allowed_tools": {"mode": "auto"}},
+             "openai") == "auto"
+    # anthropic (SEMPRE dict)
+    assert f({"type": "auto"}, "anthropic") == "auto"
+    assert f({"type": "any"}, "anthropic") == "required"
+    assert f({"type": "tool", "name": "x"}, "anthropic") == "required"
+    assert f({"type": "none"}, "anthropic") == "none"
+
+
 def test_disciplina_regra_paralelismo():
     # gargalo provado em campo (e2e C1): modelo recusava paralelos em
     # 4/5 formulacoes — regra 6 manda emitir tudo no mesmo turno
@@ -74,3 +122,20 @@ def test_rescue_counter_reset_restaura_zero():
     _RESCUE["nudge_skip"] = 7
     assert _RESCUE["nudge_skip"] == 7
     _RESCUE["nudge_skip"] = 0
+
+
+def test_env_pos_float_parse_seguro():
+    # achado 5 do review: env invalida nao pode crashar o import nem
+    # zerar o deadline
+    import muse.client as mc
+    f = mc._env_pos_float
+    assert f("X_TEST_INEXISTENTE", 300.0) == 300.0
+    import os
+    cases = {"300s": 300.0, "abc": 300.0, "0": 300.0, "-5": 300.0,
+             "nan": 300.0, "inf": 300.0, " 600 ": 600.0, "120.5": 120.5}
+    for raw, esperado in cases.items():
+        os.environ["X_TEST_PARSE"] = raw
+        try:
+            assert f("X_TEST_PARSE", 300.0) == esperado, raw
+        finally:
+            del os.environ["X_TEST_PARSE"]

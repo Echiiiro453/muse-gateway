@@ -287,9 +287,19 @@ def compute_conv_key(body: dict, protocol: str) -> str:
         if e.get("role") == "user" and e.get("text", "").strip():
             first_user = e["text"].strip()
             break
-    user = str(body.get("user")
-               or (body.get("metadata") or {}).get("user_id") or "").strip()
-    seed = f"{user}\n---\n{sys_text}\n---\n{first_user}"
+    user = ""
+    meta = body.get("metadata")
+    if isinstance(meta, dict):
+        user = str(meta.get("user_id") or "").strip()
+    if not user:
+        user = str(body.get("user") or "").strip()
+    if user:
+        seed = f"{user}\n---\n{sys_text}\n---\n{first_user}"
+    else:
+        # SEM user: seed IDENTICO ao formula pre-10af867 — mudar o hash
+        # orfana TODAS as entradas de sessions.json no restart (review
+        # gemini 15/12, achado 1 ALTA)
+        seed = f"{sys_text}\n---\n{first_user}"
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
@@ -842,7 +852,39 @@ _PREAMBLE_RE = re.compile(
 # /healthz ("rescue") — na bateria de estresse os mecanismos rodaram
 # invisiveis; com os contadores, taxa de resgate vira leitura, nao inference.
 _RESCUE = {"interrupted_vistos": 0, "nudges": 0, "retry_vazio": 0,
-           "nudge_skip": 0, "nudge_suffix": 0, "nudge_replace": 0}
+           "nudge_skip": 0, "nudge_suffix": 0, "nudge_replace": 0,
+           "nudge_calls": 0, "nudge_vazio": 0}
+
+
+def _tool_choice_mode(tc, protocol: str = "openai") -> str:
+    """Normaliza tool_choice dos 2 protocolos para 'required'|'none'|'auto'.
+
+    Achado 2 do review gemini 15/12 (ALTA): `isinstance(tc, dict)`
+    tratava {"type": "auto"} e {"type": "none"} do anthropic (que SEMPRE
+    manda dict) como chamada obrigatória — punindo resposta text-only
+    legítima e, no "none", INCENTIVANDO o modelo a violar o pedido do
+    cliente. OpenAI dict: {"type": "function", ...}/{"type": "custom"}
+    exigem chamada; allowed_tools só se mode interno for "required".
+    """
+    if tc is None:
+        return "auto"
+    if isinstance(tc, str):
+        return tc if tc in ("required", "none") else "auto"
+    if isinstance(tc, dict):
+        t = tc.get("type")
+        if protocol == "anthropic":
+            if t in ("any", "tool"):
+                return "required"
+            if t == "none":
+                return "none"
+            return "auto"
+        if t in ("function", "custom"):
+            return "required"
+        if t == "allowed_tools":
+            inner = tc.get("allowed_tools")
+            mode = inner.get("mode") if isinstance(inner, dict) else None
+            return "required" if mode == "required" else "auto"
+    return "auto"
 
 
 def _deve_nudge(full: str, calls, md_status: str) -> bool:
@@ -876,6 +918,10 @@ def _reannouncer(pre_text: str):
     ja nao e abertura.
     """
     pre = pre_text[:400] if pre_text else ""
+    if len(pre_text) > 400:
+        # achado 11 do review: pre_text > 400 nao e preambulo de anuncio —
+        # re-anuncio desse tamanho cortaria no meio da frase; desativa
+        pre = ""
     state = {"consumed": 0, "diverged": not pre}
 
     def feed(vis: str) -> str:
@@ -1405,6 +1451,11 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                     # cortar no meio: interrupted) — estende o gatilho
                     # do nudge pra qualquer corte, com texto ou sem
                     md_status = ""
+                    # achado 7 do review: reann pode suprimir TUDO (modelo
+                    # repetiu o prefixo e encerrou) — gatilho e resultado
+                    # têm que olhar o texto VISIVEL, nao o bruto
+                    reann_suprimiu = False
+                    nudge_entregou = False
                     # supressao do re-anuncio: o modelo repete a abertura
                     # do turno do invoke na continuacao (pre_text) e o
                     # cliente via o preambulo 2x (dogfood trunc B1)
@@ -1445,30 +1496,37 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                             full += t
                             vis = flt.feed(t)
                             if vis:
-                                vis = reann(vis)
-                            if vis:
-                                streamed += vis
-                                yield ("text", vis)
+                                sup = reann(vis)
+                                if sup != vis:
+                                    reann_suprimiu = True
+                                if sup:
+                                    streamed += sup
+                                    yield ("text", sup)
                     # flush do filtro ANTES do nudge: o tail pertence ao 1o
                     # turno — emitir depois do best invertia a ordem dos
                     # chunks no SSE (achado 4 do review 15/12)
                     tail = flt.flush()
                     if tail:
-                        tail = reann(tail)
-                        if tail:
-                            streamed += tail
-                            yield ("text", tail)
-                    if not calls and _deve_nudge(full, calls, md_status) and \
+                        sup = reann(tail)
+                        if sup != tail:
+                            reann_suprimiu = True
+                        if sup:
+                            streamed += sup
+                            yield ("text", sup)
+                    if not calls and \
+                            _deve_nudge(streamed, calls, md_status) and \
                             not await _client_gone(request):
                         # turno terminou apos os tool results sem entregavel
-                        # (ver _deve_nudge). Ate 2 turnos de recuperacao;
-                        # texto fica em buffer e so vai pro cliente no fim.
+                        # VISIVEL ao cliente (ver _deve_nudge + achado 7:
+                        # reann pode ter suprimido re-anuncio duplicado —
+                        # gatilho olha `streamed`, nao o bruto). Ate 2
+                        # turnos de recuperacao.
                         print(f"[round] continuacao "
-                              f"{'silenciosa' if not full else 'preambulo'}"
+                              f"{'silenciosa' if not streamed else 'preambulo'}"
                               f"{' interrupted' if md_status == 'interrupted' else ''}"
-                              f" — nudge (text_len={len(full)})", flush=True)
+                              f" — nudge (visivel={len(streamed)} "
+                              f"bruto={len(full)})", flush=True)
                         _RESCUE["nudges"] += 1
-                        flt_n = ToolCallFilter()
                         best = ""
                         nudge_status = "?"
                         for n_att in range(2):
@@ -1502,6 +1560,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                                           entry=entry)
                                         if inv_id:
                                             entry.pending_invoke_ids.add(inv_id)
+                                        _RESCUE["nudge_calls"] += 1
                                         continue
                                     if ev.get("event") == "delta.message_done":
                                         nudge_status = (ev.get("payload") or {}).get("status") or "?"
@@ -1519,9 +1578,18 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                             if len(nudge_full) > len(best):
                                 best = nudge_full
                             if calls or n_att == 1 or \
+                                    await _client_gone(request) or \
                                     (nudge_status == "completed" and
-                                     len(best) >= 50):
+                                     best.strip()):
+                                # completed + texto nao-vazio = entregavel
+                                # aceito na 1a tentativa (residuo do muse:
+                                # resposta curta legitima pagava 2 turnos
+                                # extras); vazio/interrupted = retry 2/2.
+                                # client_gone: nunca abrir turno pra
+                                # cliente que ja desconectou (achado 6).
                                 break
+                        if not calls and not best.strip():
+                            _RESCUE["nudge_vazio"] += 1
                         if not calls and best.strip():
                             # o texto do nudge substitui o anuncio curto: o
                             # entregavel final passa a ser o relatorio.
@@ -1550,6 +1618,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                             elif modo == "suffix":
                                 yield ("text", emitir)
                                 full = best
+                                nudge_entregou = True
                                 print(f"[round] nudge estendeu texto "
                                       f"streamado (+{len(emitir)} chars); "
                                       f"t={time.time():.0f}", flush=True)
@@ -1559,12 +1628,18 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                 # entregavel do nudge em vez de colar
                                 yield ("text", emitir)
                                 full = best
+                                nudge_entregou = True
                                 print(f"[round] nudge texto ENVIADO ao "
                                       f"cliente (generator sobreviveu ao "
                                       f"yield); t={time.time():.0f}",
                                       flush=True)
                 finally:
-                    result["text"] = full
+                    # achado 7 do review: sem entrega do nudge, o texto
+                    # no-stream tem que ser o que o cliente VIU (pos-filtro,
+                    # pos-reann) — full bruto teria o re-anuncio duplicado
+                    result["text"] = (streamed if (reann_suprimiu and
+                                                   not nudge_entregou)
+                                      else full)
                     result["calls"] = calls
                 return
         # invoke perdido / conn caiu: rodada nova com historico completo
@@ -1628,11 +1703,14 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
         full = ""
         try:
             streamed = ""  # o que o cliente EFETIVAMENTE recebeu
-            md_status = ""
+            calls_via_nudge = False
             for attempt in range(2):
                 flt = ToolCallFilter()
                 full = ""
                 calls = None
+                # reset POR tentativa: status interrupted do attempt 0
+                # nao pode vazar pro attempt 1 (achado 6 do review)
+                md_status = ""
                 async for kind, ev in chat_events(request, client, prompt,
                                                   session_id=session_id,
                                                   items=items):
@@ -1690,7 +1768,18 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             # turno novo: na continuacao pos-tool o modelo já cumpriu as
             # chamadas e o texto E o entregavel final esperado.
             tc = body.get("tool_choice")
-            force_call = tc == "required" or isinstance(tc, dict)
+            tc_mode = _tool_choice_mode(tc, protocol)
+            # `not tool_results`: na perna de RESULTS (fallback achatado
+            # quando a continuacao fica inviavel, review gemini achado 4)
+            # o modelo já cumpriu as chamadas — texto E o entregavel
+            # esperado; force_call ali puniria resposta legitima.
+            force_call = tc_mode == "required" and not tool_results
+            forced_name = ""
+            if isinstance(tc, dict):
+                fn = tc.get("function")
+                forced_name = (((fn or {}).get("name")
+                                if isinstance(fn, dict) else None)
+                               or tc.get("name") or "")
             motivo_nudge = _deve_nudge(full, calls, md_status)
             if tools and not calls and \
                     (motivo_nudge or force_call) and \
@@ -1707,6 +1796,10 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                       f"(text_len={len(full)})", flush=True)
                 best = ""
                 nudge_status = "?"
+                nudge_prompt = TOOL_NUDGE if force_call else TURN_NUDGE
+                if force_call and forced_name:
+                    nudge_prompt += (f' A ferramenta exigida é '
+                                     f'"{forced_name}" — nenhuma outra.')
                 for n_att in range(2):
                     if n_att:
                         print(f"[round] nudge tentativa 1 "
@@ -1715,8 +1808,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                     nudge_status = "?"
                     nudge_full = ""
                     async for kind, ev in chat_events(
-                            request, client,
-                            TOOL_NUDGE if force_call else TURN_NUDGE,
+                            request, client, nudge_prompt,
                             session_id=session_id):
                         if kind == "ping":
                             yield ("ping", None)
@@ -1738,6 +1830,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                                   entry=entry)
                                 if inv_id:
                                     entry.pending_invoke_ids.add(inv_id)
+                                _RESCUE["nudge_calls"] += 1
+                                calls_via_nudge = True
                                 continue
                             if ev.get("event") == "delta.message_done":
                                 nudge_status = ((ev.get("payload") or {})
@@ -1756,9 +1850,17 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                     if len(nudge_full) > len(best):
                         best = nudge_full
                     if calls or n_att == 1 or \
-                            (nudge_status == "completed" and
-                             len(best) >= 50):
+                            await _client_gone(request) or \
+                            (not force_call and
+                             nudge_status == "completed" and
+                             best.strip()):
+                        # force_call: texto sozinho NAO e sucesso — a
+                        # unica saida aceita e a chamada (achado 3 do
+                        # review: retry 2/2 abortava na 1a tentativa
+                        # quando a confabulacao tinha >= 50 chars)
                         break
+                if not calls and not best.strip():
+                    _RESCUE["nudge_vazio"] += 1
                 if not calls and best.strip():
                     # SEM ToolCallFilter no entregavel do nudge: feed() do
                     # texto inteiro em modo hold pode suprimir tudo se
@@ -1786,7 +1888,11 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                         print(f"[round] nudge texto ENVIADO ao cliente; "
                               f"t={time.time():.0f}", flush=True)
         finally:
-            result["text"] = full
+            # achado 10 do review: texto confabulado streamado ANTES do
+            # TOOL_NUDGE produzir calls não vira conteúdo da resposta
+            # (no-stream; em SSE já saiu — dedup/mitigação é o máximo
+            # possível depois do unsend impossível)
+            result["text"] = "" if calls_via_nudge else full
             result["calls"] = calls
 
 
