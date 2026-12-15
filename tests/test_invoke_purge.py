@@ -65,3 +65,23 @@ def test_purge_resultado_tardio_casa_depois_da_fase1():
     pending = {"inv-1": _rec(110.5, e)}
     _purge_expired_invokes(pending)  # fase 1
     assert "inv-1" in pending        # pop do run_chat_round vai casar
+
+
+def test_send_expired_error_nunca_propaga_e_passa_reason():
+    # dogfood e2e C3: erro de orphan-por-flatten manda reason custom e
+    # NUNCA propaga excecao (best-effort — o turno ja morreu)
+    import asyncio
+    from server import _send_expired_error
+
+    got = {}
+
+    class _Cli:
+        async def invoke_result(self, inv_id, payload):
+            got["id"] = inv_id
+            got["payload"] = payload
+            raise RuntimeError("conn morta")
+
+    asyncio.run(_send_expired_error(_Cli(), "inv-9",
+                                    "unroutable: flatten"))  # nao levanta
+    assert got["id"] == "inv-9"
+    assert got["payload"] == {"error": "unroutable: flatten"}

@@ -729,11 +729,12 @@ def _spawn_bg(coro) -> None:
     t.add_done_callback(_BG_TASKS.discard)
 
 
-async def _send_expired_error(client, inv_id) -> None:
-    """Erro de invoke expirado, best-effort: NUNCA propaga (o turno ja
-    morreu; reconexao/retry aqui so geraria ruido ou exception orfa)."""
+async def _send_expired_error(client, inv_id,
+                              reason: str = "gateway timeout") -> None:
+    """Erro de invoke expirado/orfao, best-effort: NUNCA propaga (o turno
+    ja morreu; reconexao/retry aqui so geraria ruido ou exception orfa)."""
     try:
-        await client.invoke_result(inv_id, {"error": "gateway timeout"})
+        await client.invoke_result(inv_id, {"error": reason})
     except Exception:
         pass
 
@@ -1209,8 +1210,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
         # diag perna de retorno (review fa33ca2 2B): filtrado por
         # pool_key — pending e GLOBAL (todas as conversas); sem o filtro,
         # request de conversa paralela gerava ruido falso
-        conv_pending = [str(k)[:8] for k, v in pending.items()
-                        if v.get("key") == pool_key or v.get("key") is None]
+        conv_pending = [k for k, v in pending.items()
+                        if v.get("key") == pool_key]
         if conv_pending:
             msgs = body.get("messages", []) or []
             last = msgs[-1] if msgs else {}
@@ -1221,8 +1222,37 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             else:
                 shapes = type(content).__name__
             print(f"[{_now()}] [round.diag] tool_results=[] mas pending="
-                  f"{conv_pending[:3]} last_role={last.get('role')!r} "
+                  f"{[str(k)[:8] for k in conv_pending[:3]]} "
+                  f"last_role={last.get('role')!r} "
                   f"last_shapes={shapes}", flush=True)
+            # flatten com invokes pendentes DESTA conversa = orfaos
+            # garantidos (o cliente devolveu fala real/no lugar dos
+            # results). Sem isso o backend ficava esperando ate o
+            # node_invoke_timeout (125s) — dogfood e2e C3 travou 127.9s.
+            # Erro enviado AGORA destrava o turno do backend.
+            n = 0
+            for k in conv_pending:
+                rec = pending.get(k)
+                if not rec or rec.get("notified"):
+                    continue
+                rec["notified"] = True
+                e = rec.get("entry")
+                if e is not None:
+                    e.pending_invoke_ids.discard(k)
+                try:
+                    if (e is not None and e.client.ws is not None
+                            and not e.client._closed):
+                        _spawn_bg(_send_expired_error(
+                            e.client, k,
+                            "unroutable: historico achatado sem "
+                            "tool_results reconheciveis"))
+                        n += 1
+                except Exception:
+                    pass
+            if n:
+                print(f"[{_now()}] [round] {n} invoke(s) pendente(s) "
+                      f"orfados pelo flatten — erro enviado ao backend",
+                      flush=True)
 
     # ---------- continuacao de turno (mensagens terminam com tool results) ----------
     if tool_results:
