@@ -376,6 +376,22 @@ O gateway expoe sua sessao Muse inteira, entao ele vem travado por padrao:
    Sem conexao viva, o node fica offline na conta, diminuindo a janela de
    execucao cross-app. A conexao reabre on-demand na proxima conversa com
    re-registro automatico das tools.
+7. **Guarda contra dump de memoria** — o backend do Muse cura uma memoria
+   persistente sobre a conta (~400 KB observados: identidade, infraestrutura,
+   estado de projetos) e a injeta em **toda sessao autenticada**, independente
+   do cliente ou conversa que a originou. A disciplina obrigatoria injetada em
+   todo prompt classifica essa memoria como estado interno e proibe o modelo
+   de despeja-la, enumera-la ou resumi-la — mesmo sob pedido direto,
+   "auditoria" ou insistencia (continua permitido usa-la para contextualizar
+   a tarefa atual). **Importante:** essa defesa e a nivel de prompt, nao uma
+   garantia absoluta — a Meta guarda essa memoria no servidor deles e o
+   gateway nao consegue apaga-la. Se privacidade importa, use uma conta
+   dedicada sem historico pessoal pro gateway, e gerencie as memorias salvas
+   pelo proprio app web do Muse.
+8. **Sem acumulacao de sensibles na memoria** — a mesma disciplina instrui o
+   modelo a nao salvar na memoria dados financeiros, credenciais, numeros de
+   documentos/cartoes, dados de saude ou identificadores completos, a menos
+   que voce peca explicitamente para lembrar daquele item.
 
 `/docs`, `/redoc` e `/openapi.json` estao desativados.
 

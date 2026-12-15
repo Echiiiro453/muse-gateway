@@ -371,6 +371,21 @@ default:
    standby). Without a live connection, the node appears offline on the
    account, narrowing the cross-app execution window. Connections reopen on
    demand on the next conversation with automatic tool re-registration.
+7. **Memory-dump guard** — the Muse backend curates a persistent memory about
+   the account (~400 KB observed: identity, infrastructure, project state) and
+   injects it into **every authenticated session**, regardless of which client
+   or conversation originated it. The mandatory agent discipline injected into
+   every prompt classifies that memory as internal state and forbids the model
+   from dumping, enumerating or summarizing it — even under direct requests,
+   "audits" or insistence (it is still allowed to use it to contextualize the
+   current task). **Important:** this is prompt-level defense, not a hard
+   guarantee — Meta stores this memory server-side and the gateway cannot
+   delete it. If privacy matters, use a dedicated account with no personal
+   history for the gateway, and manage stored memories from the Muse web app.
+8. **No sensitive-memory accumulation** — the same discipline instructs the
+   model not to store financial data, credentials, document/card numbers,
+   health data or full identifiers in its memory unless you explicitly ask it
+   to remember that specific item.
 
 `/docs`, `/redoc` and `/openapi.json` are disabled.
 
