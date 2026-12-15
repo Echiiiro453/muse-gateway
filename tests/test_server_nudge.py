@@ -75,12 +75,35 @@ def test_f_nudge_conteudo_novo_retorna_replace_com_separador():
     assert emitir == "\n\nResultado: 7.5"
 
 
-def test_g_full_vazio_retorna_replace():
+def test_g_full_vazio_retorna_replace_sem_separador():
     from server import _nudge_delivery
 
     modo, emitir = _nudge_delivery("", "Resultado: 7.5")
     assert modo == "replace"
-    assert emitir == "\n\nResultado: 7.5"
+    assert emitir == "Resultado: 7.5"  # nada streamado: sem "\n\n" na frente
+
+
+def test_h_preambulo_reemitido_com_variacao_retorna_sufixo():
+    # dogfood muse (s3): o nudge re-emitu o preambulo com pequena variacao
+    # no inicio ("Claro! Vou ler...") e o cliente via o preambulo 2x
+    from server import _nudge_delivery
+
+    f = "Vou ler o calc.py e executar o teste da media(3,4) em paralelo."
+    best = ("Claro! " + f + "\n\nResultado: media(3,4) = 3.5")
+    modo, emitir = _nudge_delivery(f, best)
+    assert modo == "suffix"
+    assert emitir == "\n\nResultado: media(3,4) = 3.5"
+
+
+def test_i_texto_curto_nao_cai_no_fuzzy():
+    from server import _nudge_delivery
+
+    # f curto (< 30 chars) ocorrendo no MEIO do best NAO pode cortar;
+    # (se fosse prefixo, startswith ja teria coberto — caso legitimo)
+    modo, emitir = _nudge_delivery(
+        "Ok.", "Tudo certo. Ok, segue o relatorio: " + "x" * 50)
+    assert modo == "replace"
+    assert emitir.startswith("\n\n")
 
 
 # ---------- ToolCallFilter ----------

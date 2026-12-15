@@ -774,6 +774,10 @@ _PREAMBLE_RE = re.compile(
 def _nudge_delivery(full: str, best: str) -> tuple[str, str]:
     """Como entregar o texto do nudge dado o que ja foi streamado ao cliente.
 
+    ``full`` deve ser o texto EFETIVAMENTE entregue (pos-filtro), nao o
+    texto bruto do modelo — se o filtro suprimiu o 1o turno, o cliente
+    nao viu nada e o nudge tem que entregar o texto inteiro.
+
     Retorna (modo, texto_a_emitir):
       "skip"    — o nudge apenas REPETIU o que ja foi streamado: nao emitir
                   nada. O gatilho por tamanho dispara o nudge tambem em
@@ -781,18 +785,28 @@ def _nudge_delivery(full: str, best: str) -> tuple[str, str]:
                   repetir o resultado — sem isso o cliente SSE recebia o
                   texto 2x (bug 14/12: continuacao de 171 chars + nudge
                   repetindo os mesmos 171 chars).
-      "suffix"  — o nudge estendeu o texto streamado: emitir so o sufixo
-                  (cliente termina com full + sufixo == best, sem duplicar
-                  o prefixo).
-      "replace" — preambulo/anuncio streamado: emitir "\\n\\n" + entregavel
-                  (comportamento original).
+      "suffix"  — o nudge estendeu (ou re-emitiu com variacao curta no
+                  inicio) o texto streamado: emitir so o sufixo.
+      "replace" — preambulo/anuncio streamado: emitir "\\n\\n" + entregavel;
+                  se NADA foi entregue, o entregavel entra sem separador.
     """
     f, b = full.strip(), best.strip()
     if f and b == f:
         return "skip", ""
     if f and b.startswith(f):
         return "suffix", b[len(f):]
-    return "replace", "\n\n" + best
+    if f and len(f) >= 30:
+        # preambulo re-emitido com pequenas variacoes no inicio do best
+        # ("Claro! Vou ler o calc.py..." repetindo o que ja saiu): corta
+        # tudo ate o fim da ocorrencia literal do texto ja entregue
+        idx = b.find(f)
+        if 0 < idx <= 60:
+            return "suffix", b[idx + len(f):]
+    if f:
+        return "replace", "\n\n" + best
+    # nada foi entregue ainda (continuacao silenciosa/suprimida): o
+    # entregavel entra limpo, sem separador
+    return "replace", best
 
 # Lembrete de recencia: colado no FIM do prompt achatado (modelos pesam o
 # fim do contexto); complementa a disciplina no system.
@@ -1031,6 +1045,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 ev = nxt.result()
             except StopAsyncIteration:
                 completed = True
+                rec["finished"] = time.time()
                 return
             last = time.monotonic()
             if ev.get("type") == "event":
@@ -1040,8 +1055,12 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     print(f"[chat_ev] {name} session={session_id[:8]} "
                           f"{_short_payload(ev.get('payload', {}))}",
                           flush=True)
-                if name in ("delta.message_done", "client.invoke"):
+                if name == "delta.message_done":
                     completed = True
+                # client.invoke NAO encerra aqui: o generator do client fica
+                # vivo na janela de grace coletando invokes PARALELOS e
+                # encerra sozinho (StopAsyncIteration -> completed acima).
+                # Fechar no 1o invoke descartava o 2o (review 15/12)
                 # ---- dashboard /live ----
                 if name == "delta.text_append":
                     if rec["ttft_ms"] is None:
@@ -1161,6 +1180,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                 flt = ToolCallFilter()
                 full = ""
                 try:
+                    streamed = ""  # o que o cliente EFETIVAMENTE recebeu
                     async for kind, ev in chat_events(
                             request, entry.client, "", listen_only=True,
                             session_id=session_id,
@@ -1194,7 +1214,15 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                             full += t
                             vis = flt.feed(t)
                             if vis:
+                                streamed += vis
                                 yield ("text", vis)
+                    # flush do filtro ANTES do nudge: o tail pertence ao 1o
+                    # turno — emitir depois do best invertia a ordem dos
+                    # chunks no SSE (achado 4 do review 15/12)
+                    tail = flt.flush()
+                    if tail:
+                        streamed += tail
+                        yield ("text", tail)
                     if not calls and (len(full) < 250 or
                                       (len(full) < 400 and
                                        _PREAMBLE_RE.search(full[:120]))) and \
@@ -1280,9 +1308,11 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                   f"entregando SEM filtro; t={time.time():.0f}",
                                   flush=True)
                             # Dedup contra o que ja foi streamado (SSE nao
-                            # tem unsend): resposta curta legitima + nudge
-                            # que a repetiu NAO pode reenviar o texto inteiro
-                            modo, emitir = _nudge_delivery(full, best)
+                            # tem unsend): comparar com o texto EFETIVAMENTE
+                            # entregue, nao com `full` bruto — se o filtro
+                            # suprimiu o 1o turno, o cliente nao viu nada e
+                            # o nudge tem que entregar o texto inteiro
+                            modo, emitir = _nudge_delivery(streamed, best)
                             if modo == "skip":
                                 print("[round] nudge repetiu o texto ja "
                                       "streamado — entrega suprimida "
@@ -1304,9 +1334,6 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                       f"cliente (generator sobreviveu ao "
                                       f"yield); t={time.time():.0f}",
                                       flush=True)
-                    tail = flt.flush()
-                    if tail:
-                        yield ("text", tail)
                 finally:
                     result["text"] = full
                     result["calls"] = calls

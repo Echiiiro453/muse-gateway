@@ -734,17 +734,30 @@ class MuseClient:
                         reconnect = True
                     if stream_id is not None:
                         deadline = time.monotonic() + timeout
+                        grace_deadline: float | None = None
                         while time.monotonic() < deadline and outcome not in (
                                 "done", "timeout", "reconnect"):
                             # pos-1o invoke: espera curta (grace) por invokes
-                            # PARALELOS da mesma resposta antes de encerrar
+                            # PARALELOS da mesma resposta antes de encerrar.
+                            # Deadline ABSOLUTO: frames nao-invoke (texto,
+                            # resets de outras subs) NAO estendem a janela
                             grace = outcome == "invoke"
+                            if grace:
+                                if grace_deadline is None:
+                                    grace_deadline = (time.monotonic()
+                                                      + self.INVOKE_GRACE_S)
+                                rem = min(grace_deadline,
+                                          deadline) - time.monotonic()
+                                if rem <= 0:
+                                    break
+                                wait_t = rem
+                            else:
+                                wait_t = min(idle_timeout,
+                                             max(0.1,
+                                                 deadline - time.monotonic()))
                             try:
                                 resp = await asyncio.wait_for(
-                                    w.queue.get(),
-                                    timeout=(self.INVOKE_GRACE_S if grace
-                                             else min(idle_timeout,
-                                                      max(0.1, deadline - time.monotonic()))))
+                                    w.queue.get(), timeout=wait_t)
                             except asyncio.TimeoutError:
                                 if grace:
                                     break  # invokes coletados; nada paralelo
@@ -755,6 +768,12 @@ class MuseClient:
                                 break
                             if resp.kind == "reset":
                                 if resp.reset_reason == "disconnected":
+                                    if grace:
+                                        # conn caiu na grace: retorna com os
+                                        # invokes ja coletados — reconectar e
+                                        # reenviar o turno DUPLICARIA o
+                                        # invoke ja entregue ao cliente
+                                        break
                                     reconnect = True
                                     outcome = "reconnect"
                                 continue
@@ -874,17 +893,27 @@ class MuseClient:
                 if invoke_results:
                     await asyncio.gather(*[_one(i, p) for i, p in invoke_results])
                 deadline = time.monotonic() + timeout
+                grace_deadline: float | None = None
                 while time.monotonic() < deadline and outcome not in (
                         "done", "reconnect", "timeout"):
                     # pos-1o invoke: espera curta por invokes PARALELOS da
-                    # mesma resposta (mesmo racional do chat())
+                    # mesma resposta (mesmo racional do chat(); deadline
+                    # absoluto — frames nao-invoke nao estendem a janela)
                     grace = outcome == "invoke"
+                    if grace:
+                        if grace_deadline is None:
+                            grace_deadline = (time.monotonic()
+                                              + self.INVOKE_GRACE_S)
+                        rem = min(grace_deadline, deadline) - time.monotonic()
+                        if rem <= 0:
+                            break
+                        wait_t = rem
+                    else:
+                        wait_t = min(idle_timeout,
+                                     max(0.1, deadline - time.monotonic()))
                     try:
                         resp = await asyncio.wait_for(
-                            w.queue.get(),
-                            timeout=(self.INVOKE_GRACE_S if grace else
-                                     min(idle_timeout,
-                                         max(0.1, deadline - time.monotonic()))))
+                            w.queue.get(), timeout=wait_t)
                     except asyncio.TimeoutError:
                         if grace:
                             break  # invokes coletados; nada paralelo
@@ -895,6 +924,10 @@ class MuseClient:
                         break
                     if resp.kind == "reset":
                         if resp.reset_reason == "disconnected":
+                            if grace:
+                                # ver chat(): nao reconectar/reenviar na
+                                # grace — o turno ja entregou invokes
+                                break
                             outcome = "reconnect"
                         continue
                     if resp.kind != "body_chunk" or not resp.body:

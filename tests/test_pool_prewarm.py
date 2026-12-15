@@ -297,6 +297,8 @@ def _fake_client_chat():
     c.dedicated = True
     c._gen = 1
     c.INVOKE_GRACE_S = 0.05
+    c.send_calls = []
+    c.cancel_calls = []
 
     async def noop():
         pass
@@ -304,12 +306,22 @@ def _fake_client_chat():
     async def fake_subscribe(sid):
         pass
 
-    async def fake_send(*a, **k):
+    async def fake_send(method, path, body, timeout=30):
+        c.send_calls.append(path)
         return 7
+
+    async def fake_cancel(sid):
+        c.cancel_calls.append(sid)
 
     c._connect_restored = noop
     c.subscribe = fake_subscribe
     c._send = fake_send
+    # caminho de reconexao/cancelamento mockado (nao deve rodar nos
+    # fluxos testados — os asserts de send_calls/cancel_calls provam)
+    c._disconnect = noop
+    c.connect = noop
+    c._after_reconnect = noop
+    c._cancel_chat = fake_cancel
     return c
 
 
@@ -430,6 +442,98 @@ def test_continue_turn_entrega_dois_invokes_paralelos():
         await asyncio.wait_for(task, timeout=5)
         assert [e["payload"]["invoke_id"] for e in got] == ["i1", "i2"]
         assert sent == []  # sem invoke_results pra enviar
+    asyncio.run(go())
+
+
+def test_chat_reset_durante_grace_nao_reenvia_turno():
+    # review 15/12 achado 2: reset/disconnected na grace sobrescrevia
+    # outcome="invoke" -> _cancel_chat + reconexao + REENVIO do prompt
+    # (turno duplicado com invoke ja entregue ao cliente)
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "rodada"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _invoke_line("i1", "read")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(types.SimpleNamespace(
+            kind="reset", stream_id=0, reset_reason="disconnected"))
+        await asyncio.wait_for(task, timeout=5)
+        assert [e["payload"]["invoke_id"] for e in got] == ["i1"]
+        # NAO reconectou/reenviou: /chat/stream disparado 1 unica vez
+        assert c.send_calls.count("/chat/stream") == 1
+        assert c.cancel_calls == []  # nao cancelou o turno
+    asyncio.run(go())
+
+
+def test_chat_grace_nao_estendida_por_frames_texto():
+    # review 15/12 achado 3: frames nao-invoke durante a grace NAO podem
+    # estender a janela (deadline absoluto a partir do 1o invoke)
+    async def go():
+        c = _fake_client_chat()
+        c.INVOKE_GRACE_S = 0.3
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "rodada"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _invoke_line("i1", "read")))
+
+        async def feeder():
+            for i in range(12):
+                await asyncio.sleep(0.05)
+                await w.queue.put(_chunk(7, json.dumps(
+                    {"type": "event", "event": "delta.text_append",
+                     "payload": {"text": f"txt {i}"}})))
+
+        asyncio.create_task(feeder())
+        t0 = time.monotonic()
+        await asyncio.wait_for(task, timeout=5)
+        elapsed = time.monotonic() - t0
+        assert [e["payload"]["invoke_id"] for e in got] == ["i1"]
+        # sem deadline absoluto a grace seria estendida ate ~0.9s+
+        assert elapsed < 0.55, f"grace estendida: {elapsed:.2f}s"
+    asyncio.run(go())
+
+
+def test_chat_events_entrega_dois_invokes_paralelos():
+    # review 15/12 achado 1: o wrapper chat_events() fechava no 1o invoke
+    # (completed=True) e o aclose() matava o generator do client ANTES da
+    # grace — o multi-invoke nunca chegava ao run_chat_round em producao
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+
+        class FakeReq:
+            async def is_disconnected(self):
+                return False
+
+        got = []
+
+        async def consume():
+            async for kind, ev in server.chat_events(
+                    FakeReq(), c, "rodada", session_id="sid-a"):
+                if kind == "event":
+                    got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _invoke_line("i1", "read"),
+                                 _invoke_line("i2", "shell")))
+        await asyncio.wait_for(task, timeout=5)
+        ids = [e["payload"]["invoke_id"] for e in got
+               if e.get("event") == "client.invoke"]
+        assert ids == ["i1", "i2"]
     asyncio.run(go())
 
 
