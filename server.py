@@ -816,6 +816,25 @@ _PREAMBLE_RE = re.compile(
     re.IGNORECASE)
 
 
+def _deve_nudge(full: str, calls, md_status: str) -> bool:
+    """Gatilho do resgate pos-tool (turno continuacao sem entregavel).
+
+    - calls presente: turno virou tool_call, nao e resposta final.
+    - md_status == "interrupted": o backend CORTOU o turno no meio
+      (dogfood trunc 15/12) — resgatar SEMPRE, com texto parcial longo
+      ou vazio; o TURN_NUDGE pede repeticao integral e o dedup entrega
+      so o que falta.
+    - texto curto ou preambulo: falso-sucesso do modelo (anuncia e
+      encerra). Falso-positivo em resposta curta legitima e barato.
+    """
+    if calls:
+        return False
+    if md_status == "interrupted":
+        return True
+    return (len(full) < 250
+            or (len(full) < 400 and bool(_PREAMBLE_RE.search(full[:120]))))
+
+
 def _reannouncer(pre_text: str):
     """Fábrica do supressor de re-anúncio na continuação.
 
@@ -1403,26 +1422,11 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                         if tail:
                             streamed += tail
                             yield ("text", tail)
-                    if not calls and ((len(full) < 250 or
-                                       (len(full) < 400 and
-                                        _PREAMBLE_RE.search(full[:120]))) or
-                                      md_status == "interrupted") and \
+                    if not calls and _deve_nudge(full, calls, md_status) and \
                             not await _client_gone(request):
-                        # turno terminou apos os tool results sem entregavel:
-                        # silencio total OU texto curto (anuncios tem abertura
-                        # imprevisivel — "O README veio..." — entao tamanho
-                        # cru e o gatilho base; regex estende ate 400 chars
-                        # pra preambulos longos). Falso-positivo em resposta
-                        # curta legitima e barato: o TURN_NUDGE pede para
-                        # repetir o resultado ja entregue. Ate 2 turnos de
-                        # recuperacao; texto fica em buffer e so vai pro
-                        # cliente no fim.
-                        # md_status == "interrupted": o backend CORTOU o
-                        # turno no meio (dogfood trunc 15/12) — com texto
-                        # parcial longo ou vazio, resgatar sempre. O
-                        # TURN_NUDGE pede repeticao integral; o dedup
-                        # (_nudge_delivery vs streamed) entrega so o
-                        # que falta.
+                        # turno terminou apos os tool results sem entregavel
+                        # (ver _deve_nudge). Ate 2 turnos de recuperacao;
+                        # texto fica em buffer e so vai pro cliente no fim.
                         print(f"[round] continuacao "
                               f"{'silenciosa' if not full else 'preambulo'}"
                               f"{' interrupted' if md_status == 'interrupted' else ''}"

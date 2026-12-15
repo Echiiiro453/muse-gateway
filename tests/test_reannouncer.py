@@ -55,3 +55,31 @@ def test_reanuncio_e_depois_nada_mais_e_consumido():
     assert r(PRE) == ""
     # apos divergir (completou o prefixo), NADA mais e suprimido
     assert r(PRE) == PRE  # repetiu de novo: emite (e fala do corpo)
+
+
+# ---------- gatilho do resgate (_deve_nudge) ----------
+
+def test_deve_nudge_interrupted_resgate_sempre():
+    from server import _deve_nudge
+    # corte no meio de texto LONGO (>400 chars): resgata mesmo assim
+    assert _deve_nudge("x" * 5000, None, "interrupted") is True
+    # corte com resposta vazia: resgata
+    assert _deve_nudge("", None, "interrupted") is True
+
+
+def test_deve_nudge_completed_regras_antigas():
+    from server import _deve_nudge
+    # texto curto: resgata (falso-sucesso)
+    assert _deve_nudge("ok", None, "completed") is True
+    # preambulo ate 400 chars: resgata
+    assert _deve_nudge("vou verificar os arquivos agora " * 8, None,
+                       "completed") is True
+    # texto longo sem preambulo: NAO resgata (resposta legitima)
+    assert _deve_nudge("x" * 5000, None, "completed") is False
+
+
+def test_deve_nudge_com_calls_nao_resgata():
+    from server import _deve_nudge
+    # turno virou tool_call: resposta final ainda nao existe
+    assert _deve_nudge("", [{"id": "x"}], "interrupted") is False
+    assert _deve_nudge("ok", [{"id": "x"}], "completed") is False
