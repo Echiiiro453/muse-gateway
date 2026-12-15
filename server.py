@@ -1346,6 +1346,10 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                 full = ""
                 try:
                     streamed = ""  # o que o cliente EFETIVAMENTE recebeu
+                    # status do message_done do turno (o backend pode
+                    # cortar no meio: interrupted) — estende o gatilho
+                    # do nudge pra qualquer corte, com texto ou sem
+                    md_status = ""
                     # supressao do re-anuncio: o modelo repete a abertura
                     # do turno do invoke na continuacao (pre_text) e o
                     # cliente via o preambulo 2x (dogfood trunc B1)
@@ -1357,27 +1361,30 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                         if kind == "ping":
                             yield ("ping", None)
                             continue
-                        if ev.get("type") == "event" and \
-                                ev.get("event") == "client.invoke":
-                            p = ev.get("payload", {})
-                            inv_id = p.get("invoke_id") or ""
-                            call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
-                                    "name": state.get("command_names", {}).get(
-                                        p.get("command_id", ""), p.get("command_id", "")),
-                                    "arguments": _parse_params(p.get("params_json"))}
-                            # multi-invoke: acumula TODOS os invokes da
-                            # resposta (read+shell paralelos) — o generator
-                            # encerra sozinho apos a janela de grace do
-                            # client; break aqui descartava o 2o invoke
-                            if calls is None:
-                                calls = [call]
-                            else:
-                                calls.append(call)
-                            _remember_invokes(pending, [call], p, session_id,
-                                              full, key=r0["key"], entry=entry)
-                            if inv_id:
-                                entry.pending_invoke_ids.add(inv_id)
-                            continue
+                        if ev.get("type") == "event":
+                            if ev.get("event") == "client.invoke":
+                                p = ev.get("payload", {})
+                                inv_id = p.get("invoke_id") or ""
+                                call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
+                                        "name": state.get("command_names", {}).get(
+                                            p.get("command_id", ""), p.get("command_id", "")),
+                                        "arguments": _parse_params(p.get("params_json"))}
+                                # multi-invoke: acumula TODOS os invokes da
+                                # resposta (read+shell paralelos) — o generator
+                                # encerra sozinho apos a janela de grace do
+                                # client; break aqui descartava o 2o invoke
+                                if calls is None:
+                                    calls = [call]
+                                else:
+                                    calls.append(call)
+                                _remember_invokes(pending, [call], p, session_id,
+                                                  full, key=r0["key"], entry=entry)
+                                if inv_id:
+                                    entry.pending_invoke_ids.add(inv_id)
+                                continue
+                            if ev.get("event") == "delta.message_done":
+                                md_status = ((ev.get("payload") or {})
+                                             .get("status") or "")
                         t = extract_text(ev)
                         if t:
                             full += t
@@ -1396,9 +1403,10 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                         if tail:
                             streamed += tail
                             yield ("text", tail)
-                    if not calls and (len(full) < 250 or
-                                      (len(full) < 400 and
-                                       _PREAMBLE_RE.search(full[:120]))) and \
+                    if not calls and ((len(full) < 250 or
+                                       (len(full) < 400 and
+                                        _PREAMBLE_RE.search(full[:120]))) or
+                                      md_status == "interrupted") and \
                             not await _client_gone(request):
                         # turno terminou apos os tool results sem entregavel:
                         # silencio total OU texto curto (anuncios tem abertura
@@ -1409,9 +1417,16 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                         # repetir o resultado ja entregue. Ate 2 turnos de
                         # recuperacao; texto fica em buffer e so vai pro
                         # cliente no fim.
+                        # md_status == "interrupted": o backend CORTOU o
+                        # turno no meio (dogfood trunc 15/12) — com texto
+                        # parcial longo ou vazio, resgatar sempre. O
+                        # TURN_NUDGE pede repeticao integral; o dedup
+                        # (_nudge_delivery vs streamed) entrega so o
+                        # que falta.
                         print(f"[round] continuacao "
-                              f"{'silenciosa' if not full else 'preambulo'} — "
-                              f"nudge (text_len={len(full)})", flush=True)
+                              f"{'silenciosa' if not full else 'preambulo'}"
+                              f"{' interrupted' if md_status == 'interrupted' else ''}"
+                              f" — nudge (text_len={len(full)})", flush=True)
                         flt_n = ToolCallFilter()
                         best = ""
                         nudge_status = "?"
