@@ -440,13 +440,48 @@ def commands_from_tools(tools_norm: list[dict]) -> dict:
 
 # ---------- deteccao de tool results no fim do historico ----------
 
+# Marcadores de mensagens/blocos injetados pelo harness (nao sao fala do
+# usuario): podem ser pulados ao procurar tool results no fim do historico.
+# Quebrar a busca neles descartava o tool_result silenciosamente -> invoke
+# orfao -> backend estourava node_invoke_timeout (125s) e o gateway
+# reenviava o turno inteiro achatado (bug 14/12, prompt=17438 chars).
+_SYNTHETIC_MARKERS = ("<system-reminder>", "<system-update>",
+                      "<background-result>", "<task-notification>")
+
+
+def _synthetic_text(t: str) -> bool:
+    t = t.strip()
+    return not t or t.startswith(_SYNTHETIC_MARKERS)
+
+
+def _synthetic_message(m: dict) -> bool:
+    """True se a mensagem nao carrega fala real do usuario (so injecoes
+    do harness ou conteudo vazio)."""
+    c = m.get("content")
+    if isinstance(c, str):
+        return _synthetic_text(c)
+    if isinstance(c, list):
+        return bool(c) and all(
+            isinstance(b, dict) and b.get("type") == "text"
+            and _synthetic_text(str(b.get("text", "")))
+            for b in c)
+    return not c
+
+
 def trailing_tool_results_openai(messages: list) -> list[dict]:
-    """Se as ultimas mensagens sao role=tool, devolve [{id, text}]."""
+    """Se as ultimas mensagens sao role=tool, devolve [{id, text}].
+
+    Mensagens injetadas pelo harness DEPOIS dos tool results (system-
+    reminder, background results) sao puladas em vez de interromper a
+    busca — interromper fazia o resultado nunca chegar ao backend.
+    """
     out = []
     for m in reversed(messages or []):
         if m.get("role") == "tool":
             out.append({"id": m.get("tool_call_id", ""),
                         "text": m.get("content") or ""})
+        elif _synthetic_message(m):
+            continue
         else:
             break
     out.reverse()
@@ -454,24 +489,32 @@ def trailing_tool_results_openai(messages: list) -> list[dict]:
 
 
 def trailing_tool_results_anthropic(messages: list) -> list[dict]:
-    """Se a ultima mensagem user so tem tool_result blocks, devolve-os."""
-    if not messages:
-        return []
-    last = messages[-1]
-    if last.get("role") != "user" or not isinstance(last.get("content"), list):
-        return []
-    blocks = last["content"]
-    if not blocks or not all(isinstance(b, dict) and b.get("type") == "tool_result"
-                             for b in blocks):
-        return []
-    out = []
-    for b in blocks:
-        inner = b.get("content")
-        if isinstance(inner, list):
-            inner = "\n".join(x.get("text", "") for x in inner
-                              if isinstance(x, dict) and x.get("type") == "text")
-        out.append({"id": b.get("tool_use_id", ""), "text": str(inner or "")})
-    return out
+    """Devolve os tool_result blocks do fim do historico.
+
+    Tolerancias (bug 14/12): blocos tool_result misturados com text/image
+    na mesma mensagem user (o all() antigo descartava tudo), e mensagens
+    user sinteticas injetadas DEPOIS dos results. Para na primeira fala
+    real do usuario.
+    """
+    for msg in reversed(messages or []):
+        if msg.get("role") != "user" or not isinstance(msg.get("content"),
+                                                       list):
+            break
+        out = []
+        for b in msg["content"]:
+            if isinstance(b, dict) and b.get("type") == "tool_result":
+                inner = b.get("content")
+                if isinstance(inner, list):
+                    inner = "\n".join(x.get("text", "") for x in inner
+                                      if isinstance(x, dict)
+                                      and x.get("type") == "text")
+                out.append({"id": b.get("tool_use_id", ""),
+                            "text": str(inner or "")})
+        if out:
+            return out
+        if not _synthetic_message(msg):
+            break  # fala real do usuario sem tool_result: fim da busca
+    return []
 
 
 # ---------- parse da resposta ----------

@@ -14,6 +14,7 @@ from muse.bridge import (  # noqa: E402
     openai_messages_to_norm,
     openai_schema_to_command,
     trailing_tool_results_openai,
+    trailing_tool_results_anthropic,
 )
 
 
@@ -252,6 +253,66 @@ def test_trailing_tool_results_para_no_primeiro_nao_tool():
         {"role": "user", "content": "nova pergunta"},
     ]
     assert trailing_tool_results_openai(messages) == []
+
+
+def test_openai_pula_mensagem_sintetica_depois_dos_results():
+    # bug 14/12 (node_invoke_timeout): harness injeta system-reminder DEPOIS
+    # dos role=tool; quebrar a busca neles descartava o resultado
+    messages = [
+        {"role": "user", "content": "oi"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "r1"},
+        {"role": "user", "content": "<system-reminder>lembrete sintetico</system-reminder>"},
+    ]
+    assert trailing_tool_results_openai(messages) == [
+        {"id": "call_1", "text": "r1"},
+    ]
+
+
+def test_openai_nao_pula_fala_real_do_usuario():
+    # fala real DEPOIS dos tool results = novo turno: results sao velhos
+    messages = [
+        {"role": "tool", "tool_call_id": "call_1", "content": "r1"},
+        {"role": "user", "content": "e agora?"},
+    ]
+    assert trailing_tool_results_openai(messages) == []
+
+
+def test_anthropic_extrai_com_blocos_text_misturados():
+    # bug 14/12: all(tool_result) descartava tudo quando o harness anexava
+    # um bloco text (system-reminder) junto do tool_result
+    messages = [
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "r1"},
+            {"type": "text", "text": "<system-reminder>nota</system-reminder>"},
+        ]},
+    ]
+    assert trailing_tool_results_anthropic(messages) == [
+        {"id": "tu_1", "text": "r1"},
+    ]
+
+
+def test_anthropic_pula_user_sintetica_e_acha_results_anteriores():
+    messages = [
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_1", "content": "r1"},
+        ]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "<system-update>nota</system-update>"},
+        ]},
+    ]
+    assert trailing_tool_results_anthropic(messages) == [
+        {"id": "tu_1", "text": "r1"},
+    ]
+
+
+def test_anthropic_para_em_fala_real_sem_tool_result():
+    messages = [
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_0", "content": "velho"},
+        ]},
+        {"role": "user", "content": [{"type": "text", "text": "nova pergunta"}]},
+    ]
+    assert trailing_tool_results_anthropic(messages) == []
 
 
 # ---------- last_user_images ----------

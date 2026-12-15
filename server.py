@@ -670,6 +670,13 @@ class ConnPool:
         ttl = float(os.environ.get("MUSE_IDLE_CLOSE", "900"))
         if ttl <= 0:
             return
+        # purge de invokes orfaos tambem roda no sweeper (60s): sem novo
+        # request, _purge_expired_invokes so rodava na entrada de
+        # run_chat_round e invokes mortos penduravam entries pra sempre
+        try:
+            _purge_expired_invokes(state.get("pending_invokes", {}))
+        except Exception:
+            pass
         now = time.monotonic()
         victims: list[PoolEntry] = []
         async with self._slot_cond:
@@ -714,12 +721,15 @@ def _purge_expired_invokes(pending: dict) -> None:
     """Expira invokes nunca resolvidos (cliente morreu antes do tool_result).
 
     O turno na VM ja morreu no timeout_ms do invoke; manda resultado de
-    erro best-effort e libera a entry contra eviction.
+    erro best-effort e libera a entry contra eviction. TTL 110s (< 125s do
+    node_invoke_timeout do backend): o erro chega ANTES do backend declarar
+    timeout — com 360s o backend ja tinha desistido ha 235s.
     """
+    ttl = float(os.environ.get("MUSE_INVOKE_TTL", "110"))
     now = time.time()
     for inv_id in list(pending):
         rec = pending.get(inv_id)
-        if not rec or now - rec.get("created_at", now) < 360:
+        if not rec or now - rec.get("created_at", now) < ttl:
             continue
         del pending[inv_id]
         entry = rec.get("entry")
@@ -733,8 +743,8 @@ def _purge_expired_invokes(pending: dict) -> None:
                                                {"error": "gateway timeout"}))
         except Exception:
             pass
-        print(f"[round] invoke {str(inv_id)[:8]} expirou (TTL 360s)",
-              flush=True)
+        print(f"[{_now()}] [round] invoke {str(inv_id)[:8]} expirou "
+              f"(TTL {ttl:.0f}s)", flush=True)
 
 
 AGENT_DISCIPLINE_ENABLED = os.environ.get("MUSE_AGENT_DISCIPLINE", "1").lower() \
@@ -1033,7 +1043,9 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     disconnected = False
     try:
         while True:
-            if await request.is_disconnected():
+            # desconexao so aborta se nao ha evento pronto: um client.invoke
+            # entregue em nxt morria sem ser lido se o check rodasse antes
+            if not nxt.done() and await request.is_disconnected():
                 disconnected = True
                 rec["phase"] = "client gone"
                 return
@@ -1147,6 +1159,22 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
     pending: dict = state.setdefault("pending_invokes", {})
     _purge_expired_invokes(pending)
     tool_results = extract_tool_results(body, protocol)
+    if not tool_results and pending:
+        # diag perna de retorno: o cliente devolveu algo que extract_tool_
+        # results nao reconheceu; sem este log o invoke ficava orfao ate o
+        # backend dar node_invoke_timeout (125s) sem NENHUMA pista no log
+        msgs = body.get("messages", []) or []
+        last = msgs[-1] if msgs else {}
+        content = last.get("content")
+        if isinstance(content, list):
+            shapes = [b.get("type") if isinstance(b, dict) else type(b).__name__
+                      for b in content][-6:]
+        else:
+            shapes = type(content).__name__
+        print(f"[{_now()}] [round.diag] tool_results=[] mas "
+              f"pending={[str(k)[:8] for k in list(pending)[:3]]} "
+              f"last_role={last.get('role')!r} last_shapes={shapes}",
+              flush=True)
     calls = None
 
     if cfg != "auto":
@@ -1172,6 +1200,20 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             and not r["entry"].client._closed
             and r["entry"].client._gen == r.get("conn_gen")
             for r in known)
+        # discard FORA do if alive: com alive=False o id ficava preso em
+        # entry.pending_invoke_ids para sempre (entry imune a eviction e
+        # idle close — vazamento de slot do pool, review 15/12)
+        for r in known:
+            e = r.get("entry")
+            if e is not None:
+                e.pending_invoke_ids.discard(r["invoke_id"])
+        if known and not alive:
+            e0 = known[0].get("entry")
+            print(f"[{_now()}] [round.diag] continuacao inviavel "
+                  f"closed={getattr(e0.client, '_closed', '?') if e0 else '-'} "
+                  f"gen_client={getattr(e0.client, '_gen', '?') if e0 else '-'} "
+                  f"gen_conn={known[0].get('conn_gen')}",
+                  flush=True)
         if alive:
             r0 = known[0]
             session_id = r0["session_id"]
@@ -1181,8 +1223,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             print(f"[{_now()}] [round] tool_results={[i[:8] for i, _ in to_send]} "
                   f"session={session_id[:8]} conn={r0['key'][:16]}", flush=True)
             async with pool.acquire(r0["key"]) as entry:
-                for r in known:
-                    entry.pending_invoke_ids.discard(r["invoke_id"])
+                # discard ja feito acima (fora do if alive — anti-leak)
                 flt = ToolCallFilter()
                 full = ""
                 try:
@@ -1482,6 +1523,10 @@ def _remember_invokes(pending: dict, calls: list[dict], invoke_payload: dict,
                            "conn_gen": getattr(entry.client, "_gen", None)
                                        if entry is not None else None,
                            "created_at": time.time()}
+    else:
+        print(f"[{_now()}] [round] AVISO: client.invoke SEM invoke_id "
+              f"(cmd={invoke_payload.get('command_id')}) — resultado "
+              f"deste invoke nao sera roteavel", flush=True)
 
 
 # ---------------- OpenAI: /v1/chat/completions ----------------

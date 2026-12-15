@@ -405,9 +405,19 @@ class MuseClient:
                 except Exception as e:
                     resp = Response("reset", 0, reset_reason=f"decode: {e}")
                 if resp is not None:
+                    matched = 0
                     for w in list(self._waiters):
                         if w.matches(resp):
                             w.queue.put_nowait(resp)
+                            matched += 1
+                    if (matched == 0 and resp.kind == "body_chunk"
+                            and b'"client.invoke"' in resp.body):
+                        # invoke chegou sem nenhum waiter: fora da janela de
+                        # grace (multi-invoke atrasado) ou generator ja
+                        # fechado — o backend esperaria o resultado ate o
+                        # node_invoke_timeout sem NENHUMA pista no log
+                        print(f"[{_now()}] [reader.diag] client.invoke SEM "
+                              f"WAITER (dropped!) waiters=0", flush=True)
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
@@ -897,7 +907,25 @@ class MuseClient:
                         print(f"[client.continue] invoke_result "
                               f"{str(inv_id)[:8]} falhou: {e!r}", flush=True)
                 if invoke_results:
-                    await asyncio.gather(*[_one(i, p) for i, p in invoke_results])
+                    post = asyncio.ensure_future(
+                        asyncio.gather(*[_one(i, p)
+                                         for i, p in invoke_results]))
+                    try:
+                        await asyncio.shield(post)
+                    except asyncio.CancelledError:
+                        # cliente HTTP desconectou no meio do POST: o
+                        # resultado TEM que chegar ao backend — abortar
+                        # aqui deixava o turno pendurado ate o
+                        # node_invoke_timeout (125s) com o resultado
+                        # resolvido e nunca entregue
+                        print(f"[client.continue] CANCELLED durante "
+                              f"invoke_result — POST mantido em "
+                              f"background", flush=True)
+                        try:
+                            await post
+                        except asyncio.CancelledError:
+                            pass
+                        raise
                 deadline = time.monotonic() + timeout
                 grace_deadline: float | None = None
                 while time.monotonic() < deadline and outcome not in (
