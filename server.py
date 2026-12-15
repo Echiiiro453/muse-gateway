@@ -720,31 +720,46 @@ class ConnPool:
 def _purge_expired_invokes(pending: dict) -> None:
     """Expira invokes nunca resolvidos (cliente morreu antes do tool_result).
 
-    O turno na VM ja morreu no timeout_ms do invoke; manda resultado de
-    erro best-effort e libera a entry contra eviction. TTL 110s (< 125s do
-    node_invoke_timeout do backend): o erro chega ANTES do backend declarar
-    timeout — com 360s o backend ja tinha desistido ha 235s.
+    Duas fases (o purge em fase única criava corrida com cliente legitimo
+    lento: comando de 115s levava erro aos 110s e o resultado real aos
+    115s virava "invoke desconhecido" + turno achatado):
+      Fase 1 (TTL 110s < 125s do node_invoke_timeout): envia resultado de
+        ERRO best-effort ao backend e solta a entry (contra eviction) —
+        MAS MANTENM o registro em pending, para um resultado tardio real
+        ainda ser reconhecido.
+      Fase 2 (360s): sem resultado tardio, remove de vez.
     """
-    ttl = float(os.environ.get("MUSE_INVOKE_TTL", "110"))
+    notify_ttl = float(os.environ.get("MUSE_INVOKE_TTL", "110"))
+    full_ttl = float(os.environ.get("MUSE_INVOKE_TTL_FULL", "360"))
     now = time.time()
     for inv_id in list(pending):
         rec = pending.get(inv_id)
-        if not rec or now - rec.get("created_at", now) < ttl:
+        age = now - rec.get("created_at", now) if rec else 0.0
+        if not rec or age < notify_ttl:
             continue
-        del pending[inv_id]
         entry = rec.get("entry")
-        if entry is not None:
-            entry.pending_invoke_ids.discard(inv_id)
-        try:
-            if (entry is not None and entry.client.ws is not None
-                    and not entry.client._closed):
-                asyncio.get_running_loop().create_task(
-                    entry.client.invoke_result(inv_id,
-                                               {"error": "gateway timeout"}))
-        except Exception:
-            pass
-        print(f"[{_now()}] [round] invoke {str(inv_id)[:8]} expirou "
-              f"(TTL {ttl:.0f}s)", flush=True)
+        if not rec.get("notified"):
+            # fase 1: erro ao backend, entry liberada, registro mantido
+            rec["notified"] = True
+            if entry is not None:
+                entry.pending_invoke_ids.discard(inv_id)
+            try:
+                if (entry is not None and entry.client.ws is not None
+                        and not entry.client._closed):
+                    asyncio.get_running_loop().create_task(
+                        entry.client.invoke_result(
+                            inv_id, {"error": "gateway timeout"}))
+            except Exception:
+                pass
+            print(f"[{_now()}] [round] invoke {str(inv_id)[:8]} expirou "
+                  f"(TTL {notify_ttl:.0f}s, erro enviado — aguardando "
+                  f"resultado tardio ate {full_ttl:.0f}s)", flush=True)
+        if age < full_ttl:
+            continue
+        # fase 2: ninguem voltou com o resultado — remove de vez
+        del pending[inv_id]
+        print(f"[{_now()}] [round] invoke {str(inv_id)[:8]} purgado "
+              f"(TTL {full_ttl:.0f}s sem resultado tardio)", flush=True)
 
 
 AGENT_DISCIPLINE_ENABLED = os.environ.get("MUSE_AGENT_DISCIPLINE", "1").lower() \
