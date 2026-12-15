@@ -1671,14 +1671,29 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             # restrita a requests COM tools (uso agente): em chat puro,
             # resposta curta e legitima e o nudge so acrescentaria
             # latencia a cada reply curto.
+            # tool_choice required/forcado: turno que terminou SÓ TEXTO
+            # viola o pedido explicito do cliente (recusas A/B do teste
+            # da regra 6: 282/291 chars passavam batido pelo gatilho de
+            # tamanho) — resgate independentemente do tamanho. SÓ no
+            # turno novo: na continuacao pos-tool o modelo já cumpriu as
+            # chamadas e o texto E o entregavel final esperado.
+            tc = body.get("tool_choice")
+            force_call = tc == "required" or isinstance(tc, dict)
+            motivo_nudge = _deve_nudge(full, calls, md_status)
             if tools and not calls and \
-                    _deve_nudge(full, calls, md_status) and \
+                    (motivo_nudge or force_call) and \
                     not await _client_gone(request):
-                print(f"[round] turno novo "
-                      f"{'silencioso' if not full else 'preambulo'}"
-                      f"{' interrupted' if md_status == 'interrupted' else ''}"
-                      f" — nudge (text_len={len(full)})", flush=True)
-                _RESCUE["nudges"] += 1
+                if not motivo_nudge:
+                    _RESCUE["nudges"] += 1
+                motivos = []
+                if md_status == "interrupted":
+                    motivos.append("interrupted")
+                if force_call and not motivo_nudge:
+                    motivos.append("tool_choice")
+                if motivo_nudge:
+                    motivos.append("silencioso" if not full else "preambulo")
+                print(f"[round] turno novo {'+'.join(motivos)} — nudge "
+                      f"(text_len={len(full)})", flush=True)
                 best = ""
                 nudge_status = "?"
                 for n_att in range(2):
