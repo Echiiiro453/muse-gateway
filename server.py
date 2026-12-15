@@ -1590,6 +1590,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             print("[round] request SEM tools!", flush=True)
         full = ""
         try:
+            streamed = ""  # o que o cliente EFETIVAMENTE recebeu
+            md_status = ""
             for attempt in range(2):
                 flt = ToolCallFilter()
                 full = ""
@@ -1618,19 +1620,117 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                         if inv_id:
                             entry.pending_invoke_ids.add(inv_id)
                         continue
+                    if ev.get("type") == "event" and \
+                            ev.get("event") == "delta.message_done":
+                        md_status = ((ev.get("payload") or {})
+                                     .get("status") or "")
                     t = extract_text(ev)
                     if t:
                         full += t
                         vis = flt.feed(t)
                         if vis:
+                            streamed += vis
                             yield ("text", vis)
                 tail = flt.flush()
                 if tail:
+                    streamed += tail
                     yield ("text", tail)
                 if full or calls or attempt == 1 or await request.is_disconnected():
                     break
                 print(f"[round] resposta vazia — retry 1/1 "
                       f"session={session_id[:8]}", flush=True)
+            # resgate de turno NOVO: o modelo anuncia e encerra sem
+            # entregavel (falso-sucesso A/A2) ou o backend corta no meio
+            # (interrupted). Mesma maquinaria da continuacao pos-tool —
+            # restrita a requests COM tools (uso agente): em chat puro,
+            # resposta curta e legitima e o nudge so acrescentaria
+            # latencia a cada reply curto.
+            if tools and not calls and \
+                    _deve_nudge(full, calls, md_status) and \
+                    not await _client_gone(request):
+                print(f"[round] turno novo "
+                      f"{'silencioso' if not full else 'preambulo'}"
+                      f"{' interrupted' if md_status == 'interrupted' else ''}"
+                      f" — nudge (text_len={len(full)})", flush=True)
+                best = ""
+                nudge_status = "?"
+                for n_att in range(2):
+                    if n_att:
+                        print(f"[round] nudge tentativa 1 "
+                              f"status={nudge_status} text_len={len(best)} "
+                              f"— retry 2/2", flush=True)
+                    nudge_status = "?"
+                    nudge_full = ""
+                    async for kind, ev in chat_events(
+                            request, client, TURN_NUDGE,
+                            session_id=session_id):
+                        if kind == "ping":
+                            yield ("ping", None)
+                            continue
+                        if ev.get("type") == "event":
+                            if ev.get("event") == "client.invoke":
+                                p = ev.get("payload", {})
+                                inv_id = p.get("invoke_id") or ""
+                                call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
+                                        "name": state.get("command_names", {}).get(
+                                            p.get("command_id", ""), p.get("command_id", "")),
+                                        "arguments": _parse_params(p.get("params_json"))}
+                                if calls is None:
+                                    calls = [call]
+                                else:
+                                    calls.append(call)
+                                _remember_invokes(pending, [call], p, session_id,
+                                                  nudge_full, key=pool_key,
+                                                  entry=entry)
+                                if inv_id:
+                                    entry.pending_invoke_ids.add(inv_id)
+                                continue
+                            if ev.get("event") == "delta.message_done":
+                                nudge_status = ((ev.get("payload") or {})
+                                                .get("status") or "?")
+                                if nudge_status != "completed":
+                                    print(f"[chat_ev] message_done "
+                                          f"status={nudge_status} "
+                                          f"payload_keys={sorted((ev.get('payload') or {}).keys())}",
+                                          flush=True)
+                        t = extract_text(ev)
+                        if t:
+                            nudge_full += t
+                    print(f"[round] nudge tentativa {n_att + 1}/2 "
+                          f"status={nudge_status} "
+                          f"text_len={len(nudge_full)}", flush=True)
+                    if len(nudge_full) > len(best):
+                        best = nudge_full
+                    if calls or n_att == 1 or \
+                            (nudge_status == "completed" and
+                             len(best) >= 50):
+                        break
+                if not calls and best.strip():
+                    # SEM ToolCallFilter no entregavel do nudge: feed() do
+                    # texto inteiro em modo hold pode suprimir tudo se
+                    # "toolcall:" aparecer em qualquer posicao (perda
+                    # total > vazamento cosmico de marker)
+                    had_marker = "toolcall:" in best.lower()
+                    print(f"[round] nudge capturou {len(best)} chars "
+                          f"(marker_no_texto={had_marker}); "
+                          f"entregando SEM filtro; t={time.time():.0f}",
+                          flush=True)
+                    modo, emitir = _nudge_delivery(streamed, best)
+                    if modo == "skip":
+                        print("[round] nudge repetiu o texto ja "
+                              "streamado — entrega suprimida "
+                              "(falso-positivo do gatilho)", flush=True)
+                    elif modo == "suffix":
+                        yield ("text", emitir)
+                        full = best
+                        print(f"[round] nudge estendeu texto "
+                              f"streamado (+{len(emitir)} chars); "
+                              f"t={time.time():.0f}", flush=True)
+                    else:
+                        yield ("text", emitir)
+                        full = best
+                        print(f"[round] nudge texto ENVIADO ao cliente; "
+                              f"t={time.time():.0f}", flush=True)
         finally:
             result["text"] = full
             result["calls"] = calls
