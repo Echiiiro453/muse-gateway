@@ -284,6 +284,27 @@ def compute_conv_key(body: dict, protocol: str) -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
 
+# Retomar sessao de conversa so faz sentido enquanto e A MESMA
+# conversa. A conv key deriva do prefixo (system + 1a user) — duas runs
+# distintas com o mesmo prefixo (ex.: script de captura repetido,
+# 14/12) colidem na MESMA chave e retomariam a sessao emaranhada uma da
+# outra. TTL bounda: apos o tempo sem uso, conversa nova começa sessao
+# nova (e a adoção da standby herda sessão fresca em vez de descartar).
+SESSION_RESUME_TTL_S = 45 * 60
+
+
+def _expire_stale_conv(sessions_map: dict, conv_key: str) -> None:
+    """Descarta a sessao cacheada de conv_key se ela expirou o TTL."""
+    ed = sessions_map.get(conv_key)
+    if not (ed and ed.get("sid")):
+        return
+    if time.time() - ed.get("last_used", 0) > SESSION_RESUME_TTL_S:
+        print(f"[sessions] sessao {ed['sid'][:8]} expirada "
+              f"(TTL {SESSION_RESUME_TTL_S // 60}min) para conv="
+              f"{conv_key[:12]} — iniciando nova", flush=True)
+        sessions_map.pop(conv_key, None)
+
+
 async def _get_primary_session(client: MuseClient) -> str:
     if state.get("primary_session"):
         client._primary_session_id = state["primary_session"]
@@ -443,6 +464,9 @@ class ConnPool:
                         st.key = key
                         st.in_flight = 1
                         st.last_used = time.monotonic()
+                        # a conn vira dedicada a esta conversa: invokes
+                        # aceitos em qualquer stream (ver _invoke_mine)
+                        st.client.dedicated = True
                         self.entries[key] = st
                         sid = st.standby_sid
                         age = (time.monotonic() - st.standby_sid_at
@@ -464,11 +488,14 @@ class ConnPool:
                                       f"{key[:24]} (slot {st.slot}, sessao "
                                       f"{sid[:8]} herdada)", flush=True)
                             else:
+                                st.client.forget_session(sid)
                                 print(f"[pool] standby adotada por "
                                       f"{key[:24]} (slot {st.slot}; conversa "
                                       f"ja tem sessao, sid herdado "
                                       f"descartado)", flush=True)
                         else:
+                            if sid:
+                                st.client.forget_session(sid)
                             print(f"[pool] standby adotada por {key[:24]} "
                                   f"(slot {st.slot}, sem sessao herdada)",
                                   flush=True)
@@ -524,6 +551,8 @@ class ConnPool:
                                           shared=self.shared_token),
                           self.nodes[slot] if slot is not None else None,
                           slot, sticky=key in ("__control__", "__fixed__"))
+            if key.startswith("conv:"):
+                e.client.dedicated = True
             try:
                 await e.client.connect()
             except Exception:
@@ -1078,6 +1107,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
         conv_key = compute_conv_key(body, protocol)
         pool_key = f"conv:{conv_key}"
     sessions_map: dict = state.setdefault("sessions", {})
+    if conv_key:
+        _expire_stale_conv(sessions_map, conv_key)
 
     # ---------- continuacao de turno (mensagens terminam com tool results) ----------
     if tool_results:

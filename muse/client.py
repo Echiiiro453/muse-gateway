@@ -128,6 +128,10 @@ class MuseClient:
         self._lock = asyncio.Lock()
         self._waiters: list[_Waiter] = []
         self._subscribed: set[str] = set()
+        # pool modo auto: conexao DEDICADA a uma unica conversa (conv:*) —
+        # qualquer invoke que chegar nela (sem psid divergente) e da dona,
+        # venha no stream que vier (see _invoke_mine)
+        self.dedicated = False
         # isolamento: lock POR SESSAO + roteamento de invokes por stream
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._stream_to_session: dict[int, str] = {}
@@ -576,6 +580,19 @@ class MuseClient:
             return self._primary_session_id
         return None
 
+    def forget_session(self, sid: str) -> None:
+        """Descarta o estado local de subscription de uma sessao.
+
+        Usado quando o pool adota a standby mas o sid dela e descartado
+        (conversa ja tem sessao / TTL / ws morto): sem isso o sid morto
+        fica em _subscribed e o roteamento estrito de invokes pode
+        rejeitar invokes legitimos (review 15/12).
+        """
+        self._subscribed.discard(sid)
+        for k in [k for k, v in self._stream_to_session.items()
+                  if v == sid]:
+            self._stream_to_session.pop(k, None)
+
     def _invoke_mine(self, frame_stream: int, payload: dict,
                      session_id: str, own_stream: int | None = None) -> bool:
         """Roteia client.invoke: o evento nao traz session_id e chega na
@@ -601,8 +618,14 @@ class MuseClient:
                   f"{str(psid)[:8]} != {session_id[:8]} cmd="
                   f"{payload.get('command_id')})", flush=True)
             return False
-        if len(self._subscribed) <= 1:
-            # conn dedicada: invoke na conn = invoke da sessao
+        if self.dedicated or len(self._subscribed) <= 1:
+            # conn dedicada: invoke na conn = invoke da sessao. O flag
+            # dedicated (pool auto) cobre o caso da conn ter 2+
+            # subscriptions residuais (standby sid descartado, global):
+            # antes, o caminho estrito rejeitava invokes que cafram na
+            # subscription errada — drop silencioso e timeout de ~125s
+            # no cliente (takes 2-3 de 14/12, log: mine=False no
+            # stream=3 com turno na sessao certa).
             if inv_id:
                 self._routed_invokes[inv_id] = None
                 while len(self._routed_invokes) > 1000:

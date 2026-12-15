@@ -45,6 +45,10 @@ class FakeClient:
         self.connect_calls = 0
         self.open_calls = 0
         self.closed = False
+        self.dedicated = False
+        # estado de subscription espelhando MuseClient (roteamento invokes)
+        self._subscribed: set[str] = set()
+        self._stream_to_session: dict[int, str] = {}
         # ws "vivo" pro _ws_alive (state.name == "OPEN")
         self.ws = types.SimpleNamespace(
             state=types.SimpleNamespace(name="OPEN"))
@@ -58,7 +62,16 @@ class FakeClient:
         if self.open_delay:
             await asyncio.sleep(self.open_delay)
         FakeClient._sid_n += 1
-        return f"sid-{FakeClient._sid_n}"
+        sid = f"sid-{FakeClient._sid_n}"
+        self._subscribed.add(sid)
+        self._stream_to_session[10 + FakeClient._sid_n] = sid
+        return sid
+
+    def forget_session(self, sid):
+        self._subscribed.discard(sid)
+        for k in [k for k, v in self._stream_to_session.items()
+                  if v == sid]:
+            self._stream_to_session.pop(k, None)
 
     async def close(self):
         self.closed = True
@@ -224,6 +237,106 @@ def test_padrao_opencode_aux_e_principal_herdam(pool_n2):
             assert main.client.open_calls == 1  # tambem herdou sem abrir
             sid = server.state["sessions"]["main"]["sid"]
             assert sid.startswith("sid-") and sid != "sid-1"
+    asyncio.run(go())
+
+
+# ---------- correcao da degradacao de invokes (review 15/12) ----------
+
+
+def test_invoke_mine_dedicada_aceita_em_qualquer_stream():
+    from muse.client import MuseClient
+
+    c = MuseClient("dummy")
+    c._subscribed = {"sid-a", "sid-b"}
+    c._stream_to_session = {1: "sid-a"}
+    c.dedicated = True
+    # invoke chegando no stream 99 (sem mapeamento p/ a sessao do turno):
+    # conn dedicada = aceita, venha no stream que vier
+    assert c._invoke_mine(99, {"invoke_id": "i1"}, "sid-b") is True
+    assert "i1" in c._routed_invokes  # dedupe registrado
+
+
+def test_invoke_mine_nao_dedicada_stream_desconhecido_rejeita():
+    from muse.client import MuseClient
+
+    c = MuseClient("dummy")
+    c._subscribed = {"sid-a", "sid-b"}
+    c._stream_to_session = {1: "sid-a"}
+    c.dedicated = False
+    assert c._invoke_mine(99, {"invoke_id": "i2"}, "sid-b") is False
+
+
+def test_invoke_mine_dedicada_ainda_rejeita_psid_estranho():
+    from muse.client import MuseClient
+
+    c = MuseClient("dummy")
+    c.dedicated = True
+    # defesa contra invokes de outros clientes da CONTA (agente web)
+    assert c._invoke_mine(
+        1, {"invoke_id": "i3", "session_id": "outra-sessao"},
+        "minha-sessao") is False
+
+
+def test_adocao_com_sid_descartado_limpa_subscricao(pool):
+    # conversa que ja tem sessao adota a standby e o sid materializado e
+    # descartado: o sid morto NAO pode ficar em _subscribed (antes o
+    # roteamento estrito rejeitava invokes legitimos -> mine=False ->
+    # timeout de ~125s no cliente; log: mine=False no stream da standby)
+    async def go():
+        server.state["sessions"]["old"] = {
+            "sid": "sessao-antiga", "created_at": 1.0, "last_used": 1.0}
+        await pool.prewarm()
+        st = standby_entry(pool)
+        sid_standby = st.standby_sid
+        assert sid_standby in st.client._subscribed  # pre-condicao
+        async with pool.acquire("conv:old") as entry:
+            assert entry is st
+            assert entry.client.dedicated is True
+            assert sid_standby not in entry.client._subscribed
+            assert sid_standby not in (
+                entry.client._stream_to_session.values())
+            # sid original da conversa preservado
+            assert server.state["sessions"]["old"]["sid"] == "sessao-antiga"
+    asyncio.run(go())
+
+
+def test_adocao_sem_sessao_herdada_tambem_dedica(pool):
+    async def go():
+        await pool.prewarm()
+        st = standby_entry(pool)
+        st.standby_sid_at = time.monotonic() - 3600  # TTL expirado
+        sid_standby = st.standby_sid
+        async with pool.acquire("conv:novo") as entry:
+            assert entry.client.dedicated is True
+            assert sid_standby not in entry.client._subscribed
+            assert "novo" not in server.state["sessions"]  # nada herdado
+    asyncio.run(go())
+
+
+def test_expire_stale_conv_descarta_e_preserva():
+    from server import _expire_stale_conv, SESSION_RESUME_TTL_S
+
+    sm = server.state.setdefault("sessions", {})
+    sm["fresh"] = {"sid": "s-fresh", "created_at": 1.0,
+                   "last_used": time.time()}
+    sm["stale"] = {"sid": "s-stale", "created_at": 1.0,
+                   "last_used": time.time() - SESSION_RESUME_TTL_S - 60}
+    _expire_stale_conv(sm, "fresh")
+    assert sm["fresh"]["sid"] == "s-fresh"      # fresca: mantida
+    _expire_stale_conv(sm, "stale")
+    assert "stale" not in sm                    # expirada: descartada
+    _expire_stale_conv(sm, "inexistente")       # no-op sem erro
+
+
+def test_client_criado_para_conv_e_dedicado(pool, monkeypatch, tmp_path):
+    async def go():
+        # caminho frio sem standby: client criado direto pra conv:*
+        async with pool.acquire("conv:cold") as entry:
+            assert entry.client.dedicated is True
+        # e a standby NAO e dedicada (nao pertence a conversa nenhuma)
+        await pool.prewarm()
+        st = standby_entry(pool)
+        assert st.client.dedicated is False
     asyncio.run(go())
 
 
