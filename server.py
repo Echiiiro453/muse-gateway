@@ -57,6 +57,10 @@ state: dict = {}
 LIVE_TURNS: deque = deque(maxlen=8)
 
 
+class _BodyTooLarge(Exception):
+    """Body excedeu 64MB lendo em chunks (S2 do review seguranca)."""
+
+
 class GatewayGuard:
     """Middleware ASGI de seguranca (camada 1: quem pode falar com o gateway).
 
@@ -66,6 +70,7 @@ class GatewayGuard:
       rebinding (site externo que resolve o dominio dele pra 127.0.0.1).
     - CORS desativado (nenhum header de CORS): browser de outro site NAO
       consegue ler respostas do gateway via fetch.
+    - Body limitado a 64MB mesmo com Transfer-Encoding: chunked.
     """
 
     ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -106,14 +111,20 @@ class GatewayGuard:
         auth = headers.get("authorization", "")
         token = auth[7:].strip() if auth.lower().startswith("bearer ") \
             else headers.get("x-api-key", "").strip()
-        if not token and (scope.get("path") or "").startswith("/live"):
+        if not token and (scope.get("path") or "") == "/live":
+            # query fallback SÓ na página HTML do dashboard (1 request por
+            # abertura): o fetch do tick usa header Authorization com a key
+            # vinda do location.hash — S2/S1 do review seguranca: ?key= em
+            # /live/data caía no access log do uvicorn a cada 1s
             token = (parse_qs(scope.get("query_string", b"").decode("latin-1"))
                      .get("key") or [""])[0]
         if not token or not hmac.compare_digest(token, expected):
             await self._deny(send, 401, "api key invalida ou ausente")
             return
 
-        # 3. Limite de tamanho do body (Content-Length > 64MB -> 413)
+        # 3. Limite de tamanho do body: Content-Length direto; chunked NAO
+        #    tem header — conta bytes no receive (achado S2 do review:
+        #    bypass de 64MB com Transfer-Encoding: chunked)
         cl = headers.get("content-length")
         if cl:
             try:
@@ -125,7 +136,26 @@ class GatewayGuard:
             except ValueError:
                 pass
 
-        await self.app(scope, receive, send)
+        total_body = 0
+
+        async def limited_receive():
+            nonlocal total_body
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                total_body += len(msg.get("body") or b"")
+                if total_body > self.MAX_BODY_BYTES:
+                    raise _BodyTooLarge()
+            return msg
+
+        try:
+            await self.app(scope, limited_receive, send)
+        except _BodyTooLarge:
+            try:
+                await self._deny(send, 413,
+                                 "payload excede limite de 64MB",
+                                 etype="request_too_large")
+            except Exception:
+                pass
 
     @staticmethod
     async def _deny(send, code: int, msg: str,
@@ -694,6 +724,33 @@ class ConnPool:
             _purge_expired_invokes(state.get("pending_invokes", {}))
         except Exception:
             pass
+        # higiene de estado (S4/S7 do review seguranca): conversas mortas
+        # ficavam pra sempre em sessions.json (reescrito inteiro a cada
+        # conv nova) e locks orfaos cresciam sem limite
+        try:
+            smap = state.get("sessions")
+            if isinstance(smap, dict):
+                agora = time.time()
+                mortas = [k for k, v in smap.items()
+                          if agora - v.get("last_used", 0)
+                          > SESSION_RESUME_TTL_S]
+                if len(smap) > 500:
+                    exced = sorted(smap.items(),
+                                   key=lambda kv: kv[1].get("last_used", 0))
+                    mortas += [k for k, _ in exced[:len(smap) - 500]]
+                mortas = [k for k in dict.fromkeys(mortas) if k in smap]
+                if mortas:
+                    for k in mortas:
+                        smap.pop(k, None)
+                    _save_sessions()
+            for k in [k for k, lk in state.get("conv_locks", {}).items()
+                      if f"conv:{k}" not in self.entries and not lk.locked()]:
+                state["conv_locks"].pop(k, None)
+            for k in [k for k, lk in self._init_locks.items()
+                      if k not in self.entries and not lk.locked()]:
+                self._init_locks.pop(k, None)
+        except Exception:
+            pass
         if ttl <= 0:
             return
         now = time.monotonic()
@@ -917,11 +974,7 @@ def _reannouncer(pre_text: str):
     pre_text pode conter mais que o preambulo, e re-anuncio longo demais
     ja nao e abertura.
     """
-    pre = pre_text[:400] if pre_text else ""
-    if len(pre_text) > 400:
-        # achado 11 do review: pre_text > 400 nao e preambulo de anuncio —
-        # re-anuncio desse tamanho cortaria no meio da frase; desativa
-        pre = ""
+    pre = pre_text if (pre_text and len(pre_text) <= 400) else ""
     state = {"consumed": 0, "diverged": not pre}
 
     def feed(vis: str) -> str:
@@ -1026,9 +1079,10 @@ def _inject_agent_discipline(norm: list[dict]) -> None:
     """
     for entry in norm:
         if entry.get("role") == "system":
-            txt = entry.get("text") or ""
-            if "DISCIPLINA DE AGENTE" not in txt:
-                entry["text"] = AGENT_DISCIPLINE + "\n\n" + txt
+            # SEM check de substring (achado S8 do review): norm e recriado
+            # do zero a cada build_prompt, nunca passa 2x por aqui — um
+            # system contendo "DISCIPLINA DE AGENTE" burlava a injecao
+            entry["text"] = AGENT_DISCIPLINE + "\n\n" + (entry.get("text") or "")
             return
     norm.insert(0, {"role": "system", "text": AGENT_DISCIPLINE})
 
@@ -1045,28 +1099,62 @@ def _get_http_session():
     return _HTTP_SESSION
 
 
+def _url_publica(url: str) -> bool:
+    """Só http(s) para host com IP público (achado S3 do review seguranca:
+    image_url apontando pra 127.0.0.1/169.254.169.254/LAN = SSRF com
+    exfiltracao via base64 pra VM remota)."""
+    from urllib.parse import urlparse
+    import ipaddress
+    import socket
+    try:
+        p = urlparse(url)
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return False
+        for info in socket.getaddrinfo(p.hostname, None):
+            ip = ipaddress.ip_address(info[4][0])
+            if not ip.is_global:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _fetch_image(url: str) -> tuple[bytes, str] | None:
     sess = _get_http_session()
-    with sess.get(url, timeout=25, allow_redirects=True, stream=True) as r:
-        r.raise_for_status()
-        cl = r.headers.get("content-length")
-        if cl:
-            try:
-                if int(cl.strip()) > MAX_IMAGE_BYTES:
+    # redirects manuais: cada salto revalidado (allow_redirects=True pulava
+    # a checagem de IP privado no destino final)
+    atual = url
+    from urllib.parse import urljoin
+    for _ in range(3):
+        if not _url_publica(atual):
+            return None
+        r = sess.get(atual, timeout=25, allow_redirects=False, stream=True)
+        if r.status_code in (301, 302, 303, 307, 308):
+            loc = r.headers.get("location") or ""
+            r.close()
+            atual = urljoin(atual, loc)
+            continue
+        with r:
+            r.raise_for_status()
+            cl = r.headers.get("content-length")
+            if cl:
+                try:
+                    if int(cl.strip()) > MAX_IMAGE_BYTES:
+                        return None
+                except ValueError:
+                    pass
+            mime = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_IMAGE_BYTES:
                     return None
-            except ValueError:
-                pass
-        mime = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
-        chunks: list[bytes] = []
-        total = 0
-        for chunk in r.iter_content(chunk_size=1024 * 1024):
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > MAX_IMAGE_BYTES:
-                return None
-            chunks.append(chunk)
-        return b"".join(chunks), mime
+                chunks.append(chunk)
+            return b"".join(chunks), mime
+    return None
 
 
 async def _resolve_image_items(items: list[dict]) -> list[dict]:
@@ -1560,7 +1648,6 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                                           entry=entry)
                                         if inv_id:
                                             entry.pending_invoke_ids.add(inv_id)
-                                        _RESCUE["nudge_calls"] += 1
                                         continue
                                     if ev.get("event") == "delta.message_done":
                                         nudge_status = (ev.get("payload") or {}).get("status") or "?"
@@ -1588,6 +1675,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                 # client_gone: nunca abrir turno pra
                                 # cliente que ja desconectou (achado 6).
                                 break
+                        if calls:
+                            _RESCUE["nudge_calls"] += 1
                         if not calls and not best.strip():
                             _RESCUE["nudge_vazio"] += 1
                         if not calls and best.strip():
@@ -1658,6 +1747,20 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
         else:
             entry_data = sessions_map.get(conv_key)
             needs_open = not (entry_data and entry_data.get("sid"))
+            if not needs_open:
+                # vetor de colisao (bateria mem-iso 15/12, grupo 2): sem
+                # user, system + primeira mensagem iguais = mesma conv_key
+                # = anexo na sessao de outra conversa. Detectavel: loga
+                # toda retomada de conv sem user pra auditoria
+                meta = body.get("metadata")
+                user_id = (str(meta.get("user_id") or "")
+                           if isinstance(meta, dict)
+                           else str(body.get("user") or "")).strip()
+                if not user_id:
+                    print(f"[{_now()}] [seguranca] conv={conv_key[:12]} "
+                          f"retomada por PREFIXO (sem user) — conversas "
+                          f"de clientes distintos que compartilham a API "
+                          f"key e o prefixo caem na MESMA sessao", flush=True)
             try:
                 if tools and needs_open:
                     # register-capabilities e global (nao depende do sid):
@@ -1780,10 +1883,13 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                 forced_name = (((fn or {}).get("name")
                                 if isinstance(fn, dict) else None)
                                or tc.get("name") or "")
-            motivo_nudge = _deve_nudge(full, calls, md_status)
-            if tools and not calls and \
+            motivo_nudge = _deve_nudge(streamed, calls, md_status)
+            if tools and not calls and tc_mode != "none" and \
                     (motivo_nudge or force_call) and \
                     not await _client_gone(request):
+                # tc_mode "none": cliente PROIBIU chamadas — TURN_NUDGE
+                # incentiva violar (P1-2 do review); streamed e nao full:
+                # mesma simetria da continuacao (P1-3)
                 _RESCUE["nudges"] += 1
                 motivos = []
                 if md_status == "interrupted":
@@ -1791,9 +1897,9 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                 if force_call and not motivo_nudge:
                     motivos.append("tool_choice")
                 if motivo_nudge:
-                    motivos.append("silencioso" if not full else "preambulo")
+                    motivos.append("silencioso" if not streamed else "preambulo")
                 print(f"[round] turno novo {'+'.join(motivos)} — nudge "
-                      f"(text_len={len(full)})", flush=True)
+                      f"(visivel={len(streamed)} bruto={len(full)})", flush=True)
                 best = ""
                 nudge_status = "?"
                 nudge_prompt = TOOL_NUDGE if force_call else TURN_NUDGE
@@ -1830,7 +1936,6 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                                   entry=entry)
                                 if inv_id:
                                     entry.pending_invoke_ids.add(inv_id)
-                                _RESCUE["nudge_calls"] += 1
                                 calls_via_nudge = True
                                 continue
                             if ev.get("event") == "delta.message_done":
@@ -1859,6 +1964,10 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                         # review: retry 2/2 abortava na 1a tentativa
                         # quando a confabulacao tinha >= 50 chars)
                         break
+                if calls:
+                    # 1 nudge = 1 desfecho no contador (P1-1 do review:
+                    # por-invoke quebrava a invariante nudge_calls <= nudges)
+                    _RESCUE["nudge_calls"] += 1
                 if not calls and not best.strip():
                     _RESCUE["nudge_vazio"] += 1
                 if not calls and best.strip():
@@ -1959,6 +2068,13 @@ async def oa_chat(request: Request):
         body = await request.json()
     except Exception:
         return _oa_err(400, "invalid JSON", "invalid_request_error")
+    if not isinstance(body, dict) or \
+            not isinstance(body.get("messages"), list) or \
+            not all(isinstance(m, dict) for m in body["messages"]):
+        # achado S5 do review: body nao-dict / messages nao-lista /
+        # itens nao-dict davam AttributeError -> 500; agora 400 limpo
+        return _oa_err(400, "body invalido: objeto com messages[] de objetos",
+                       "invalid_request_error")
     if not body.get("messages"):
         return _oa_err(400, "messages array is required",
                        "invalid_request_error")
@@ -2098,6 +2214,11 @@ async def anthropic_messages(request: Request):
         body = await request.json()
     except Exception:
         return _anth_err(400, "invalid JSON", "invalid_request_error")
+    if not isinstance(body, dict) or \
+            not isinstance(body.get("messages"), list) or \
+            not all(isinstance(m, dict) for m in body["messages"]):
+        return _anth_err(400, "body invalido: objeto com messages[] de objetos",
+                         "invalid_request_error")
     if not body.get("messages"):
         return _anth_err(400, "messages array is required",
                          "invalid_request_error")
@@ -2229,7 +2350,9 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
     yield ev("message_stop", {"type": "message_stop"})
 
 
-def _collect_text_blocks(content, parts: list[str]) -> None:
+def _collect_text_blocks(content, parts: list[str], depth: int = 0) -> None:
+    if depth > 16:
+        return  # aninhamento profundo malicioso: RecursionError -> 500
     if isinstance(content, str):
         if content:
             parts.append(content)
@@ -2254,7 +2377,7 @@ def _collect_text_blocks(content, parts: list[str]) -> None:
                     if inp is not None:
                         parts.append(json.dumps(inp, ensure_ascii=False))
                 elif btype == "tool_result":
-                    _collect_text_blocks(blk.get("content"), parts)
+                    _collect_text_blocks(blk.get("content"), parts, depth + 1)
                 elif isinstance(blk.get("text"), str):
                     parts.append(blk["text"])
 
@@ -2265,6 +2388,9 @@ async def count_tokens(request: Request):
         body = await request.json()
     except Exception:
         return _anth_err(400, "invalid JSON", "invalid_request_error")
+    if not isinstance(body, dict):
+        return _anth_err(400, "body invalido: objeto esperado",
+                         "invalid_request_error")
     parts: list[str] = []
     _collect_text_blocks(body.get("system"), parts)
     for msg in body.get("messages") or []:
@@ -2325,14 +2451,14 @@ _LIVE_HTML = """<!doctype html>
 </tr></thead><tbody id="b"></tbody></table>
 <div id="err"></div>
 <script>
-const qs = new URLSearchParams(location.search);
-const key = qs.get("key") || "";
+const key = (location.hash.match(/^#key=(.*)$/) || [])[1] ||
+            new URLSearchParams(location.search).get("key") || "";
 const fmtAge = s => s < 60 ? s.toFixed(0) + "s" : Math.floor(s/60) + "m" + (s%60).toFixed(0) + "s";
 const fmtMs = m => m == null ? "—" : (m < 1000 ? m + "ms" : (m/1000).toFixed(1) + "s");
 const esc = s => s.replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 async function tick(){
   try{
-    const r = await fetch("/live/data?key=" + encodeURIComponent(key), {cache:"no-store"});
+    const r = await fetch("/live/data", {cache:"no-store", headers:{Authorization: "Bearer " + key}});
     if (r.status !== 200){ document.getElementById("err").textContent = "HTTP " + r.status; return; }
     const d = await r.json();
     document.getElementById("err").textContent = "";
@@ -2375,7 +2501,12 @@ async def debug_tasks():
 
     Protegido pelo GatewayGuard (mesma API key do gateway). Uso: travamentos
     de handler — mostra exatamente onde cada task esta esperando.
+    S10 do review seguranca: expoe caminhos absolutos (co_filename) —
+    desligado por padrao; ligar com MUSE_DEBUG_ROUTES=1 quando diagnosticar.
     """
+    if not os.environ.get("MUSE_DEBUG_ROUTES"):
+        return {"error": "rota desativada; ligue com MUSE_DEBUG_ROUTES=1",
+                "enabled": False}
     import asyncio
     import traceback
     pool: ConnPool = state["pool"]
@@ -2489,6 +2620,10 @@ def main() -> None:
         api_key_fresh = True
         try:
             API_KEY_FILE.write_text(api_key, encoding="utf-8")
+            if os.name == "posix":
+                # S6 do review seguranca: umask padrao cria 0644 — qualquer
+                # usuario local leria a key mestra
+                os.chmod(API_KEY_FILE, 0o600)
         except Exception:
             pass
     state["api_key"] = api_key

@@ -282,6 +282,15 @@ class MuseClient:
 
     # ---------- WebSocket + Noise ----------
 
+    @staticmethod
+    def _ws_err_safe(e: Exception) -> str:
+        """Sanitiza excecao de websocket (S9 do review seguranca): a lib
+        pode embutir a URL completa — e a query carrega auth_token e
+        notary_token. Corta tudo a partir do '?' da URL, se houver."""
+        s = str(e)
+        i = s.find("?")
+        return s[:i] if i >= 0 else s
+
     def _ws_url(self) -> str:
         q = {"vm_id": self._vm_id, "auth_token": self._token,
              "notary_token": self._notary, "app_id": APP_ID,
@@ -322,9 +331,12 @@ class MuseClient:
                             self._ws_url(), additional_headers={"User-Agent": UA},
                             open_timeout=20, close_timeout=5)
                     except Exception as e2:
-                        raise MuseError(f"ws falhou (pos-wake): {e2}")
+                        # S9 do review seguranca: a excecao pode embutir a
+                        # URL completa (com auth_token/notary_token na
+                        # query) — sanitize antes de virar MuseError
+                        raise MuseError(f"ws falhou (pos-wake): {self._ws_err_safe(e2)}")
                 else:
-                    raise MuseError(f"ws falhou: {e}")
+                    raise MuseError(f"ws falhou: {self._ws_err_safe(e)}")
             try:
                 hs = NoiseXX()
                 hs.initialize()
@@ -337,7 +349,7 @@ class MuseClient:
                 tx, rx = hs.split()
             except Exception as e:
                 await ws.close()
-                raise MuseError(f"handshake falhou: {e}")
+                raise MuseError(f"handshake falhou: {self._ws_err_safe(e)}")
             self.ws = ws
             self.transport = NoiseTransport(tx, rx)
             self._known_sessions.update(self._subscribed)
