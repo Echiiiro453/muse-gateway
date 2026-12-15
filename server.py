@@ -770,6 +770,30 @@ _PREAMBLE_RE = re.compile(
     r"comec|agora vou|agora vamos|deixa (eu )?(vou|ver|ler|confer))",
     re.IGNORECASE)
 
+
+def _nudge_delivery(full: str, best: str) -> tuple[str, str]:
+    """Como entregar o texto do nudge dado o que ja foi streamado ao cliente.
+
+    Retorna (modo, texto_a_emitir):
+      "skip"    — o nudge apenas REPETIU o que ja foi streamado: nao emitir
+                  nada. O gatilho por tamanho dispara o nudge tambem em
+                  resposta curta legitima e o TURN_NUDGE manda o modelo
+                  repetir o resultado — sem isso o cliente SSE recebia o
+                  texto 2x (bug 14/12: continuacao de 171 chars + nudge
+                  repetindo os mesmos 171 chars).
+      "suffix"  — o nudge estendeu o texto streamado: emitir so o sufixo
+                  (cliente termina com full + sufixo == best, sem duplicar
+                  o prefixo).
+      "replace" — preambulo/anuncio streamado: emitir "\\n\\n" + entregavel
+                  (comportamento original).
+    """
+    f, b = full.strip(), best.strip()
+    if f and b == f:
+        return "skip", ""
+    if f and b.startswith(f):
+        return "suffix", b[len(f):]
+    return "replace", "\n\n" + best
+
 # Lembrete de recencia: colado no FIM do prompt achatado (modelos pesam o
 # fim do contexto); complementa a disciplina no system.
 TURN_REMINDER = ("\n\n[LEMBRETE FINAL DE TURNO: este turno só termina com o "
@@ -1148,15 +1172,23 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                 ev.get("event") == "client.invoke":
                             p = ev.get("payload", {})
                             inv_id = p.get("invoke_id") or ""
-                            calls = [{"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
-                                      "name": state.get("command_names", {}).get(
-                                          p.get("command_id", ""), p.get("command_id", "")),
-                                      "arguments": _parse_params(p.get("params_json"))}]
-                            _remember_invokes(pending, calls, p, session_id,
+                            call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
+                                    "name": state.get("command_names", {}).get(
+                                        p.get("command_id", ""), p.get("command_id", "")),
+                                    "arguments": _parse_params(p.get("params_json"))}
+                            # multi-invoke: acumula TODOS os invokes da
+                            # resposta (read+shell paralelos) — o generator
+                            # encerra sozinho apos a janela de grace do
+                            # client; break aqui descartava o 2o invoke
+                            if calls is None:
+                                calls = [call]
+                            else:
+                                calls.append(call)
+                            _remember_invokes(pending, [call], p, session_id,
                                               full, key=r0["key"], entry=entry)
                             if inv_id:
                                 entry.pending_invoke_ids.add(inv_id)
-                            break
+                            continue
                         t = extract_text(ev)
                         if t:
                             full += t
@@ -1200,16 +1232,20 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                     if ev.get("event") == "client.invoke":
                                         p = ev.get("payload", {})
                                         inv_id = p.get("invoke_id") or ""
-                                        calls = [{"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
-                                                  "name": state.get("command_names", {}).get(
-                                                      p.get("command_id", ""), p.get("command_id", "")),
-                                                  "arguments": _parse_params(p.get("params_json"))}]
-                                        _remember_invokes(pending, calls, p, session_id,
+                                        call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
+                                                "name": state.get("command_names", {}).get(
+                                                    p.get("command_id", ""), p.get("command_id", "")),
+                                                "arguments": _parse_params(p.get("params_json"))}
+                                        if calls is None:
+                                            calls = [call]
+                                        else:
+                                            calls.append(call)
+                                        _remember_invokes(pending, [call], p, session_id,
                                                           nudge_full, key=r0["key"],
                                                           entry=entry)
                                         if inv_id:
                                             entry.pending_invoke_ids.add(inv_id)
-                                        break
+                                        continue
                                     if ev.get("event") == "delta.message_done":
                                         nudge_status = (ev.get("payload") or {}).get("status") or "?"
                                         if nudge_status != "completed":
@@ -1243,14 +1279,31 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                                   f"(marker_no_texto={had_marker}); "
                                   f"entregando SEM filtro; t={time.time():.0f}",
                                   flush=True)
-                            # "\n\n": o preambulo curto ja foi streamado ao
-                            # cliente (SSE nao tem unsend) — separa o
-                            # entregavel do nudge em vez de colar
-                            yield ("text", "\n\n" + best)
-                            full = best
-                            print(f"[round] nudge texto ENVIADO ao cliente "
-                                  f"(generator sobreviveu ao yield); "
-                                  f"t={time.time():.0f}", flush=True)
+                            # Dedup contra o que ja foi streamado (SSE nao
+                            # tem unsend): resposta curta legitima + nudge
+                            # que a repetiu NAO pode reenviar o texto inteiro
+                            modo, emitir = _nudge_delivery(full, best)
+                            if modo == "skip":
+                                print("[round] nudge repetiu o texto ja "
+                                      "streamado — entrega suprimida "
+                                      "(falso-positivo do gatilho por "
+                                      "tamanho)", flush=True)
+                            elif modo == "suffix":
+                                yield ("text", emitir)
+                                full = best
+                                print(f"[round] nudge estendeu texto "
+                                      f"streamado (+{len(emitir)} chars); "
+                                      f"t={time.time():.0f}", flush=True)
+                            else:
+                                # "\n\n": o preambulo curto ja foi streamado
+                                # ao cliente (SSE nao tem unsend) — separa o
+                                # entregavel do nudge em vez de colar
+                                yield ("text", emitir)
+                                full = best
+                                print(f"[round] nudge texto ENVIADO ao "
+                                      f"cliente (generator sobreviveu ao "
+                                      f"yield); t={time.time():.0f}",
+                                      flush=True)
                     tail = flt.flush()
                     if tail:
                         yield ("text", tail)
@@ -1332,15 +1385,20 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                             ev.get("event") == "client.invoke":
                         p = ev.get("payload", {})
                         inv_id = p.get("invoke_id") or ""
-                        calls = [{"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
-                                  "name": state.get("command_names", {}).get(
-                                      p.get("command_id", ""), p.get("command_id", "")),
-                                  "arguments": _parse_params(p.get("params_json"))}]
-                        _remember_invokes(pending, calls, p, session_id, full,
+                        call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
+                                "name": state.get("command_names", {}).get(
+                                    p.get("command_id", ""), p.get("command_id", "")),
+                                "arguments": _parse_params(p.get("params_json"))}
+                        # multi-invoke: acumula (ver continuacao pos-tool)
+                        if calls is None:
+                            calls = [call]
+                        else:
+                            calls.append(call)
+                        _remember_invokes(pending, [call], p, session_id, full,
                                           key=pool_key, entry=entry)
                         if inv_id:
                             entry.pending_invoke_ids.add(inv_id)
-                        break
+                        continue
                     t = extract_text(ev)
                     if t:
                         full += t

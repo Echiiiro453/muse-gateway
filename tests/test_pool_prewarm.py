@@ -15,6 +15,7 @@ Cobre:
 """
 
 import asyncio
+import json
 import os
 import sys
 import time
@@ -275,6 +276,161 @@ def test_invoke_mine_dedicada_ainda_rejeita_psid_estranho():
     assert c._invoke_mine(
         1, {"invoke_id": "i3", "session_id": "outra-sessao"},
         "minha-sessao") is False
+
+
+# ---------- multi-invoke: grace para invokes paralelos (15/12) ----------
+#
+# Dogfood muse: o modelo emitiu read+shell PARALELOS na mesma resposta;
+# chat() fazia `yield ev; return` no 1o invoke — o 2o chegava sem waiter
+# e era descartado -> timeout de ~125s no cliente. Agora: sem return, as
+# linhas restantes do chunk e os chunks dentro de INVOKE_GRACE_S sao
+# consumidos e TODOS os invokes sao entregues.
+
+
+def _fake_client_chat():
+    """MuseClient com rede mockada: chat()/continue_turn() rodam de verdade
+    consumindo frames colocados direto na queue do waiter."""
+    from muse.client import MuseClient
+
+    c = MuseClient("dummy")
+    c._subscribed = {"sid-a"}
+    c.dedicated = True
+    c._gen = 1
+    c.INVOKE_GRACE_S = 0.05
+
+    async def noop():
+        pass
+
+    async def fake_subscribe(sid):
+        pass
+
+    async def fake_send(*a, **k):
+        return 7
+
+    c._connect_restored = noop
+    c.subscribe = fake_subscribe
+    c._send = fake_send
+    return c
+
+
+def _spy_waiter(c):
+    """Intercepta _register pra expor o waiter que chat()/continue_turn()
+    criam — os frames de teste sao colocados nessa queue."""
+    holder = {}
+    orig = c._register
+
+    def spy(pred):
+        w = orig(pred)
+        holder["w"] = w
+        return w
+
+    c._register = spy
+    return holder
+
+
+def _invoke_line(inv_id, cmd):
+    return json.dumps({"type": "event", "event": "client.invoke",
+                       "payload": {"invoke_id": inv_id,
+                                   "command_id": cmd}})
+
+
+def _chunk(stream_id, *lines):
+    return types.SimpleNamespace(
+        kind="body_chunk", stream_id=stream_id,
+        body=("\n".join(lines) + "\n").encode())
+
+
+async def _await_waiter(holder, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if "w" in holder:
+            return holder["w"]
+        await asyncio.sleep(0.005)
+    raise AssertionError("chat()/continue_turn() nao registrou waiter")
+
+
+def test_chat_entrega_dois_invokes_paralelos_no_mesmo_chunk():
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "rodada"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _invoke_line("i1", "read"),
+                                 _invoke_line("i2", "shell")))
+        await asyncio.wait_for(task, timeout=5)
+        assert [e["payload"]["invoke_id"] for e in got] == ["i1", "i2"]
+    asyncio.run(go())
+
+
+def test_chat_entrega_invokes_paralelos_em_chunks_seguidos():
+    # 2o invoke chega num frame DEPOIS do 1o (janela de grace cobre)
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "rodada"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _invoke_line("i1", "read")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(_chunk(7, _invoke_line("i2", "shell")))
+        await asyncio.wait_for(task, timeout=5)
+        assert [e["payload"]["invoke_id"] for e in got] == ["i1", "i2"]
+    asyncio.run(go())
+
+
+def test_chat_invoke_unico_encerra_limpo_apos_grace():
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "rodada"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _invoke_line("i1", "read")))
+        await asyncio.wait_for(task, timeout=5)
+        assert [e["payload"]["invoke_id"] for e in got] == ["i1"]
+    asyncio.run(go())
+
+
+def test_continue_turn_entrega_dois_invokes_paralelos():
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        sent = []
+
+        async def fake_invoke(inv_id, payload):
+            sent.append(inv_id)
+
+        c.invoke_result = fake_invoke
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn("sid-a", []):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _invoke_line("i1", "read"),
+                                 _invoke_line("i2", "shell")))
+        await asyncio.wait_for(task, timeout=5)
+        assert [e["payload"]["invoke_id"] for e in got] == ["i1", "i2"]
+        assert sent == []  # sem invoke_results pra enviar
+    asyncio.run(go())
 
 
 def test_adocao_com_sid_descartado_limpa_subscricao(pool):

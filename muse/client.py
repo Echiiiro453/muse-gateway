@@ -109,6 +109,13 @@ class _Waiter:
 class MuseClient:
     """Conexao Noise com a VM do Muse, com dispatcher de eventos."""
 
+    # Janela apos o 1o client.invoke para coletar invokes PARALELOS da
+    # mesma resposta (read+shell juntos) antes de encerrar o generator.
+    # Sem isso o 2o invoke chegava com o generator ja fechado (sem waiter)
+    # e era descartado silenciosamente -> timeout de ~125s no cliente
+    # (dogfood muse 14/12: paralelo read+shell, um dos dois sumia).
+    INVOKE_GRACE_S = 0.6
+
     def __init__(self, cookies_file: str, vm_id: str | None = None,
                  origin: str = BASE, shared: dict | None = None):
         self._cookies_file = cookies_file
@@ -728,11 +735,19 @@ class MuseClient:
                     if stream_id is not None:
                         deadline = time.monotonic() + timeout
                         while time.monotonic() < deadline and outcome not in (
-                                "done", "invoke", "timeout"):
+                                "done", "timeout", "reconnect"):
+                            # pos-1o invoke: espera curta (grace) por invokes
+                            # PARALELOS da mesma resposta antes de encerrar
+                            grace = outcome == "invoke"
                             try:
                                 resp = await asyncio.wait_for(
-                                    w.queue.get(), timeout=min(idle_timeout, max(0.1, deadline - time.monotonic())))
+                                    w.queue.get(),
+                                    timeout=(self.INVOKE_GRACE_S if grace
+                                             else min(idle_timeout,
+                                                      max(0.1, deadline - time.monotonic()))))
                             except asyncio.TimeoutError:
+                                if grace:
+                                    break  # invokes coletados; nada paralelo
                                 print(f"[client.chat] idle timeout "
                                       f"({idle_timeout}s) session={session_id[:8]}",
                                       flush=True)
@@ -780,7 +795,13 @@ class MuseClient:
                                     p.setdefault("session_id", session_id)
                                     outcome = "invoke"
                                     yield ev
-                                    return
+                                    # NAO retornar: as linhas restantes do
+                                    # chunk (e os chunks dentro da grace)
+                                    # podem trazer invokes paralelos da
+                                    # MESMA resposta
+                                    continue
+                                if outcome == "invoke":
+                                    continue  # na grace so invokes interessam
                                 ev_sid = _event_session_id(ev)
                                 if ev_sid is not None and ev_sid != session_id:
                                     continue  # evento de outra sessao
@@ -854,11 +875,19 @@ class MuseClient:
                     await asyncio.gather(*[_one(i, p) for i, p in invoke_results])
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline and outcome not in (
-                        "done", "invoke", "reconnect", "timeout"):
+                        "done", "reconnect", "timeout"):
+                    # pos-1o invoke: espera curta por invokes PARALELOS da
+                    # mesma resposta (mesmo racional do chat())
+                    grace = outcome == "invoke"
                     try:
                         resp = await asyncio.wait_for(
-                            w.queue.get(), timeout=min(idle_timeout, max(0.1, deadline - time.monotonic())))
+                            w.queue.get(),
+                            timeout=(self.INVOKE_GRACE_S if grace else
+                                     min(idle_timeout,
+                                         max(0.1, deadline - time.monotonic()))))
                     except asyncio.TimeoutError:
+                        if grace:
+                            break  # invokes coletados; nada paralelo
                         print(f"[client.continue] idle timeout "
                               f"({idle_timeout}s) session={session_id[:8]}",
                               flush=True)
@@ -899,7 +928,11 @@ class MuseClient:
                             p.setdefault("session_id", session_id)
                             outcome = "invoke"
                             yield ev
-                            return
+                            # invokes paralelos: linhas restantes do chunk
+                            # e chunks na grace ainda podem trazer mais
+                            continue
+                        if outcome == "invoke":
+                            continue  # na grace so invokes interessam
                         ev_sid = _event_session_id(ev)
                         if ev_sid is not None and ev_sid != session_id:
                             continue

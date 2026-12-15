@@ -40,6 +40,49 @@ def _deve_disparar_nudge(full: str) -> bool:
     )
 
 
+# ---------- _nudge_delivery (dedup contra texto ja streamado) ----------
+#
+# Bug 14/12: continuacao pos-tool streamou 171 chars (resposta final
+# legitima), o gatilho por tamanho (<250) disparou o nudge, o TURN_NUDGE
+# mandou o modelo REPETIR o resultado e a entrega emitia "\n\n" + best —
+# o cliente SSE recebia a resposta 2x, identica, back to back.
+
+
+def test_d_nudge_repetiu_texto_streamado_retorna_skip():
+    from server import _nudge_delivery
+
+    full = "Corrigido em calc.py: media(7, 8) -> 7.5"
+    modo, emitir = _nudge_delivery(full, "  " + full + "  ")
+    assert modo == "skip"
+    assert emitir == ""
+
+
+def test_e_nudge_estendeu_texto_streamado_retorna_sufixo():
+    from server import _nudge_delivery
+
+    full = "Corrigido: media(7, 8) = 7.5"
+    best = full + "\n\nVerificado em calc.py."
+    modo, emitir = _nudge_delivery(full, best)
+    assert modo == "suffix"
+    assert emitir == "\n\nVerificado em calc.py."
+
+
+def test_f_nudge_conteudo_novo_retorna_replace_com_separador():
+    from server import _nudge_delivery
+
+    modo, emitir = _nudge_delivery("vou verificar...", "Resultado: 7.5")
+    assert modo == "replace"
+    assert emitir == "\n\nResultado: 7.5"
+
+
+def test_g_full_vazio_retorna_replace():
+    from server import _nudge_delivery
+
+    modo, emitir = _nudge_delivery("", "Resultado: 7.5")
+    assert modo == "replace"
+    assert emitir == "\n\nResultado: 7.5"
+
+
 # ---------- ToolCallFilter ----------
 
 
