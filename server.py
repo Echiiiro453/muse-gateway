@@ -819,6 +819,18 @@ TURN_NUDGE = ("(Sistema: o turno anterior terminou sem resposta completa. "
               "repita-o integralmente agora. Se ainda faltar dado essencial, "
               "faça AGORA a chamada de ferramenta que falta.)")
 
+# Variante para tool_choice exigido: campo A/B do teste da regra 6
+# (15/12) mostraram o pior comportamento possivel — o modelo NAO chama a
+# ferramenta e CONFABULA o resultado no texto ("servidor A: ok (exit
+# 0)"). Dizer só "faça a chamada que falta" nao basta: tem que proibir
+# explicitamente a simulacao.
+TOOL_NUDGE = ("(Sistema: o cliente EXIGE chamada(s) de ferramenta neste "
+              "turno (tool_choice=required), mas o turno anterior terminou "
+              "SEM chamar nenhuma ferramenta. É PROIBIDO inventar ou "
+              "simular resultados de ferramenta no texto. Faça AGORA, "
+              "neste turno, a(s) chamada(s) de ferramenta real(is) que a "
+              "tarefa pede.)")
+
 _PREAMBLE_RE = re.compile(
     r"^\s*(vou |vamos |lendo |lerei |verific|confer|checand|checar|"
     r"let me |i'll |i will |reading |first[,.:] |primeiro[,.:] |iniciando |"
@@ -1683,8 +1695,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             if tools and not calls and \
                     (motivo_nudge or force_call) and \
                     not await _client_gone(request):
-                if not motivo_nudge:
-                    _RESCUE["nudges"] += 1
+                _RESCUE["nudges"] += 1
                 motivos = []
                 if md_status == "interrupted":
                     motivos.append("interrupted")
@@ -1704,7 +1715,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                     nudge_status = "?"
                     nudge_full = ""
                     async for kind, ev in chat_events(
-                            request, client, TURN_NUDGE,
+                            request, client,
+                            TOOL_NUDGE if force_call else TURN_NUDGE,
                             session_id=session_id):
                         if kind == "ping":
                             yield ("ping", None)
