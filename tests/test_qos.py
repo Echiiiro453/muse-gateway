@@ -124,6 +124,33 @@ def test_rescue_counter_reset_restaura_zero():
     _RESCUE["nudge_skip"] = 0
 
 
+# ---------- S15: marcador de confabulacao residual (tool_choice=required) ----------
+
+def test_required_fail_warning_marcadores():
+    """Nudge 2/2 falhou e o modelo confabulou: o entregavel sai com
+    marcador explicito — o cliente nunca deve confundir simulacao com
+    resultado real (trunc 15/12: "servidor A: ok (exit 0)" virava
+    resposta final)."""
+    w = server.REQUIRED_FAIL_WARNING
+    assert "tool_choice=required" in w
+    assert "NENHUMA ferramenta foi chamada" in w
+    assert "NÃO é resultado de execução real" in w
+    assert "simulação" in w
+
+
+def test_rescue_tc_sem_chamada_contador_existe():
+    assert "tc_sem_chamada" in _RESCUE
+    assert _RESCUE["tc_sem_chamada"] == 0
+
+
+def test_tool_nudge_proibe_simulacao():
+    """O nudge precisa proibir EXPLICITAMENTE a simulacao (teste da
+    regra 6: 'faça a chamada que falta' sozinho nao bastava)."""
+    t = server.TOOL_NUDGE
+    assert "É PROIBIDO inventar ou simular" in t
+    assert "tool_choice=required" in t
+
+
 def test_env_pos_float_parse_seguro():
     # achado 5 do review: env invalida nao pode crashar o import nem
     # zerar o deadline

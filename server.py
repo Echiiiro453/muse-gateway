@@ -1046,6 +1046,21 @@ TOOL_NUDGE = ("(Sistema: o cliente EXIGE chamada(s) de ferramenta neste "
               "neste turno, a(s) chamada(s) de ferramenta real(is) que a "
               "tarefa pede.)")
 
+# Falha residual do resgate (trunc 15/12): mesmo com TOOL_NUDGE 2/2, o
+# modelo pode terminar SEM chamar ferramenta e CONFABULAR o resultado
+# no texto ("servidor A: ok (exit 0)"). Entregar isso como resposta
+# normal e o pior desfecho para o loop de agente: o cliente trata o
+# texto como resultado real e encerra a tarefa acreditando na mentira.
+# Nao dá para unsend em SSE (texto já saiu), mas TODO entregavel desse
+# caso sai com marcador explicito de simulacao — o cliente (OpenCode e
+# afins) le o aviso e pode re-tentar a acao via ferramenta.
+REQUIRED_FAIL_WARNING = (
+    "[gateway] ATENÇÃO: tool_choice=required foi exigido, mas NENHUMA "
+    "ferramenta foi chamada neste turno — o texto acima NÃO é resultado "
+    "de execução real (provável simulação do modelo). Trate como falha "
+    "da etapa e re-execute a ação via chamada de ferramenta."
+)
+
 _PREAMBLE_RE = re.compile(
     r"^\s*(vou |vamos |lendo |lerei |verific|confer|checand|checar|"
     r"let me |i'll |i will |reading |first[,.:] |primeiro[,.:] |iniciando |"
@@ -1058,7 +1073,7 @@ _PREAMBLE_RE = re.compile(
 # invisiveis; com os contadores, taxa de resgate vira leitura, nao inference.
 _RESCUE = {"interrupted_vistos": 0, "nudges": 0, "retry_vazio": 0,
            "nudge_skip": 0, "nudge_suffix": 0, "nudge_replace": 0,
-           "nudge_calls": 0, "nudge_vazio": 0}
+           "nudge_calls": 0, "nudge_vazio": 0, "tc_sem_chamada": 0}
 
 
 def _tool_choice_mode(tc, protocol: str = "openai") -> str:
@@ -2142,20 +2157,37 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                           f"(marker_no_texto={had_marker}); "
                           f"entregando SEM filtro; t={time.time():.0f}",
                           flush=True)
+                    if force_call:
+                        # confabulacao residual: nudge 2/2 nao produziu
+                        # chamada e o texto sai com marcador explicito
+                        # (REQUIRED_FAIL_WARNING) em qualquer modo
+                        _RESCUE["tc_sem_chamada"] += 1
                     modo, emitir = _nudge_delivery(streamed, best)
-                    if modo == "skip":
+                    if force_call and modo == "skip":
+                        # texto confabulado ja streamado (unsend
+                        # impossivel): o aviso chega como evento novo
+                        yield ("text", "\n\n" + REQUIRED_FAIL_WARNING)
+                        print("[round] required SEM chamada apos nudge "
+                              "2/2 — texto confabulado detectado, "
+                              "aviso de simulacao emitido; "
+                              f"t={time.time():.0f}", flush=True)
+                    elif modo == "skip":
                         print("[round] nudge repetiu o texto ja "
                               "streamado — entrega suprimida "
                               "(falso-positivo do gatilho)", flush=True)
                     elif modo == "suffix":
+                        if force_call:
+                            emitir += "\n\n" + REQUIRED_FAIL_WARNING
                         yield ("text", emitir)
                         full = best
                         print(f"[round] nudge estendeu texto "
                               f"streamado (+{len(emitir)} chars); "
                               f"t={time.time():.0f}", flush=True)
                     else:
+                        if force_call:
+                            emitir += "\n\n" + REQUIRED_FAIL_WARNING
                         yield ("text", emitir)
-                        full = best
+                        full = emitir if force_call else best
                         print(f"[round] nudge texto ENVIADO ao cliente; "
                               f"t={time.time():.0f}", flush=True)
         finally:
