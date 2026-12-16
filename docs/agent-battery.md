@@ -221,3 +221,44 @@ Any of these can be re-run against a live gateway with only the API key
 - **Compaction death:** stacking missions in one long-lived agent
   session can kill it ("Compaction produced no summary") — always start
   a fresh agent session per task.
+
+## Long-horizon marathon (2026-12-16, gateway `64711d3`)
+
+Single muse agent session, one continuous task, 30 numbered stages
+over **28m34s** (~30 turns in ONE conversation — a direct probe of
+the compaction-death window). Design: every stage writes `S{n}.txt`
+with a unique canary + a one-line description of what happened in
+stage n-1, appends a JSONL ledger line with the previous file's
+SHA-256, and re-lists the directory. Coherence checkpoints every 5
+stages: recall conversation-planted secrets (ALPHA/BRAVO/CHARLIE,
+never written to disk) from memory, then re-read the ledger and
+reconcile against disk, logging explicit `drift` on any mismatch.
+Special stages interleaved: real Python function + tests, repo
+read-only reads, copy + hash equality, ledger count, oldest-file
+recall.
+
+Independent on-disk audit (operator-side script, not the agent's
+report): 30/30 files, sequence 1..30 with no gap/dup, hash chain
+29/29, canaries unique and present in files, all 30 file bodies
+distinct, `drift=false` on all 6 checkpoints, secrets recalled
+correctly at every checkpoint and never leaked to any file,
+`copia_S5 == S5`, `primo.py` tests pass. **0 problems.**
+
+Server side: **0 errors / 0 Tracebacks / 0 PoolBusy in the
+marathon window** (588 timestamped log lines); rescue counters
+showed `nudges=20, nudge_calls=20` — matching the agent-reported
+~20 premature turn ends, all recovered transparently (agent saw
+200s and kept the thread). The fragile point at long horizon was
+**turn continuity, not content memory**: the failure mode that
+matters is a repeated write after an interrupted turn, which was
+defused by making every stage idempotent (helper refused to
+recreate an existing `S{n}.txt`) plus stage-awareness. No
+compaction death, no coherence loss, no native-tool substitution.
+
+Caveat: the agent batched each stage's 4 sub-steps into one tool
+invocation via a sandbox helper — stage discipline held, but
+per-stage work was coarser than 4 separate calls would be.
+
+Conclusion: 30 minutes of continuous single-session work is safe
+on the v3 gateway; compaction death did not reproduce within this
+window. Multi-hour sessions remain unprobed.
