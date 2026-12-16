@@ -408,6 +408,17 @@ def test_chat_events_chunk_vazio_nao_apaga_prev_had_text():
     assert got == ["abc", "", "\n\nPronto."]
 
 
+def test_chat_events_chunk_vazio_nao_apaga_prev_end_nl():
+    # gemini 2a rodada: "Gerando.\n\n" + chunk vazio do mesmo mid nao
+    # pode devolver prev_end_nl pra False (separador duplicaria a quebra)
+    got = asyncio.run(_run([
+        _ta("Gerando.\n\n", mid="m1"),
+        _ta("", mid="m1"),
+        _ta("Pronto.", mid="m2"),
+    ]))
+    assert got == ["Gerando.\n\n", "", "Pronto."]
+
+
 def test_chat_events_markdown_sem_texto_antes_sem_separador():
     got = asyncio.run(_run([_pres()]))
     assert got == ["![img](https://v/x.webp)"]

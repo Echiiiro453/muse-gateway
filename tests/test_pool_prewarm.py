@@ -1401,3 +1401,73 @@ def test_fresh_token_sem_cache_continua_funcionando():
     c._fetch_token_remote = lambda: ("t", "n")
     assert c._fresh_token() == ("t", "n")
     assert os.environ.get("MUSE_PREWARM") in (None, "0", "1")  # sanity
+
+
+# ---------------------------------------------------------------------
+# Cobertura pedida no review gemini (2a rodada): abort de consumidor no
+# meio do drain de fresh orphans (baixa 9) e deadline global durante o
+# tail (baixa 10).
+
+def test_continue_turn_abort_no_meio_dos_fresh_libera_restantes():
+    # baixa 9: consumidor fecha o generator entre 2 fresh orphans — os
+    # NAO entregues recebem invoke_result(iid, None) em background
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        sent = []
+
+        async def fake_invoke(inv_id, payload):
+            sent.append(inv_id)
+
+        c.invoke_result = fake_invoke
+        # enfileira 2 orphans FRESH (capturados agora)
+        c._orphan_capture(7, _chunk(7, _invoke_line("f1", "read")).body)
+        c._orphan_capture(7, _chunk(7, _invoke_line("f2", "shell")).body)
+
+        # consumidor aborta no 1o evento
+        agen = c.continue_turn("sid-a", [])
+        got = []
+        async for ev in agen:
+            got.append(ev)
+            break
+        await agen.aclose()
+        await asyncio.sleep(0.05)
+        # o consumidor so viu o f1; o f2 liberado em bg
+        assert [e["payload"]["invoke_id"] for e in got] == ["f1"]
+        assert "f2" in sent
+        # fail-safe: f1 (ja entregue) tambem recebe result_unknown
+        assert "f1" in sent
+        assert c.cancel_calls == []  # outcome ficou "invoke" — sem cancel
+    asyncio.run(go())
+
+
+def test_chat_deadline_global_durante_tail_normaliza_done():
+    # baixa 10: deadline global estoura durante o tail -> outcome="done"
+    # (turno ja rodou) — _cancel_chat NAO pode disparar
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+        # timeout global curtissimo (deadline do while do chat)
+        import muse.client as mc
+
+        orig = mc.CHAT_TIMEOUT_DEFAULT
+        mc.CHAT_TIMEOUT_DEFAULT = 0.2
+        try:
+            async def consume():
+                async for ev in c.chat("sid-a", "gere"):
+                    got.append(ev)
+
+            task = asyncio.create_task(consume())
+            w = await _await_waiter(holder)
+            await w.queue.put(_chunk(7, _task_status("running")))
+            await w.queue.put(_chunk(
+                7, _done_msg("completed", "Vou gerar.", "commentary")))
+            # nada mais chega: deadline global estoura no tail
+            await asyncio.wait_for(task, timeout=5)
+        finally:
+            mc.CHAT_TIMEOUT_DEFAULT = orig
+        assert "delta.message_done" not in [e.get("event") for e in got]
+        assert c.cancel_calls == []  # outcome normalizado pra done
+        assert c.send_calls.count("/chat/stream") == 1  # nunca reenviou
+    asyncio.run(go())

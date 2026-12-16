@@ -1777,9 +1777,14 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     elif txt_now:
                         prev_had_text = True
                 if ev.get("event") == "delta.text_append":
-                    prev_end_nl = bool(
-                        (ev.get("payload") or {}).get("text", "")
-                        .endswith("\n"))
+                    # gemini 2a rodada: so atualizar com texto NAO vazio —
+                    # chunk vazio do mesmo mid voltava prev_end_nl pra
+                    # False e o separador do proximo mid duplicava a
+                    # quebra ("Gerando.\n\n" + "" + "\n\nPronto.")
+                    if (ev.get("payload") or {}).get("text"):
+                        prev_end_nl = bool(
+                            (ev.get("payload") or {}).get("text", "")
+                            .endswith("\n"))
             if ev.get("type") == "event":
                 name = ev.get("event")
                 if name in ("client.invoke", "delta.message_done",
