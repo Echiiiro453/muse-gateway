@@ -14,11 +14,12 @@ invoke nativo, schema aninhado achatado, etc.
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
-from collections import OrderedDict
 
 from muse.bridge import _command_id
+from muse.response_store import MAX_BYTES, MAX_ENTRIES, TTL_S, ResponseStore
 
 # Campos conhecidos do request Responses: os ignorados sao aceitos em
 # silencio (o cliente manda sempre); desconhecido de verdade gera log
@@ -68,64 +69,53 @@ def estimate_tokens(text: str) -> int:
 
 
 # ---------- store de previous_response_id ----------
-# response_id -> {messages, ts, size}. Teto FIFO 200 entradas / 2MB /
-# TTL 1h: e so um atalho pra cliente incremental; quem manda history
-# completo (Codex) nem toca aqui. Sem teto, cliente abusivo enchia a
-# memoria do gateway com histories gigantes.
+# Persistente em SQLite (muse/response_store.py): a queda de energia de
+# 16/12 matou o gateway e o store em memoria junto — previous_response_id
+# de antes do restart virava 400 e a thread do Codex quebrava mesmo com
+# a sessao Muse viva. Mesma politica de antes (FIFO 200 / 2MB / TTL 1h);
+# a unica mudanca observavel e o id sobreviver ao restart. Lazy init:
+# importar o bridge (testes, tooling) nao cria DB nenhum.
 
-_PREV_MAX_ENTRIES = 200
-_PREV_MAX_BYTES = 2 * 1024 * 1024
-_PREV_TTL_S = 3600
-_prev_store: OrderedDict = OrderedDict()
-_prev_bytes = 0
+_PREV_MAX_ENTRIES = MAX_ENTRIES
+_PREV_MAX_BYTES = MAX_BYTES
+_PREV_TTL_S = TTL_S
+_STORE: ResponseStore | None = None
+_STORE_LOCK = threading.Lock()
 
 
-def _prev_purge(now: float) -> None:
-    global _prev_bytes
-    expired = [k for k, v in _prev_store.items()
-               if now - v["ts"] > _PREV_TTL_S]
-    for k in expired:
-        _prev_bytes -= _prev_store.pop(k)["size"]
+def _get_store() -> ResponseStore:
+    global _STORE
+    if _STORE is None:
+        with _STORE_LOCK:
+            if _STORE is None:
+                _STORE = ResponseStore()
+    return _STORE
+
+
+def _set_store(store: ResponseStore | None) -> ResponseStore | None:
+    """Injeta um store (testes com tmp_path); retorna o anterior.
+
+    None volta pro lazy init do store padrao. Quem injeta e dono do
+    ciclo de vida (close) do store injetado.
+    """
+    global _STORE
+    with _STORE_LOCK:
+        old, _STORE = _STORE, store
+        return old
 
 
 def remember_response(response_id: str, messages: list) -> None:
     """Guarda o history convertido pra um previous_response_id futuro."""
-    global _prev_bytes
-    try:
-        size = len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
-    except Exception:
-        return
-    if size > _PREV_MAX_BYTES:
-        _log(f"history de {response_id} grande demais pro store "
-             f"({size} bytes); nao guardado")
-        return
-    now = time.time()
-    _prev_purge(now)
-    old = _prev_store.pop(response_id, None)
-    if old:
-        _prev_bytes -= old["size"]
-    # copia profunda via JSON: o chamador pode mutar a lista depois
-    stored = json.loads(json.dumps(messages, ensure_ascii=False))
-    _prev_store[response_id] = {"messages": stored, "ts": now,
-                                "size": size}
-    _prev_bytes += size
-    while (len(_prev_store) > _PREV_MAX_ENTRIES
-           or _prev_bytes > _PREV_MAX_BYTES):
-        _, evicted = _prev_store.popitem(last=False)  # FIFO
-        _prev_bytes -= evicted["size"]
+    _get_store().put(response_id, messages)
 
 
 def _lookup_response(response_id: str):
-    _prev_purge(time.time())
-    entry = _prev_store.get(response_id)
-    return entry["messages"] if entry else None
+    return _get_store().get(response_id)
 
 
 def reset_prev_store() -> None:
     """Limpa o store (testes)."""
-    global _prev_bytes
-    _prev_store.clear()
-    _prev_bytes = 0
+    _get_store().clear()
 
 
 def messages_for_store(messages: list, text: str, calls) -> list:

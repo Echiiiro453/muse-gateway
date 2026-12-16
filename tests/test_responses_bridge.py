@@ -15,13 +15,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import server  # noqa: E402
 from muse import responses_bridge as rb  # noqa: E402
+from muse.response_store import ResponseStore  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _store_limpo():
-    rb.reset_prev_store()
-    yield
-    rb.reset_prev_store()
+def _store_limpo(tmp_path):
+    # store persistente (16/12): injeta DB temporario — reset no store
+    # padrao apagaria os previous_response_id reais do gateway rodando
+    store = ResponseStore(tmp_path / "responses_store.db")
+    old = rb._set_store(store)
+    yield store
+    rb._set_store(old)
+    store.close()
 
 
 def _conv(body):
@@ -384,24 +389,29 @@ def test_prev_id_desconhecido_sem_history_400():
             {"previous_response_id": "resp_nada", "input": "oi"})
 
 
-def test_prev_store_teto_fifo():
+def test_prev_store_teto_fifo(_store_limpo):
     for i in range(rb._PREV_MAX_ENTRIES + 5):
         rb.remember_response(f"resp_{i}",
                              [{"role": "user", "content": "x"}])
-    assert len(rb._prev_store) == rb._PREV_MAX_ENTRIES
+    assert len(_store_limpo) == rb._PREV_MAX_ENTRIES
     assert rb._lookup_response("resp_0") is None
     assert rb._lookup_response(
         f"resp_{rb._PREV_MAX_ENTRIES + 4}") is not None
 
 
-def test_prev_store_teto_bytes_e_ttl():
+def test_prev_store_teto_bytes_e_ttl(_store_limpo):
     grande = "x" * (rb._PREV_MAX_BYTES // 2)
     for rid in ("resp_a", "resp_b", "resp_c"):
         rb.remember_response(rid, [{"role": "user",
                                     "content": grande}])
-    assert rb._prev_bytes <= rb._PREV_MAX_BYTES
+    assert _store_limpo.total_bytes() <= rb._PREV_MAX_BYTES
     assert rb._lookup_response("resp_a") is None
-    rb._prev_store["resp_c"]["ts"] -= rb._PREV_TTL_S + 1
+    # envelhece resp_c alem do TTL direto no DB (antes: mutava o dict)
+    import time as _time
+    _store_limpo._conn.execute(
+        "UPDATE responses SET ts = ? WHERE response_id = 'resp_c'",
+        (_time.time() - rb._PREV_TTL_S - 1,))
+    _store_limpo._conn.commit()
     assert rb._lookup_response("resp_c") is None
 
 

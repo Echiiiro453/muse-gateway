@@ -52,6 +52,114 @@ def _state_file(name: str) -> Path:
 
 API_KEY_FILE = _state_file("gateway-api-key.txt")
 
+# ---------- journal de turnos em voo (resiliencia) ----------
+# Queda de energia/internet mata turnos em voo sem deixar rastro: o
+# operador nao sabia nem QUAIS conversas foram interrompidas. Journal
+# append-only JSONL no state dir: start no inicio do run_chat_round,
+# end no finally. No boot, start sem end = turno morto pela queda.
+# Custo no caminho quente: 2 appends com fsync por round (sem fsync o
+# start ficava no page cache e sumia justamente na queda de energia
+# que ele existe pra registrar). Falha de journal nunca derruba turno.
+
+_JOURNAL_LOCK = threading.Lock()
+
+
+def _journal_path() -> Path:
+    return _state_file("turns_journal.jsonl")
+
+
+def _journal_append(event: dict, path: Path | None = None) -> None:
+    if path is None and (os.environ.get("MUSE_TURNS_JOURNAL") or "") \
+            .strip().lower() in ("0", "off", "false"):
+        return  # testes (conftest) e operador podem desligar
+    try:
+        target = path if path is not None else _journal_path()
+        line = json.dumps(event, ensure_ascii=False) + "\n"
+        with _JOURNAL_LOCK:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+                os.fsync(f.fileno())
+    except Exception as e:
+        print(f"[resilience] falha no journal de turnos: {e!r}",
+              flush=True)
+
+
+def _journal_orphans(path: Path) -> list[dict]:
+    """Starts sem end correspondente, na ordem em que comecaram.
+
+    Linha malformada e ignorada: a ultima linha pode ter sido cortada
+    no meio pela queda (append parcial), e ela nao pode esconder os
+    orfaos das linhas boas. End sem id casa com o start mais antigo
+    (formato minimo da spec); com id, casa exato (turnos paralelos).
+    """
+    starts: dict[str, dict] = {}
+    order: list[str] = []
+    try:
+        lines = path.read_text(encoding="utf-8",
+                               errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("ev") == "start":
+            key = str(ev.get("id") or f"__sem_id_{len(order)}")
+            starts[key] = ev
+            order.append(key)
+        elif ev.get("ev") == "end":
+            key = str(ev.get("id") or "")
+            if key in starts:
+                del starts[key]
+            elif order:
+                # end sem id (ou id desconhecido): fecha o mais antigo
+                for old in order:
+                    if old in starts:
+                        del starts[old]
+                        break
+    return [starts[k] for k in order if k in starts]
+
+
+def _journal_check_boot(path: Path | None = None) -> list[dict]:
+    """Boot: loga turnos interrompidos pela ultima queda e rota.
+
+    Rota sempre que ha journal da execucao anterior (com ou sem
+    orfaos): o arquivo e por-execucao, senao crescia sem teto entre
+    restarts e o .old guarda a ultima execucao pra inspecao.
+    """
+    if path is None and (os.environ.get("MUSE_TURNS_JOURNAL") or "") \
+            .strip().lower() in ("0", "off", "false"):
+        return []
+    target = path if path is not None else _journal_path()
+    try:
+        if not target.exists() or target.stat().st_size == 0:
+            return []
+    except OSError:
+        return []
+    orphans = _journal_orphans(target)
+    if orphans:
+        detalhe = "; ".join(
+            f"pck={o.get('pck')!r} session={str(o.get('session'))[:12]} "
+            f"ts={o.get('ts')}"
+            for o in orphans[:5])
+        if len(orphans) > 5:
+            detalhe += f"; ... (+{len(orphans) - 5})"
+        print(f"[resilience] {len(orphans)} turno(s) interrompido(s) "
+              f"pela ultima queda: {detalhe}", flush=True)
+    try:
+        os.replace(target, target.with_name(target.name + ".old"))
+    except OSError as e:
+        print(f"[resilience] falha rotando journal: {e!r}", flush=True)
+    return orphans
+
 state: dict = {}
 
 # Dashboard /live: turnos em andamento e recentes (mais novo primeiro).
@@ -238,6 +346,9 @@ class GatewayGuard:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # antes de qualquer turno novo: o journal da execucao anterior diz
+    # se a ultima queda matou turno em voo (e rota pra nao misturar)
+    _journal_check_boot()
     if "sessions" not in state:
         state["sessions"] = _load_sessions()
     if "pool" not in state:
@@ -1679,8 +1790,8 @@ async def _client_gone(request: Request) -> bool:
         return False
 
 
-async def run_chat_round(request: Request, body: dict, protocol: str,
-                         result: dict):
+async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
+                               result: dict):
     """Uma rodada de chat. Yields ('text', str) | ('invoke', payload) | ping.
 
     Fluxo nativo: registra tools como device_commands; a Muse chama via
@@ -2289,6 +2400,47 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             # possível depois do unsend impossível)
             result["text"] = "" if calls_via_nudge else full
             result["calls"] = calls
+
+
+async def run_chat_round(request: Request, body: dict, protocol: str,
+                         result: dict):
+    """run_chat_round com journal de resiliencia (start/end).
+
+    Wrapper em volta do impl pra o finally cobrir TODAS as saidas
+    (sucesso, erro, cancelamento, aclose do consumidor) sem tocar nos
+    ~600 linhas do motor. O id pareia start/end entre turnos paralelos;
+    pck/session sao o minimo pra o operador identificar a conversa
+    morta no log do boot seguinte.
+    """
+    turn_id = uuid.uuid4().hex[:16]
+    meta = body.get("metadata") if isinstance(body, dict) else None
+    pck = None
+    if isinstance(body, dict):
+        pck = (body.get("prompt_cache_key") or body.get("user")
+               or (meta.get("user_id") if isinstance(meta, dict)
+                   else None))
+    try:
+        session = (compute_conv_key(body, protocol)
+                   if state.get("session", "auto") == "auto"
+                   else "__fixed__")
+    except Exception:
+        session = None
+    _journal_append({"ev": "start", "id": turn_id, "ts": time.time(),
+                     "pck": pck, "session": session,
+                     "protocol": protocol})
+    agen = _run_chat_round_impl(request, body, protocol, result)
+    ok = False
+    try:
+        async for item in agen:
+            yield item
+        ok = True
+    finally:
+        try:
+            await agen.aclose()
+        except Exception:
+            pass
+        _journal_append({"ev": "end", "id": turn_id, "ts": time.time(),
+                         "ok": ok})
 
 
 def _parse_params(params_json) -> dict:

@@ -27,6 +27,9 @@ Thumbs.db
 
 # estado transitório
 sessions.*.tmp
+responses_store.db*
+turns_journal.jsonl*
+presence-node.json
 
 # ambiente
 .env*
