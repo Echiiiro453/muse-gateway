@@ -378,6 +378,25 @@ def test_chat_events_markdown_colado_ganha_separador():
     assert got[-2] == "\n\nPronto, gerei a imagem."
 
 
+def test_chat_events_markdown_sem_separador_se_texto_ja_termina_nl():
+    # muse termina o transcript final com \n\n (probe 16/12) — injetar
+    # mais daria linha em branco dupla antes do markdown
+    got = asyncio.run(_run([
+        _ta("Pronto, gerei a imagem.\n\n", mid="m2"),
+        _pres(),
+    ]))
+    assert got == ["Pronto, gerei a imagem.\n\n",
+                   "![img](https://v/x.webp)"]
+
+
+def test_chat_events_separador_pulado_se_msg_anterior_termina_nl():
+    got = asyncio.run(_run([
+        _ta("Gerando.\n\n", mid="m1"),
+        _ta("Pronto.", mid="m2"),
+    ]))
+    assert got == ["Gerando.\n\n", "Pronto."]
+
+
 def test_chat_events_chunk_vazio_nao_apaga_prev_had_text():
     # media 7: text_append vazio da msg 1 no mesmo mid nao pode fazer a
     # msg 2 vir sem separador

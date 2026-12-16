@@ -1696,6 +1696,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     disconnected = False
     prev_msg_id = None  # separador entre mensagens do turno de media
     prev_had_text = False
+    prev_end_nl = False  # ultimo text_append terminou em newline?
     try:
         while True:
             # desconexao so aborta se nao ha evento pronto: um client.invoke
@@ -1740,8 +1741,11 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     # message_id — se o texto final streamou imediatamente
                     # antes, o markdown sairia colado ("gerei a
                     # imagem.[https://...]"). prev_had_text cobre o mesmo
-                    # caso do separador de message_id
-                    if prev_had_text:
+                    # caso do separador de message_id; se o texto ja
+                    # terminou com \n\n (padrao do muse — o fim do
+                    # transcript e onde a UI encaixa a presentation,
+                    # probe 16/12), nao injeta mais (linha dupla)
+                    if prev_had_text and not prev_end_nl:
                         md = "\n\n" + md
                     ev = {"type": "event", "event": "delta.text_append",
                           "payload": {"session_id": session_id, "text": md}}
@@ -1755,20 +1759,27 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # gerei...") — injeta \n\n na troca de message_id
                 pt = ev.get("payload") or {}
                 mid = pt.get("message_id")
+                txt_now = pt.get("text") or ""
                 if mid:
                     if mid != prev_msg_id:
-                        # msg nova: separador se a anterior ja emitiu texto;
+                        # msg nova: separador se a anterior ja emitiu texto
+                        # E nao terminou em newline (linha dupla evitada);
                         # review gemini (media 7): prev_had_text resetado
                         # SOMENTE na troca de mid — chunk vazio da msg 1
                         # nao apaga o fato de ela ter emitido texto
-                        if prev_msg_id and prev_had_text and pt.get("text"):
+                        if (prev_msg_id and prev_had_text and txt_now
+                                and not prev_end_nl):
                             ev = {**ev, "payload": {**pt,
                                                     "text": "\n\n"
-                                                    + pt["text"]}}
+                                                    + txt_now}}
                         prev_msg_id = mid
-                        prev_had_text = bool(pt.get("text"))
-                    elif pt.get("text"):
+                        prev_had_text = bool(txt_now)
+                    elif txt_now:
                         prev_had_text = True
+                if ev.get("event") == "delta.text_append":
+                    prev_end_nl = bool(
+                        (ev.get("payload") or {}).get("text", "")
+                        .endswith("\n"))
             if ev.get("type") == "event":
                 name = ev.get("event")
                 if name in ("client.invoke", "delta.message_done",
