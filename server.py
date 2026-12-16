@@ -1697,6 +1697,9 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     prev_msg_id = None  # separador entre mensagens do turno de media
     prev_had_text = False
     prev_end_nl = False  # ultimo text_append terminou em newline?
+    prev_md = False  # ultimo texto entregue foi markdown synthetic (muse)
+    pend_sep = False  # separador pendente p/ 1o chunk nao-vazio da msg nova
+    media_seen: set = set()  # muse M4: dedup de URLs de anexos no turno
     try:
         while True:
             # desconexao so aborta se nao ha evento pronto: um client.invoke
@@ -1732,7 +1735,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # vira synthetic text_append com markdown, de modo que TODOS
                 # os protocolos (openai/anthropic/responses) e loops que
                 # usam extract_text() o recebam sem mudanca nenhuma
-                md = _presentation_markdown(ev)
+                md = _presentation_markdown(ev, seen=media_seen)
                 if md:
                     print(f"[chat_ev] media attachment session="
                           f"{(session_id or '?')[:8]} "
@@ -1749,6 +1752,12 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                         md = "\n\n" + md
                     ev = {"type": "event", "event": "delta.text_append",
                           "payload": {"session_id": session_id, "text": md}}
+                    # muse BAIXA: o synthetic e conteudo de verdade —
+                    # alimenta o estado do separador (texto real apos o
+                    # markdown com o MESMO mid sai colado sem isso; e dois
+                    # presentations consecutivos ficam sem separador)
+                    prev_had_text = True
+                    prev_md = True
                 else:
                     ev = {"type": "event", "event": "delta.presentation_vazia",
                           "payload": {}}
@@ -1762,29 +1771,24 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 txt_now = pt.get("text") or ""
                 if mid:
                     if mid != prev_msg_id:
-                        # msg nova: separador se a anterior ja emitiu texto
-                        # E nao terminou em newline (linha dupla evitada);
-                        # review gemini (media 7): prev_had_text resetado
-                        # SOMENTE na troca de mid — chunk vazio da msg 1
-                        # nao apaga o fato de ela ter emitido texto
-                        if (prev_msg_id and prev_had_text and txt_now
-                                and not prev_end_nl):
-                            ev = {**ev, "payload": {**pt,
-                                                    "text": "\n\n"
-                                                    + txt_now}}
+                        # msg nova: separador fica PENDENTE mesmo que o 1o
+                        # chunk dela seja vazio (muse BAIXA — pendencia
+                        # sobrevive a chunks vazios e injeta no 1o nao-vazio)
+                        pend_sep = bool(prev_had_text)
                         prev_msg_id = mid
-                        prev_had_text = bool(txt_now)
-                    elif txt_now:
-                        prev_had_text = True
-                if ev.get("event") == "delta.text_append":
-                    # gemini 2a rodada: so atualizar com texto NAO vazio —
-                    # chunk vazio do mesmo mid voltava prev_end_nl pra
-                    # False e o separador do proximo mid duplicava a
-                    # quebra ("Gerando.\n\n" + "" + "\n\nPronto.")
-                    if (ev.get("payload") or {}).get("text"):
-                        prev_end_nl = bool(
-                            (ev.get("payload") or {}).get("text", "")
-                            .endswith("\n"))
+                    if txt_now and (pend_sep or prev_md) and not prev_end_nl:
+                        ev = {**ev, "payload": {**pt,
+                                                "text": "\n\n" + txt_now}}
+                    if txt_now:
+                        # pendencia/prev_md so comem com texto REAL — o
+                        # synthetic do markdown (sem mid) nao pode consumir
+                        pend_sep = False
+                        prev_md = False
+                if txt_now:
+                    # qualquer texto nao-vazio (real ou synthetic) alimenta
+                    # o estado de fim-de-linha
+                    prev_had_text = True
+                    prev_end_nl = txt_now.endswith("\n")
             if ev.get("type") == "event":
                 name = ev.get("event")
                 if name in ("client.invoke", "delta.message_done",
@@ -1867,7 +1871,7 @@ def extract_text(ev: dict) -> str:
     return ev.get("payload", {}).get("text", "")
 
 
-def _presentation_markdown(ev: dict) -> str:
+def _presentation_markdown(ev: dict, seen: set | None = None) -> str:
     """delta.presentation -> markdown com a URL original da media.
 
     Payload (probe RAW 16/12): payload.data.images[]/videos[] com
@@ -1876,22 +1880,43 @@ def _presentation_markdown(ev: dict) -> str:
     fase 2 do backlog #6 troca por URL proxy do gateway).
     Redundancia: o message_done final traz resources[] com a mesma
     publication_id — presentation chega primeiro, e a fonte usada.
+    seen (muse M4): set de URLs ja emitidas no turno — dedup de
+    presentation reemitida; item repetido e pulado, nao duplicado.
     """
     p = ev.get("payload") or {}
-    data = p.get("data") or {}
+    data = p.get("data")
+    if not isinstance(data, dict):
+        return ""  # muse M4: shape inesperado nao derruba o turno
     # review gemini (baixa 8): nao usar `or` — um payload com images E
-    # videos perderia os videos no short-circuit
-    items = (data.get("images") or []) + (data.get("videos") or [])
+    # videos perderia os videos no short-circuit. muse M4: guard de tipo
+    # ANTES da soma (dict onde se espera lista levanta TypeError)
+    imgs = data.get("images")
+    vids = data.get("videos")
+    imgs = imgs if isinstance(imgs, list) else []
+    vids = vids if isinstance(vids, list) else []
+    items = imgs + vids
     out = []
     for it in items:
         if not isinstance(it, dict):
             continue
-        url = ((it.get("variants") or {}).get("original")) or ""
-        if not url:
+        variants = it.get("variants")
+        url = (variants.get("original")
+               if isinstance(variants, dict) else None) or ""
+        if not url or not isinstance(url, str):
             continue
+        if seen is not None:
+            if url in seen:
+                continue  # muse M4: reemissao nao duplica o anexo
+            seen.add(url)
         label = (it.get("label") or p.get("display_text")
                  or p.get("reply_to_text") or "media")
-        out.append(f"![{_md_escape_label(str(label))}]({url})")
+        # muse M4: URL com espaco/parentese quebra o markdown inline —
+        # CommonMark aceita <url> para URL com espaços/parens
+        if any(ch in url for ch in " ()"):
+            url_md = f"<{url}>"
+        else:
+            url_md = url
+        out.append(f"![{_md_escape_label(str(label))}]({url_md})")
     return "\n\n".join(out)
 
 

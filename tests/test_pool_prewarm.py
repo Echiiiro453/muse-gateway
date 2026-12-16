@@ -542,6 +542,7 @@ def test_orphan_fila_bounded_fifo():
 
         async def fake_invoke(inv_id, payload):
             released.append(inv_id)
+            return {"status": 200, "body": "ok"}
 
         c.invoke_result = fake_invoke
         for n in range(10):
@@ -776,9 +777,13 @@ def test_chat_media_tail_reset_nao_reenvia_turno():
 
 
 def test_chat_done_comentario_sem_task_running_fecha_normal():
-    # regressao: commentary done sem geracao em andamento = turno comum
+    # muse ALTA 3: commentary done SEM task vista abre tail GRACE curto
+    # (running pode ter se perdido/chegado fora de ordem). Sem final
+    # durante a grace: fecha com o que tem — o texto streamou, o done
+    # de comentario foi swallow, nada de cancel
     async def go():
         c = _fake_client_chat()
+        c.MEDIA_TAIL_GRACE_S = 0.3
         holder = _spy_waiter(c)
         got = []
 
@@ -789,13 +794,81 @@ def test_chat_done_comentario_sem_task_running_fecha_normal():
         task = asyncio.create_task(consume())
         w = await _await_waiter(holder)
         await w.queue.put(_chunk(
-            7, _done_msg("completed", "resposta.", "commentary")))
+            7, json.dumps({"type": "event", "event": "delta.text_append",
+                           "payload": {"text": "resposta."}}),
+            _done_msg("completed", "resposta.", "commentary")))
+        # nada mais chega: grace 0.3s esgota
         await asyncio.wait_for(task, timeout=5)
-        # fecha NO comentario (comportamento de antes, sem media em
-        # andamento); o fallback de transcript yielda o texto antes do done
-        assert [e.get("event") for e in got] == ["delta.text_append",
-                                                 "delta.message_done"]
+        # texto entregue; done de comentario NAO (pode ser preambulo)
+        assert [e.get("event") for e in got] == ["delta.text_append"]
         assert c.send_calls.count("/chat/stream") == 1
+        assert c.cancel_calls == []
+    asyncio.run(go())
+
+
+def test_chat_grace_tail_upgrade_com_running_tardio():
+    # muse ALTA 3 (direção boa): commentary done chega ANTES de qualquer
+    # task running — grace tail abre; o running tardio confirma geracao
+    # e sobe o deadline pro teto cheio; o final e entregue
+    async def go():
+        c = _fake_client_chat()
+        c.MEDIA_TAIL_GRACE_S = 0.3
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        # commentary SEM task.status antes (ordem invertida do probe)
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.05)  # < grace 0.3s
+        await w.queue.put(_chunk(7, _task_status("running")))  # upgrade
+        await asyncio.sleep(0.3)  # > grace original — tail sobrevive
+        await w.queue.put(_chunk(7, _presentation_line()))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Pronto, gerei.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1
+        assert "delta.presentation" in names
+        assert c.cancel_calls == []
+    asyncio.run(go())
+
+
+def test_chat_dois_comentarios_renovam_tail():
+    # muse ALTA 2: commentary ADICIONAL durante o tail renova o teto
+    # em vez de fechar no segundo (progresso/retry/2a media)
+    async def go():
+        c = _fake_client_chat()
+        c.MEDIA_TAIL_MAX_S = 1.0
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.02)
+        # 2o commentary durante o tail (progresso) — renova, nao fecha
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Ainda gerando...", "commentary")))
+        await asyncio.sleep(0.02)
+        await w.queue.put(_chunk(7, _presentation_line()))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Pronto, gerei.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1  # so o final
+        assert "delta.presentation" in names
     asyncio.run(go())
 
 
@@ -912,9 +985,11 @@ def _task_status_sid(status, sid):
 
 def test_chat_task_status_de_outra_sessao_nao_liga_tail():
     # alta 1: waiter casa TUDO na conn; task.status=running da sessao B
-    # nao pode fazer o commentary done da sessao A virar tail
+    # nao pode fazer o commentary done da sessao A virar tail CHEIO —
+    # sem task propria vista, o commentary abre apenas o grace curto
     async def go():
         c = _fake_client_chat()
+        c.MEDIA_TAIL_GRACE_S = 0.3
         holder = _spy_waiter(c)
         got = []
 
@@ -926,11 +1001,13 @@ def test_chat_task_status_de_outra_sessao_nao_liga_tail():
         w = await _await_waiter(holder)
         await w.queue.put(_chunk(7, _task_status_sid("running", "sid-B")))
         await w.queue.put(_chunk(
-            7, _done_msg("completed", "resposta.", "commentary")))
+            7, json.dumps({"type": "event", "event": "delta.text_append",
+                           "payload": {"text": "resposta."}}),
+            _done_msg("completed", "resposta.", "commentary")))
         await asyncio.wait_for(task, timeout=5)
-        # fecha NO comentario (comportamento normal) — sem tail
-        assert [e.get("event") for e in got] == ["delta.text_append",
-                                                 "delta.message_done"]
+        # texto entregue; done de comentario NAO (grace swallow);
+        # fechou rapido (grace 0.3s, nao o teto de 120s do tail cheio)
+        assert [e.get("event") for e in got] == ["delta.text_append"]
         assert c.send_calls.count("/chat/stream") == 1
         assert c.cancel_calls == []
     asyncio.run(go())
@@ -1434,10 +1511,71 @@ def test_continue_turn_abort_no_meio_dos_fresh_libera_restantes():
         await asyncio.sleep(0.05)
         # o consumidor so viu o f1; o f2 liberado em bg
         assert [e["payload"]["invoke_id"] for e in got] == ["f1"]
-        assert "f2" in sent
-        # fail-safe: f1 (ja entregue) tambem recebe result_unknown
-        assert "f1" in sent
+        # muse M5: APENAS os nao-yieldados sao liberados — f1 pode estar
+        # EXECUTANDO no cliente; result_unknown sobre invoke em curso
+        # induz retry/duplicacao
+        assert sent == ["f2"]
         assert c.cancel_calls == []  # outcome ficou "invoke" — sem cancel
+    asyncio.run(go())
+
+
+def test_continue_turn_final_sem_texto_com_presentation_fecha():
+    # muse ALTA 1: done final que e SO anexo (transcript vazio) ou que
+    # repete o pre_text — saw_presentation fecha o turno sem esperar o
+    # idle timeout (que cancelaria a geracao no finally)
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn("sid-a", [],
+                                            pre_text="texto anterior"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(_chunk(7, _presentation_line()))
+        # done final SEM texto no transcript (so o anexo)
+        await w.queue.put(_chunk(7, _done_msg("completed")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1
+        assert "delta.presentation" in names
+        assert c.cancel_calls == []
+    asyncio.run(go())
+
+
+def test_orphan_release_falha_tira_do_dedup():
+    # muse M5: invoke_result NAO levanta em status != 200 (so loga) —
+    # release que falha tem que remover o iid do _orphan_seen, senao o
+    # reenvio do backend fica dedupado sem resposta (hang 125s de volta)
+    async def go():
+        c = _fake_client_chat()
+
+        async def fake_invoke_falho(inv_id, payload):
+            return {"status": 500, "body": "err"}
+
+        c.invoke_result = fake_invoke_falho
+        # 10 orphans: 2 evictados por overflow, release com 500
+        for n in range(10):
+            c._orphan_capture(7, _chunk(7, _invoke_line(f"i{n}",
+                                                        "read")).body)
+        for _ in range(40):
+            if "i0" not in c._orphan_seen:
+                break
+            await asyncio.sleep(0.01)
+        assert "i0" not in c._orphan_seen
+        assert "i1" not in c._orphan_seen
+        # reenvio do backend recaptura (dedup liberado)
+        c._orphan_capture(7, _chunk(7, _invoke_line("i0", "read")).body)
+        ids = [ev["payload"]["invoke_id"] for _, ev in c._orphan_invokes]
+        assert "i0" in ids
+        await asyncio.sleep(0.05)
     asyncio.run(go())
 
 

@@ -435,3 +435,70 @@ def test_presentation_images_e_videos_juntos():
     md = _presentation_markdown(ev)
     assert "![a](https://v/1.webp)" in md
     assert "![b](https://v/2.mp4)" in md
+
+
+# ---------------------------------------------------------------------
+# Fixes do review muse (M4 hardening do markdown, BAIXA separador).
+
+def test_chat_events_markdown_dedup_mesma_url():
+    # muse M4: presentation reemitida (duas subscriptions, payload
+    # byte-diferente escapando do seen do client) nao duplica o anexo
+    got = asyncio.run(_run([_pres(), _pres()]))
+    assert got == ["![img](https://v/x.webp)"]
+
+
+def test_chat_events_texto_apos_markdown_mesmo_mid_nao_colar():
+    # muse BAIXA: texto real com o MESMO mid depois do markdown (synthetic
+    # nao tem mid) sai colado ("![..](url)Pronto") sem prev_md
+    got = asyncio.run(_run([
+        _ta("Veja:", mid="m1"),
+        _pres(),
+        _ta("Pronto.", mid="m1"),
+    ]))
+    assert got == ["Veja:", "\n\n![img](https://v/x.webp)", "\n\nPronto."]
+
+
+def test_chat_events_pendencia_sobrevive_chunk_vazio_de_msg_nova():
+    # muse BAIXA: msg nova comecando com chunk vazio nao perde o
+    # separador do 1o chunk nao-vazio
+    got = asyncio.run(_run([
+        _ta("abc", mid="m1"),
+        _ta("", mid="m2"),
+        _ta("Pronto", mid="m2"),
+    ]))
+    assert got == ["abc", "", "\n\nPronto"]
+
+
+def test_presentation_markdown_shape_inesperado_nao_explode():
+    # muse M4: data como string, variants como string, items como dict
+    assert _presentation_markdown({"type": "event",
+                                   "event": "delta.presentation",
+                                   "payload": {"data": "lixo"}}) == ""
+    assert _presentation_markdown({"type": "event",
+                                   "event": "delta.presentation",
+                                   "payload": {"data": {"images": {
+                                       "a": 1}}}}) == ""
+    assert _presentation_markdown({"type": "event",
+                                   "event": "delta.presentation",
+                                   "payload": {"data": {"images": [{
+                                       "label": "x",
+                                       "variants": "lixo"}]}}}) == ""
+
+
+def test_presentation_markdown_url_com_espaco_e_parentese():
+    # muse M4: URL com espaco/parentese quebra markdown inline — vai
+    # envolta em <...> (CommonMark)
+    ev = {"type": "event", "event": "delta.presentation",
+          "payload": {"data": {"images": [{
+              "label": "a", "variants": {
+                  "original": "https://v/x (1).webp"}}]}}}
+    md = _presentation_markdown(ev)
+    assert "![a](<https://v/x (1).webp>)" == md
+
+
+def test_presentation_markdown_dedup_com_seen():
+    ev = _pres()
+    seen = set()
+    assert _presentation_markdown(ev, seen=seen) == \
+        "![img](https://v/x.webp)"
+    assert _presentation_markdown(ev, seen=seen) == ""  # repetida: nada
