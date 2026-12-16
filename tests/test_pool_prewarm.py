@@ -637,6 +637,247 @@ def test_continue_turn_sem_orphans_fluxo_original_inalterado():
     asyncio.run(go())
 
 
+# ---------------------------------------------------------------------
+# Tail de MEDIA (probe RAW 16/12): o turno de geracao tem DOIS
+# message_done de assistente — o 1o e o COMENTARIO ("Vou gerar...",
+# recipient="commentary") com task.status=running; o final chega depois
+# com delta.presentation (anexo) e task.status=completed. Sem tail o
+# chat() fechava no comentario e o gateway devolvia so o preambulo
+# (P4/P5 da sonda: imagem/video gerados no backend, perdidos no gateway).
+
+def _task_status(status):
+    return json.dumps({"type": "event", "event": "task.status",
+                       "payload": {"status": status}})
+
+
+def _done_msg(status, text=None, recipient=None):
+    content = []
+    if text is not None:
+        c = {"type": "text", "text": text}
+        if recipient:
+            c["recipient"] = recipient
+        content.append(c)
+    return json.dumps({"type": "event", "event": "delta.message_done",
+                       "payload": {"status": status,
+                                   "transcript": {"messages": [
+                                       {"role": "assistant",
+                                        "content": content}]}}})
+
+
+def _presentation_line():
+    return json.dumps({"type": "event", "event": "delta.presentation",
+                       "payload": {"kind": "image",
+                                   "display_text": "Gato laranja",
+                                   "data": {"images": [{
+                                       "label": "Gato laranja",
+                                       "mime": "image/webp",
+                                       "byte_len": 1, "width": 2, "height": 3,
+                                       "missing": False,
+                                       "publication_id": "pub-1",
+                                       "variants": {"original":
+                                                    "https://vm/x.webp"}}]}}})
+
+
+def test_chat_media_tail_entrega_anexo_e_done_final():
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere uma imagem"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7,
+            json.dumps({"type": "event", "event": "delta.text_append",
+                        "payload": {"text": "Vou gerar a imagem."}}),
+            _done_msg("completed", "Vou gerar a imagem.", "commentary")))
+        await asyncio.sleep(0.01)
+        # janela de geracao: final com anexo
+        await w.queue.put(_chunk(
+            7,
+            json.dumps({"type": "event", "event": "delta.text_append",
+                        "payload": {"text": "Pronto, gerei a imagem."}}),
+            _presentation_line()))
+        await w.queue.put(_chunk(7, _task_status("completed")))
+        await w.queue.put(_chunk(7, _done_msg("completed",
+                                              "Pronto, gerei a imagem.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        # o done de comentario NAO aparece (foi swallow)
+        assert names.count("delta.message_done") == 1
+        final = [e for e in got if e.get("event") == "delta.message_done"][0]
+        assert "Pronto" in final["payload"]["transcript"]["messages"][0]["content"][0]["text"]
+        # o anexo passou
+        assert "delta.presentation" in names
+        # texto final streamou
+        texts = "".join(e["payload"].get("text", "") for e in got
+                        if e.get("event") == "delta.text_append")
+        assert "Vou gerar" in texts and "Pronto" in texts
+        # NAO reenviou o turno
+        assert c.send_calls.count("/chat/stream") == 1
+        assert c.cancel_calls == []
+    asyncio.run(go())
+
+
+def test_chat_media_tail_reset_nao_reenvia_turno():
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(types.SimpleNamespace(
+            kind="reset", stream_id=0, reset_reason="disconnected"))
+        await asyncio.wait_for(task, timeout=5)
+        # tail: conn caiu -> fecha SEM reconnect/reenvio (o turno ja rodou)
+        assert c.send_calls.count("/chat/stream") == 1
+        assert c.cancel_calls == []
+        # o done de comentario foi swallow (nenhum done entregue)
+        assert "delta.message_done" not in [e.get("event") for e in got]
+    asyncio.run(go())
+
+
+def test_chat_done_comentario_sem_task_running_fecha_normal():
+    # regressao: commentary done sem geracao em andamento = turno comum
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "oi"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "resposta.", "commentary")))
+        await asyncio.wait_for(task, timeout=5)
+        # fecha NO comentario (comportamento de antes, sem media em
+        # andamento); o fallback de transcript yielda o texto antes do done
+        assert [e.get("event") for e in got] == ["delta.text_append",
+                                                 "delta.message_done"]
+        assert c.send_calls.count("/chat/stream") == 1
+    asyncio.run(go())
+
+
+def test_chat_stub_interrupted_com_task_running_swallow():
+    # probe: done interrupted VAZIO no arranque do turno com task running
+    # e cleanup do runtime, nao fim de turno
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(7, _done_msg("interrupted")))  # stub vazio
+        await asyncio.sleep(0.01)
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "resposta real.")))  # nao-commentary
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1
+        assert "resposta real" in json.dumps(got[-1])
+    asyncio.run(go())
+
+
+def test_chat_interrupted_sem_task_running_fecha():
+    # regressao: interrupcao real (usuario cortou do celular) fecha igual
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "oi"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _done_msg("interrupted")))
+        await asyncio.wait_for(task, timeout=5)
+        assert [e.get("event") for e in got] == ["delta.message_done"]
+    asyncio.run(go())
+
+
+def test_chat_media_tail_quiet_timeout_fecha():
+    async def go():
+        c = _fake_client_chat()
+        c.TAIL_QUIET_S = 0.3
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        # nada mais chega: quiet 0.3s esgota o tail
+        await asyncio.wait_for(task, timeout=5)
+        assert "delta.message_done" not in [e.get("event") for e in got]
+        assert c.send_calls.count("/chat/stream") == 1
+    asyncio.run(go())
+
+
+def test_continue_turn_swallow_comentario_media():
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        sent = []
+
+        async def fake_invoke(inv_id, payload):
+            sent.append(inv_id)
+
+        c.invoke_result = fake_invoke
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn("sid-a", []):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(_chunk(
+            7, json.dumps({"type": "event", "event": "delta.text_append",
+                           "payload": {"text": "Pronto, gerei."}}),
+            _presentation_line()))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Pronto, gerei.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1  # so o final
+        assert "delta.presentation" in names
+    asyncio.run(go())
+
+
 def test_chat_reset_durante_grace_nao_reenvia_turno():
     # review 15/12 achado 2: reset/disconnected na grace sobrescrevia
     # outcome="invoke" -> _cancel_chat + reconexao + REENVIO do prompt

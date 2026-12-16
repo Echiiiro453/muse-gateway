@@ -1723,6 +1723,22 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 rec["finished"] = time.time()
                 return
             last = time.monotonic()
+            if ev.get("type") == "event" and \
+                    ev.get("event") == "delta.presentation":
+                # anexo de media gerada (imagem/video — probe RAW 16/12):
+                # vira synthetic text_append com markdown, de modo que TODOS
+                # os protocolos (openai/anthropic/responses) e loops que
+                # usam extract_text() o recebam sem mudanca nenhuma
+                md = _presentation_markdown(ev)
+                if md:
+                    print(f"[chat_ev] media attachment session="
+                          f"{(session_id or '?')[:8]} "
+                          f"{len(md)} chars markdown", flush=True)
+                    ev = {"type": "event", "event": "delta.text_append",
+                          "payload": {"session_id": session_id, "text": md}}
+                else:
+                    ev = {"type": "event", "event": "delta.presentation_vazia",
+                          "payload": {}}
             if ev.get("type") == "event":
                 name = ev.get("event")
                 if name in ("client.invoke", "delta.message_done",
@@ -1803,6 +1819,41 @@ def extract_text(ev: dict) -> str:
     if ev.get("type") != "event" or ev.get("event") != "delta.text_append":
         return ""
     return ev.get("payload", {}).get("text", "")
+
+
+def _presentation_markdown(ev: dict) -> str:
+    """delta.presentation -> markdown com a URL original da media.
+
+    Payload (probe RAW 16/12): payload.data.images[]/videos[] com
+    label/mime/byte_len/width/height/duration_ms/publication_id e
+    variants.original (URL no host da VM — efemero, baixar na hora;
+    fase 2 do backlog #6 troca por URL proxy do gateway).
+    Redundancia: o message_done final traz resources[] com a mesma
+    publication_id — presentation chega primeiro, e a fonte usada.
+    """
+    p = ev.get("payload") or {}
+    data = p.get("data") or {}
+    items = data.get("images") or data.get("videos") or []
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        url = ((it.get("variants") or {}).get("original")) or ""
+        if not url:
+            continue
+        label = (it.get("label") or p.get("display_text")
+                 or p.get("reply_to_text") or "media")
+        out.append(f"![{_md_escape_label(str(label))}]({url})")
+    return "\n\n".join(out)
+
+
+def _md_escape_label(label: str) -> str:
+    """Escapa [] () no alt-text do markdown."""
+    return (label.replace("\\", "\\\\")
+                 .replace("[", "\\[")
+                 .replace("]", "\\]")
+                 .replace("(", "\\(")
+                 .replace(")", "\\)"))
 
 
 async def _client_gone(request: Request) -> bool:

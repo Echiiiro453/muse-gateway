@@ -193,6 +193,24 @@ def _transcript_text(ev: dict) -> str:
     return "".join(parts)
 
 
+def _done_is_commentary(ev: dict) -> bool:
+    """True se o message_done carrega SO commentary (o preambulo do turno
+    de media: "Vou gerar..." — probe 16/12). Content[] do transcript com
+    recipient=="commentary"; qualquer content de outro recipient = False.
+    Transcript vazio (stub interrupted) = False."""
+    p = ev.get("payload") or {}
+    msgs = ((p.get("transcript") or {}).get("messages")) or []
+    seen_content = False
+    for m in msgs:
+        for c in (m.get("content") or []):
+            if not isinstance(c, dict):
+                continue
+            seen_content = True
+            if str(c.get("recipient") or "").lower() != "commentary":
+                return False
+    return seen_content
+
+
 def _ws_alive(ws) -> bool:
     if ws is None:
         return False
@@ -243,6 +261,18 @@ class MuseClient:
     # solta a espera sem induzir retry cego de escrita).
     ORPHAN_TTL_S = 30.0
     ORPHAN_QUEUE_MAX = 8
+
+    # Turno de MEDIA (probe RAW 16/12, imagem+video): o turno tem DOIS
+    # message_done de assistente — o primeiro e o COMENTARIO ("Vou
+    # gerar...", transcript com recipient="commentary") e o final chega
+    # depois com delta.presentation (anexo: data.images[]/videos[] com
+    # variants.original) + resources[]. Sem tail, o chat() fechava no
+    # comentario e o gateway devolvia so o preambulo (P4/P5 da sonda).
+    # Gap observado: +0.3s imagem, ~+25s video (clipe 10s final aos
+    # 34.6s). task.status fica "running" durante a geracao e "completed"
+    # so junto do done final — e o sinal de que o turno nao acabou.
+    MEDIA_TAIL_MAX_S = 120.0
+    TAIL_QUIET_S = 15.0  # status events chegam a cada ~7s na geracao
 
     def __init__(self, cookies_file: str, vm_id: str | None = None,
                  origin: str = BASE, shared: dict | None = None):
@@ -1068,6 +1098,11 @@ class MuseClient:
                 reconnect = False
                 seen: set = set()
                 leftovers: dict[int, bytes] = {}
+                # tail de media (ver MEDIA_TAIL_MAX_S): task.status e o
+                # sinal de geracao em andamento; commentary done = preambulo
+                task_state: str | None = None
+                tail_deadline: float | None = None
+                last_ev_at = time.monotonic()
                 try:
                     try:
                         stream_id = await self._send("POST", "/chat/stream", body)
@@ -1088,6 +1123,7 @@ class MuseClient:
                             # Deadline ABSOLUTO: frames nao-invoke (texto,
                             # resets de outras subs) NAO estendem a janela
                             grace = outcome == "invoke"
+                            tail = outcome == "tail"
                             if grace:
                                 if grace_deadline is None:
                                     grace_deadline = (time.monotonic()
@@ -1095,6 +1131,20 @@ class MuseClient:
                                 rem = min(grace_deadline,
                                           deadline) - time.monotonic()
                                 if rem <= 0:
+                                    break
+                                wait_t = rem
+                            elif tail:
+                                # geracao de media em andamento: quiet timer
+                                # (status events chegam a cada ~7s) + teto
+                                # absoluto. idle_timeout NAO fecha o tail.
+                                rem = min(tail_deadline,
+                                          last_ev_at + self.TAIL_QUIET_S,
+                                          deadline) - time.monotonic()
+                                if rem <= 0:
+                                    # backend morreu na geracao ou teto
+                                    # estourou: fecha com o que tem (o
+                                    # turno JA rodou — nunca reenviar)
+                                    outcome = "done"
                                     break
                                 wait_t = rem
                             else:
@@ -1107,11 +1157,15 @@ class MuseClient:
                             except asyncio.TimeoutError:
                                 if grace:
                                     break  # invokes coletados; nada paralelo
+                                if tail:
+                                    outcome = "done"  # quiet esgotou
+                                    break
                                 print(f"[client.chat] idle timeout "
                                       f"({idle_timeout}s) session={session_id[:8]}",
                                       flush=True)
                                 outcome = "timeout"
                                 break
+                            last_ev_at = time.monotonic()
                             if resp.kind == "reset":
                                 if resp.reset_reason == "disconnected":
                                     if grace:
@@ -1119,6 +1173,10 @@ class MuseClient:
                                         # invokes ja coletados — reconectar e
                                         # reenviar o turno DUPLICARIA o
                                         # invoke ja entregue ao cliente
+                                        break
+                                    if tail:
+                                        # idem: turno ja rodou no backend
+                                        outcome = "done"
                                         break
                                     reconnect = True
                                     outcome = "reconnect"
@@ -1163,6 +1221,9 @@ class MuseClient:
                                     continue
                                 name = ev.get("event")
                                 p = ev.get("payload") or {}
+                                if name == "task.status":
+                                    task_state = (str(p.get("status") or "")
+                                                  or None)
                                 if name == "client.invoke":
                                     mine = self._invoke_mine(
                                         resp.stream_id, p, session_id,
@@ -1193,6 +1254,33 @@ class MuseClient:
                                     got_text = True
                                 if name == "delta.message_done":
                                     st = p.get("status")
+                                    if (st == "completed"
+                                            and tail_deadline is None
+                                            and task_state == "running"
+                                            and _done_is_commentary(ev)):
+                                        # comentario do turno de MEDIA — o
+                                        # final (texto + delta.presentation +
+                                        # resources[]) chega depois. Swallow:
+                                        # nem yield (o consumidor fecharia no
+                                        # done), nem outcome="done"
+                                        outcome = "tail"
+                                        tail_deadline = (time.monotonic()
+                                                         + self.MEDIA_TAIL_MAX_S)
+                                        print(f"[{_now()}] [client.chat] done "
+                                              f"de comentario (media) — tail "
+                                              f"ate o done final "
+                                              f"session={session_id[:8]}",
+                                              flush=True)
+                                        continue
+                                    if (st == "interrupted"
+                                            and task_state == "running"
+                                            and not got_text
+                                            and not _transcript_text(ev)):
+                                        # stub de arranque (probe: done
+                                        # interrupted vazio aos 0.11s com task
+                                        # running) — cleanup do runtime, nao
+                                        # encerra o turno
+                                        continue
                                     if st in ("completed", "failed",
                                               "interrupted"):
                                         # outcome ANTES de qualquer yield —
@@ -1256,6 +1344,7 @@ class MuseClient:
             last_done_text = ""
             seen: set = set()
             leftovers: dict[int, bytes] = {}
+            task_state: str | None = None  # tail de media (ver chat())
             try:
                 # invokes orfaos da janela entre-turnos (chegaram SEM
                 # WAITER no reader) entram ANTES dos invoke-results: o
@@ -1348,6 +1437,9 @@ class MuseClient:
                             continue
                         name = ev.get("event")
                         p = ev.get("payload") or {}
+                        if name == "task.status":
+                            task_state = (str(p.get("status") or "")
+                                          or None)
                         if name == "client.invoke":
                             mine = self._invoke_mine(
                                 resp.stream_id, p, session_id,
@@ -1381,6 +1473,13 @@ class MuseClient:
                             tr_text = _transcript_text(ev)
                             if tr_text:
                                 last_done_text = tr_text
+                            if (st == "completed" and _done_is_commentary(ev)
+                                    and task_state == "running"):
+                                # comentario do turno de media ("Vou
+                                # gerar..."): intermediario — o final com o
+                                # anexo chega depois (idle_timeout cobre a
+                                # geracao de ~25s do video)
+                                continue
                             final = (bool(tr_text)
                                      and tr_text.strip() != pre_text.strip())
                             if not final and st not in ("failed", "interrupted"):

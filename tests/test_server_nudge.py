@@ -18,7 +18,67 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from server import MARKER, ToolCallFilter, _PREAMBLE_RE  # noqa: E402
+from server import (MARKER, ToolCallFilter, _PREAMBLE_RE,
+                    _presentation_markdown)  # noqa: E402
+
+
+# ---------------------------------------------------------------------
+# Media attachment (probe RAW 16/12): delta.presentation -> markdown.
+# O anexo vem em payload.data.images[]/videos[] com variants.original.
+
+def _presentation(images=None, videos=None):
+    data = {}
+    if images:
+        data["images"] = images
+    if videos:
+        data["videos"] = videos
+    return {"type": "event", "event": "delta.presentation",
+            "payload": {"kind": "image" if images else "video",
+                        "display_text": "Gato laranja (na mesa)",
+                        "data": data}}
+
+
+def test_presentation_imagem_vira_markdown():
+    ev = _presentation(images=[{"label": "Gato laranja (na mesa)",
+                                "mime": "image/webp",
+                                "byte_len": 728504,
+                                "width": 1408, "height": 1760,
+                                "missing": False,
+                                "publication_id": "pub-1",
+                                "variants": {"original":
+                                             "https://vm.metaaivm.com/media/raw/x.webp"}}])
+    md = _presentation_markdown(ev)
+    assert md == "![Gato laranja \\(na mesa\\)](https://vm.metaaivm.com/media/raw/x.webp)"
+
+
+def test_presentation_video_vira_markdown():
+    ev = _presentation(videos=[{"label": "clipe agua",
+                                "mime": "video/mp4",
+                                "byte_len": 12608095,
+                                "duration_ms": 5000,
+                                "missing": False,
+                                "publication_id": "pub-2",
+                                "variants": {"original":
+                                             "https://vm.metaaivm.com/media/raw/v.mp4"}}])
+    md = _presentation_markdown(ev)
+    assert "![clipe agua](https://vm.metaaivm.com/media/raw/v.mp4)" == md
+
+
+def test_presentation_sem_variants_nao_explode():
+    ev = _presentation(images=[{"label": "x", "missing": True}])
+    assert _presentation_markdown(ev) == ""
+    assert _presentation_markdown({"type": "event",
+                                   "event": "delta.presentation",
+                                   "payload": {}}) == ""
+
+
+def test_presentation_multiplas_imagens():
+    ev = _presentation(images=[
+        {"label": "a", "variants": {"original": "https://v/1.webp"}},
+        {"label": "b", "variants": {"original": "https://v/2.webp"}}])
+    md = _presentation_markdown(ev)
+    assert "![a](https://v/1.webp)" in md and "![b](https://v/2.webp)" in md
+    assert "\n\n" in md
 
 
 def _texto(prefixo: str, total: int, enchimento: str = "x") -> str:
