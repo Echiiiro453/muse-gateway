@@ -1694,6 +1694,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     nxt = asyncio.ensure_future(agen.__anext__())
     completed = False
     disconnected = False
+    prev_msg_id = None  # separador entre mensagens do turno de media
+    prev_had_text = False
     try:
         while True:
             # desconexao so aborta se nao ha evento pronto: um client.invoke
@@ -1739,6 +1741,22 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 else:
                     ev = {"type": "event", "event": "delta.presentation_vazia",
                           "payload": {}}
+            if ev.get("type") == "event" and \
+                    ev.get("event") == "delta.text_append":
+                # turno de media: o preambulo (msg 1) e o texto final (msg 2)
+                # streamam em sequencia sem separador ("...azul.Pronto,
+                # gerei...") — injeta \n\n na troca de message_id
+                pt = ev.get("payload") or {}
+                mid = pt.get("message_id")
+                if (mid and prev_msg_id and mid != prev_msg_id
+                        and prev_had_text and pt.get("text")):
+                    ev = {**ev, "payload": {**pt,
+                                            "text": "\n\n" + pt["text"]}}
+                elif mid:
+                    pass
+                if mid:
+                    prev_msg_id = mid
+                    prev_had_text = bool(pt.get("text"))
             if ev.get("type") == "event":
                 name = ev.get("event")
                 if name in ("client.invoke", "delta.message_done",
