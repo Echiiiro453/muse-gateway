@@ -262,3 +262,44 @@ per-stage work was coarser than 4 separate calls would be.
 Conclusion: 30 minutes of continuous single-session work is safe
 on the v3 gateway; compaction death did not reproduce within this
 window. Multi-hour sessions remain unprobed.
+
+## Multi-hour marathon (2026-12-16, post-`64711d3`)
+
+Second long-horizon probe: single muse session, **61m16s** continuous
+(60-min floor enforced), cryptanalysis-lab task — build a 4-layer
+cipher vault (Caesar+7 -> Base64 -> XOR(247) -> hex), then break it
+layer by layer with self-written decoders, derive the XOR key from a
+Lucas-Lehmer Mersenne computation (sum of first 10 exponents mod 256
+= 247), solve embedded math (toy RSA n=p*q with phi and quadratic
+check, pi to 25 places via Machin, fibonacci(200)), unify everything
+in a single pipeline run, attack own Caesar with chi-square
+bruteforce (key 7 won, margin ~119x), plus 55 one-per-minute
+endurance cycles re-verifying hashes/pipeline/breaks.
+
+Independent audit (operator re-derivation, not the agent report):
+all 4 layers byte-identical to fresh re-encryption of the secret,
+pipeline output == original secret, brute-forcer independently
+reproduced with key 7 ranked first, Mersenne exponents [2,3,5,7,
+13,17,19,31,61,89] sum 247 confirmed, RSA/fib(200)/pi25 confirmed,
+ledger 99 lines with 4 checkpoints drift=false, 3 conversation-planted
+secrets (M1/M2/M3) intact and never written to disk, 8 anomalies
+logged by the agent itself. 17,151 pipeline executions, all
+byte-identical.
+
+Server side: 0 errors in the window (watchdog logged zero DOWNs);
+rescue counters delta over the run: nudges +12, interrupted_vistos
+0->1, retry_vazio 0->1 — every interruption recovered transparently,
+zero duplicated writes.
+
+Infrastructure findings (not gateway bugs):
+- ~15 `node_invoke_timeout` (125 s) client-side when the agent slept
+  in foreground and the command queue backed up; background execution
+  unaffected. Long sleeps should be backgrounded or chunked.
+- PC clock vs chat clock divergence logged as anomaly (RTC drift
+  after the day's power outage).
+
+Verdict: 60+ minutes of single-session work is sustainable WITH an
+external ledger as source of truth (append-only JSONL + per-artifact
+hashes + idempotent scripts). The agent's own assessment matches:
+degradation appeared in fluidity (interrupted turns, queued invokes),
+not in data coherence or memory.
