@@ -503,6 +503,140 @@ def test_continue_turn_entrega_dois_invokes_paralelos():
     asyncio.run(go())
 
 
+# ---------------------------------------------------------------------
+# Sessao zumbi (maratona 2, 16/12): invokes client.invoke chegando SEM
+# nenhum waiter depois do fim do turno do cliente — o reader descartava
+# (21 drops em ~53min; cada drop = backend esperando node_invoke_timeout
+# 125s sem pista; o ciclo expiry->purge->flatten quebrava a continuacao,
+# 5x "continuacao inviavel"). Agora: _orphan_capture enfileira (bounded,
+# dedup por invoke_id) e o continue_turn seguinte drena: frescos viram
+# invokes da continuacao (tool_call do agente -> resultado -> backend
+# continua); velhos (> ORPHAN_TTL_S) sao liberados com result_unknown.
+
+def test_orphan_capture_enfileira_com_dedup():
+    c = _fake_client_chat()
+    c._orphan_capture(7, _chunk(7, _invoke_line("i1", "read")).body)
+    c._orphan_capture(7, _chunk(7, _invoke_line("i1", "read")).body)  # reenvio
+    c._orphan_capture(7, _chunk(7, _invoke_line("i2", "shell")).body)
+    assert len(c._orphan_invokes) == 2
+    ids = [ev["payload"]["invoke_id"] for _, ev in c._orphan_invokes]
+    assert ids == ["i1", "i2"]  # ordem de chegada preservada
+
+
+def test_orphan_capture_descarta_sem_invoke_id():
+    c = _fake_client_chat()
+    linha = json.dumps({"type": "event", "event": "client.invoke",
+                        "payload": {"command_id": "read"}})
+    c._orphan_capture(7, _chunk(7, linha).body)
+    assert len(c._orphan_invokes) == 0
+
+
+def test_orphan_fila_bounded_fifo():
+    c = _fake_client_chat()
+    for n in range(10):
+        c._orphan_capture(7, _chunk(7, _invoke_line(f"i{n}", "read")).body)
+    assert len(c._orphan_invokes) == c.ORPHAN_QUEUE_MAX
+    # os MAIS NOVOS sobram (o mais velho saiu da frente)
+    ids = [ev["payload"]["invoke_id"] for _, ev in c._orphan_invokes]
+    assert ids == [f"i{n}" for n in range(10 - c.ORPHAN_QUEUE_MAX, 10)]
+
+
+def test_drain_orphans_fresh_vira_evento_stale_recebe_result_unknown():
+    async def go():
+        c = _fake_client_chat()
+        released = []
+
+        async def fake_invoke(inv_id, payload):
+            released.append((inv_id, payload))
+
+        c.invoke_result = fake_invoke
+        c._orphan_capture(7, _chunk(7, _invoke_line("velho", "read")).body)
+        c._orphan_capture(7, _chunk(7, _invoke_line("fresco", "shell")).body)
+        # envelhece o 1o alem do TTL
+        ts, ev = c._orphan_invokes[0]
+        c._orphan_invokes[0] = (ts - (c.ORPHAN_TTL_S + 5.0), ev)
+        fresh = await c._drain_orphans("sid-a")
+        assert [e["payload"]["invoke_id"] for e in fresh] == ["fresco"]
+        assert fresh[0]["payload"]["session_id"] == "sid-a"  # anotado
+        # stale liberado em background task — espera o _bg_tasks drenar
+        for _ in range(40):
+            if released:
+                break
+            await asyncio.sleep(0.01)
+        assert released == [("velho", None)]  # ok=False -> result_unknown
+        assert len(c._orphan_invokes) == 0  # fila drenada
+    asyncio.run(go())
+
+
+def test_drain_orphans_vazia_custo_zero():
+    async def go():
+        c = _fake_client_chat()
+        assert await c._drain_orphans("sid-a") == []
+    asyncio.run(go())
+
+
+def test_continue_turn_drena_orphans_antes_dos_resultados():
+    # o invoke orfao entra como PRIMEIRO evento da continuacao; o
+    # resultado original (invoke_results) sai mesmo assim; o backend
+    # para de esperar 125s sem pista
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        sent = []
+
+        async def fake_invoke(inv_id, payload):
+            sent.append(inv_id)
+
+        c.invoke_result = fake_invoke
+        c._orphan_capture(7, _chunk(7, _invoke_line("orf1", "list_dir")).body)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn(
+                    "sid-a", [("i-orig", {"value": 1})]):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        await _await_waiter(holder)
+        await asyncio.wait_for(task, timeout=5)
+        # 1o evento = o orfao, anotado com a sessao da continuacao
+        assert got[0]["event"] == "client.invoke"
+        assert got[0]["payload"]["invoke_id"] == "orf1"
+        assert got[0]["payload"]["session_id"] == "sid-a"
+        # o resultado original foi entregue ao backend
+        assert sent == ["i-orig"]
+        # grace ja ativa (outcome=invoke): sem mais nada nasce da fila
+        assert len(got) == 1
+    asyncio.run(go())
+
+
+def test_continue_turn_sem_orphans_fluxo_original_inalterado():
+    # regressao: fila vazia = comportamento identico ao de antes
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        sent = []
+
+        async def fake_invoke(inv_id, payload):
+            sent.append(inv_id)
+
+        c.invoke_result = fake_invoke
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn(
+                    "sid-a", [("i1", {"value": 1})]):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _invoke_line("i2", "read")))
+        await asyncio.wait_for(task, timeout=5)
+        assert [e["payload"]["invoke_id"] for e in got] == ["i2"]
+        assert sent == ["i1"]
+    asyncio.run(go())
+
+
 def test_chat_reset_durante_grace_nao_reenvia_turno():
     # review 15/12 achado 2: reset/disconnected na grace sobrescrevia
     # outcome="invoke" -> _cancel_chat + reconexao + REENVIO do prompt

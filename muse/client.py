@@ -12,6 +12,7 @@ import os
 import threading
 import time
 import uuid
+from collections import deque
 from urllib.parse import urlencode
 
 import requests
@@ -231,6 +232,18 @@ class MuseClient:
     # (dogfood muse 14/12: paralelo read+shell, um dos dois sumia).
     INVOKE_GRACE_S = 0.6
 
+    # Invokes client.invoke que chegam SEM NENHUM waiter (fora de turno:
+    # o backend segue trabalhando depois do message_done/fim do turno do
+    # cliente — "sessao zumbi" da maratona 2: 21 invokes dropados em
+    # ~53min; cada drop deixava o backend esperando node_invoke_timeout
+    # (125s) sem pista e o ciclo expiry->purge->flatten quebrava a
+    # continuacao — 5x "continuacao inviavel"). Nao descartam mais: fila
+    # bounded por conexao, drenada no continue_turn seguinte; velhos
+    # (> TTL) sao liberados com invoke-result result_unknown (o backend
+    # solta a espera sem induzir retry cego de escrita).
+    ORPHAN_TTL_S = 30.0
+    ORPHAN_QUEUE_MAX = 8
+
     def __init__(self, cookies_file: str, vm_id: str | None = None,
                  origin: str = BASE, shared: dict | None = None):
         self._cookies_file = cookies_file
@@ -262,6 +275,11 @@ class MuseClient:
         self._global_sub_stream: int | None = None
         self._primary_session_id: str | None = None
         self._routed_invokes: dict[str, None] = {}
+        # invokes orfaos (chegaram sem nenhum waiter — fora de turno):
+        # fila bounded por conexao + NDJSON parcial por stream + dedup
+        self._orphan_invokes: deque = deque()
+        self._orphan_leftovers: dict = {}
+        self._orphan_seen: dict[str, float] = {}
         self._gen = 0
         self._global_subscribed = False
         self._known_sessions: set[str] = set()
@@ -578,12 +596,9 @@ class MuseClient:
                             and b'"client.invoke"' in resp.body):
                         # invoke chegou sem nenhum waiter casando: fora da
                         # janela de grace (multi-invoke atrasado) ou
-                        # generator ja fechado — o backend esperaria o
-                        # resultado ate o node_invoke_timeout sem pista
-                        print(f"[{_now()}] [reader.diag] client.invoke "
-                              f"SEM WAITER (dropped!) "
-                              f"waiters={len(self._waiters)} "
-                              f"stream={resp.stream_id}", flush=True)
+                        # generator ja fechado. NAO descarta mais: enfileira
+                        # pra o continue_turn seguinte drenar e responder.
+                        self._orphan_capture(resp.stream_id, resp.body)
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
@@ -597,6 +612,95 @@ class MuseClient:
                 await self._disconnect(gen=gen)
             except Exception:
                 pass
+
+    def _orphan_capture(self, stream_id: int, body: bytes) -> None:
+        """client.invoke sem nenhum waiter (fora de turno): enfileira.
+
+        Roda na thread do _reader_loop. Parse NDJSON com leftovers
+        proprios por stream — so alimentados quando o chunk casou no
+        branch SEM WAITER (chunk com waiter que termine no meio de uma
+        linha de invoke e edge case aceito: o invoke completo chega no
+        chunk seguinte e a linha inteira parseia la). Dedup por
+        invoke_id (o backend reenvia invoke pendente); fila bounded
+        (ORPHAN_QUEUE_MAX, FIFO — o mais novo vale mais que o mais
+        velho) e TTL no drain.
+        """
+        for line in _ndjson_lines(self._orphan_leftovers, stream_id, body):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("type") != "event" or ev.get("event") != "client.invoke":
+                continue
+            p = ev.get("payload") or {}
+            iid = str(p.get("invoke_id") or "")
+            if not iid:
+                # sem id nao ha como responder nem dedupar; registrar no
+                # log so pra nao sumir do forense
+                print(f"[{_now()}] [reader.diag] client.invoke SEM WAITER "
+                      f"sem invoke_id (descartado) cmd={p.get('command_id')} "
+                      f"stream={stream_id}", flush=True)
+                continue
+            now = time.monotonic()
+            if iid in self._orphan_seen:
+                continue  # reenvio de invoke ja enfileirado/liberado
+            self._orphan_seen[iid] = now
+            while len(self._orphan_seen) > 100:
+                self._orphan_seen.pop(next(iter(self._orphan_seen)))
+            self._orphan_invokes.append((now, ev))
+            while len(self._orphan_invokes) > self.ORPHAN_QUEUE_MAX:
+                self._orphan_invokes.popleft()
+            print(f"[{_now()}] [reader.diag] client.invoke SEM WAITER -> "
+                  f"enfileirado (orphan) invoke={iid[:8]} "
+                  f"cmd={p.get('command_id')} "
+                  f"fila={len(self._orphan_invokes)} "
+                  f"waiters={len(self._waiters)} "
+                  f"stream={stream_id}", flush=True)
+
+    async def _drain_orphans(self, session_id: str) -> list:
+        """Drena a fila de orfaos no inicio de uma continuacao.
+
+        Frescos (age <= ORPHAN_TTL_S): viram eventos client.invoke da
+        continuacao (o gateway encaminha como tool_calls do agente, que
+        responde na rodada seguinte — o ciclo de continuacao sobrevive).
+        Velhos: invoke-result result_unknown em background — o backend
+        solta a espera de 125s sem pista; ok=False/result_unknown e
+        latente de proposito (nao induz retry cego de escrita).
+        """
+        if not self._orphan_invokes:
+            return []
+        now = time.monotonic()
+        fresh, stale = [], []
+        while self._orphan_invokes:
+            ts, ev = self._orphan_invokes.popleft()
+            (fresh if now - ts <= self.ORPHAN_TTL_S else stale).append(ev)
+        if stale:
+            async def _release():
+                for ev in stale:
+                    iid = str((ev.get("payload") or {}).get("invoke_id") or "")
+                    if not iid:
+                        continue
+                    try:
+                        await self.invoke_result(iid, None)
+                    except Exception as e:
+                        print(f"[{_now()}] [client.orphan] release "
+                              f"{iid[:8]} falhou: {e!r}", flush=True)
+
+            t = asyncio.ensure_future(_release())
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
+        for ev in fresh:
+            (ev.setdefault("payload", {})).setdefault("session_id",
+                                                      session_id)
+        if fresh or stale:
+            print(f"[{_now()}] [client.orphan] drenados p/ continuacao "
+                  f"session={session_id[:8]}: fresh={len(fresh)} "
+                  f"stale_liberados={len(stale)}", flush=True)
+        return fresh
+
 
     async def _heartbeat_loop(self) -> None:
         fails = 0
@@ -1153,6 +1257,15 @@ class MuseClient:
             seen: set = set()
             leftovers: dict[int, bytes] = {}
             try:
+                # invokes orfaos da janela entre-turnos (chegaram SEM
+                # WAITER no reader) entram ANTES dos invoke-results: o
+                # consumidor os ve como invokes da continuacao (vira
+                # tool_call do agente -> resposta -> continue_turn com
+                # os resultados), e o backend para de esperar 125s sem
+                # pista. Velhos sao liberados com result_unknown.
+                for ev in await self._drain_orphans(session_id):
+                    outcome = "invoke"
+                    yield ev
                 async def _one(inv_id, payload):
                     try:
                         await self.invoke_result(inv_id, payload)
