@@ -243,6 +243,39 @@ export ANTHROPIC_API_KEY=$(cat gateway-api-key.txt)
 claude
 ```
 
+Codex (Responses API — `/v1/responses`, stream + tools incl.
+`apply_patch`):
+
+```toml
+# ~/.codex/muse.config.toml
+model_provider = "muse"
+model = "muse"
+model_context_window = 128000
+model_max_output_tokens = 16384
+```
+
+```toml
+# ~/.codex/config.toml
+[model_providers.muse]
+name = "muse"
+base_url = "http://127.0.0.1:18081/v1"
+wire_api = "responses"
+env_key = "MUSE_GATEWAY_API_KEY"
+```
+
+```bash
+export MUSE_GATEWAY_API_KEY=$(cat gateway-api-key.txt)
+codex --profile muse
+```
+
+O `user` que voce manda (ou `prompt_cache_key`) semeia a chave da
+conversa; sem nenhum identificador cada request roda stateless (seguro
+— o Codex reenvia o history completo a cada turno). Limitacoes
+conhecidas do protocolo Responses estao na secao 8 da spec do bridge:
+toolset congelado durante a continuation de tool result,
+`parallel_tool_calls: false` e `tool_choice: "none"` nao honrados, e
+schemas de funcao achatados pelo backend.
+
 ## Configuracao
 
 | Flag / Env | Default | Descricao |
