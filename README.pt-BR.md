@@ -26,6 +26,7 @@ Idioma: [English](README.md) | **Português (BR)**
 | Isolamento de sessões | Cada conversa ganha sua sessão Muse e conexão dedicada (validado com subagents paralelos, zero cross-bleed) |
 | Confiabilidade de turno | Injeção de disciplina de agente + turnos de recuperação automáticos quando o modelo encerra o turno num preâmbulo em vez da resposta |
 | Visão | Imagens nas mensagens viram items multimodais nativos; o modelo enxerga de verdade |
+| Geração de mídia | Imagens/vídeos gerados chegam como markdown com URL proxyada do gateway (`GET /media/<token>` — o host da VM só resolve dentro do túnel Noise); fetch lazy + cache em disco content-addressed, e `POST /v1/images/generations` (Images API da OpenAI) |
 | Dashboard ao vivo | `GET /live` (HTML, refresh 1s) — veja o que o modelo está fazendo agora: fase, TTFT, chunks, tool calls, eventos crus do daemon |
 | Pré-aquecimento | Conexões standby **com sessões vazias pré-materializadas** ficam quentes em background; as conversas que chegam herdam as duas — sem handshake TLS + Noise, sem round-trips de `open_session` |
 | Segurança local | Bind em loopback, API key obrigatória, sem CORS, allowlist de Host |
@@ -87,7 +88,10 @@ http://127.0.0.1:18081
   POST /v1/chat/completions   (OpenAI, stream + JSON, tool_calls nativos)
   POST /v1/messages           (Anthropic, stream + JSON, tool_use nativos)
   POST /v1/messages/count_tokens
+  POST /v1/images/generations (Images API da OpenAI)
   GET  /v1/models | GET /healthz (inclui estatisticas do pool)
+  GET  /media/<token>         (bytes do anexo gerado, sem API key —
+                               o token de 144 bits E a autorizacao)
 ```
 
 ## Inicio rapido
@@ -408,6 +412,41 @@ Anthropic (`image` block base64); as imagens da ultima mensagem user viram
 items nativos, as antigas viram placeholders no historico achatado (a sessao
 Muse ja lembra delas). URLs remotas sao baixadas no server; imagens inline
 tem limite de ~10 MB.
+
+## Geracao de midia (imagem e video)
+
+Quando o modelo gera uma imagem ou video, o daemon emite um
+`delta.presentation` apontando pro host de media da VM
+(`<vm-id>.metaaivm.com`) — host que so resolve **dentro** do tunel Noise,
+entao a URL crua do evento nao serve pro cliente da API. O gateway
+reescreve pra URL do proxy e entrega o anexo no conteudo do chat como
+markdown:
+
+```text
+![uma biblioteca antiga](http://127.0.0.1:18081/media/<token>)
+```
+
+O token e uma capability de 144 bits (rota sem API key — renderers de
+imagem nao mandam header de auth; a allowlist de Host continua valendo).
+No primeiro `GET /media/<token>` o gateway puxa os bytes pelo tunel (por
+qualquer conexao do pool — o anexo NAO e privado da conexao que gerou, e
+fica baixavel por minutos), cacheia em disco content-addressed e serve com
+`Cache-Control: immutable`. O request de chat em si nunca espera o
+download.
+
+- `MUSE_MEDIA_PROXY=0` — entrega a URL original da VM (debug)
+- `MUSE_MEDIA_CACHE_DIR` — onde fica o cache (default
+  `%LOCALAPPDATA%\muse-gateway\media`)
+- `MUSE_MEDIA_TTL_S` — retencao do mapa/cache (default 30 dias, podado no
+  boot)
+- `MUSE_MEDIA_PUBLIC_BASE` — sobrescreve a base da URL embutida no markdown
+
+`POST /v1/images/generations` (Images API da OpenAI) encapsula um turno de
+chat inteiro: `prompt`, `n` (geracoes sequenciais, max 10),
+`response_format` `url` (default) ou `b64_json`. `size` e aceito e
+ignorado — o modelo escolhe a resolucao. Se o `delta.presentation` se
+perder, o `resources[]` do `message_done` final e usado como fonte
+fallback da mesma URL (dedup por URL — as duas fontes nunca duplicam).
 
 ## Seguranca
 
