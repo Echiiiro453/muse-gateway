@@ -31,11 +31,16 @@ class FakeReq:
 @pytest.fixture(autouse=True)
 def _reset_protocol_stats():
     before = dict(metrics.PROTOCOL_STATS)
+    wd_before = dict(metrics.WATCHDOG)
     metrics.PROTOCOL_STATS.update({"total": 0, "eventos": {},
                                    "desconhecidos": {},
                                    "ultimo_desconhecido": None})
+    metrics.WATCHDOG.update({"probes": 0, "falhas_consecutivas": 0,
+                             "alertas": 0, "ultimo_ok_ts": None,
+                             "ultimo_erro": None})
     yield
     metrics.PROTOCOL_STATS.update(before)
+    metrics.WATCHDOG.update(wd_before)
 
 
 def test_note_event_conhecidos_e_desconhecidos():
@@ -92,11 +97,14 @@ def test_history_rotaciona(tmp_path):
     for i in range(30):
         hist.append({"ev": "snapshot", "i": i,
                      "padding": "x" * 40})
-    assert not (tmp_path / "m.jsonl.old").exists() or True
-    # arquivo corrente sempre abaixo do teto depois da rotacao
+    # rotacao real: .old existe; corrente abaixo do teto
+    assert (tmp_path / "m.jsonl.old").exists()
     assert (tmp_path / "m.jsonl").stat().st_size <= 300 + 200
-    # tudo lavel via tail (parte velha ficou no .old)
-    assert len(hist.tail(1000)) >= 1
+    # mem tem TUDO (mesmo o que foi pro .old no disco)
+    assert len(hist.tail(1000)) == 30
+    # fallback a disco (nova instancia, mem vazia): so o corrente
+    hist2 = metrics.MetricsHistory(tmp_path / "m.jsonl")
+    assert 0 < len(hist2.tail(1000)) < 30
 
 
 def test_history_linha_corrompida_pulada(tmp_path):
@@ -199,7 +207,7 @@ def test_watchdog_probe_devolvendo_falso_conta_como_falha():
     antes = metrics.WATCHDOG["alertas"]
     asyncio.run(go())
     assert metrics.WATCHDOG["ultimo_erro"] == "probe devolveu falso"
-    assert metrics.WATCHDOG["alertas"] >= antes
+    assert metrics.WATCHDOG["alertas"] > antes  # alertou de verdade
 
 
 # ---------- integracao server ----------
@@ -350,6 +358,8 @@ def test_metrics_endpoint_tail_e_agregados(monkeypatch):
     agora = time.time()
 
     class HistFake:
+        mem_cheia = False
+
         def tail(self, n):
             return [
                 {"ev": "turn", "ts": agora - 60, "dur_ms": 1000, "ok": True,
@@ -366,13 +376,16 @@ def test_metrics_endpoint_tail_e_agregados(monkeypatch):
     assert out["tail"] == 4
     assert out["agregados"]["5min"]["turnos"] == 2
     assert out["agregados"]["5min"]["erros"] == 1
-    assert out["agregados"]["5min"]["dur_ms_mediana"] == 3000
+    # statistics.median: lista par = media dos 2 centrais (1000+3000)/2
+    assert out["agregados"]["5min"]["dur_ms_mediana"] == 2000
     assert out["agregados"]["1h"]["turnos"] == 3
     assert out["agregados"]["1h"]["ttft_ms_mediana"] == 400
 
 
 def test_metrics_endpoint_tail_cap_e_lixo(monkeypatch):
     class HistFake:
+        mem_cheia = False
+
         def tail(self, n):
             assert n <= 500  # cap de payload
             return []
@@ -381,3 +394,158 @@ def test_metrics_endpoint_tail_cap_e_lixo(monkeypatch):
     out = asyncio.run(server.metrics_endpoint(tail="abc"))
     assert out["tail"] == 0
     asyncio.run(server.metrics_endpoint(tail=99999))
+
+
+# ---------- r-obs (fixes da review dupla da fase 3) ----------
+
+def test_metrics_turn_agrega_todos_os_segmentos(monkeypatch):
+    # muse M1 (r-obs): turno com tool/nudge gera 2+ recs com o MESMO
+    # turn_id — ttft do PRIMEIRO segmento, chunks/chars SOMADOS
+    regs = []
+
+    class HistFake:
+        def append(self, rec):
+            regs.append(rec)
+            return True
+
+    monkeypatch.setitem(server.state, "metrics_history", HistFake())
+    tid = "fedcba0987654321"
+    rec_principal = {"turn_id": tid, "ttft_ms": 40000, "chunks": 50,
+                     "chars": 3000, "phase": "streaming",
+                     "started": time.time() - 40}
+    rec_nudge = {"turn_id": tid, "ttft_ms": 800, "chunks": 2,
+                 "chars": 30, "phase": "streaming",
+                 "started": time.time() - 1}
+    server.LIVE_TURNS.appendleft(rec_nudge)   # mais recente primeiro
+    server.LIVE_TURNS.appendleft(rec_principal)
+    try:
+        server._metrics_turn(tid, time.monotonic() - 45, True,
+                             "openai", "sid-aaaa", None)
+    finally:
+        server.LIVE_TURNS.remove(rec_nudge)
+        server.LIVE_TURNS.remove(rec_principal)
+    r = regs[0]
+    assert r["ttft_ms"] == 40000   # primeiro segmento, nao o do nudge
+    assert r["chunks"] == 52       # soma
+    assert r["chars"] == 3030      # soma
+
+
+def test_note_event_trunca_nome_gigante():
+    # muse M3 (r-obs): nome de 100k chars nao vira chave gigante
+    metrics.note_event("x" * 100_000)
+    desc = metrics.PROTOCOL_STATS["desconhecidos"]
+    assert list(desc) == ["x" * 64]
+    assert desc["x" * 64] == 1
+
+
+def test_note_event_cap_cheio_nao_congela():
+    # muse M3 (r-obs): 64 nomes preenchem o teto — o 65o NOVO entra
+    # (ejeta o menos contado) e continua detectavel
+    for i in range(64):
+        metrics.note_event(f"lixo{i}.ev")
+    assert len(metrics.PROTOCOL_STATS["desconhecidos"]) == 64
+    metrics.note_event("diferente.novo")  # visto 1x, sera ejetado
+    metrics.note_event("diferente.novo")  # agora tem contagem 2
+    for _ in range(64):
+        metrics.note_event(f"outro{i}.ev")
+    desc = metrics.PROTOCOL_STATS["desconhecidos"]
+    assert len(desc) <= 64
+    # nomes com contagem alta sobrevivem; "lixo0" (1x) pode ter saido
+    # mas "diferente.novo" (2x) esta
+    assert desc.get("diferente.novo") == 2
+
+
+def test_protocol_summary_devolve_copias():
+    metrics.note_event("evento.livianinho")
+    resumo = metrics.protocol_summary()
+    resumo["desconhecidos"]["evento.livianinho"] = 999
+    resumo["ultimo_desconhecido"]["event"] = "MUTADO"
+    assert metrics.PROTOCOL_STATS["desconhecidos"][
+        "evento.livianinho"] == 1
+    assert metrics.PROTOCOL_STATS["ultimo_desconhecido"][
+        "event"] == "evento.livianinho"
+
+
+def test_watchdog_probe_timeout_nao_pendura(monkeypatch):
+    # muse M4 (r-obs): probe preso > timeout = falha contada, loop vivo
+    async def probe_presa():
+        await asyncio.sleep(10)
+        return True
+
+    async def go():
+        tarefa = asyncio.create_task(metrics.watchdog_loop(
+            probe_presa, None, None, interval=0.01, max_fails=1))
+        # timeout injetado via env: 0.05s
+        await asyncio.sleep(0.3)
+        tarefa.cancel()
+        try:
+            await tarefa
+        except asyncio.CancelledError:
+            pass
+
+    monkeypatch.setenv("MUSE_WATCHDOG_TIMEOUT_S", "0.05")
+    asyncio.run(go())
+    assert metrics.WATCHDOG["probes"] >= 2
+    assert metrics.WATCHDOG["falhas_consecutivas"] >= 1
+    assert "TimeoutError" in (metrics.WATCHDOG["ultimo_erro"] or "") \
+        or metrics.WATCHDOG["alertas"] >= 1
+
+
+def test_watchdog_probe_pool_busy_nao_e_doenca(monkeypatch):
+    # muse M4 (r-obs): saturacao por turnos legitimos = ok
+    from server import PoolBusyError
+
+    class PoolFake:
+        def acquire(self, key):
+            return self
+
+        async def __aenter__(self):
+            raise PoolBusyError("saturado")
+
+        async def __aexit__(self, *a):
+            return False
+
+    monkeypatch.setitem(server.state, "pool", PoolFake())
+    assert asyncio.run(server._watchdog_probe()) is True
+
+
+def test_history_mem_evita_leitura_de_disco(tmp_path, monkeypatch):
+    # muse M2 (r-obs): tail com mem populada NAO abre o arquivo
+    hist = metrics.MetricsHistory(tmp_path / "m.jsonl")
+    hist.append({"ev": "turn", "i": 1})
+    hist.append({"ev": "turn", "i": 2})
+
+    def abre_proibido(*a, **k):
+        raise AssertionError("tail com mem nao devia ler disco")
+
+    monkeypatch.setattr(Path, "open", abre_proibido)
+    assert [r["i"] for r in hist.tail(2)] == [1, 2]
+    monkeypatch.undo()
+    # nao-dict filtrado no fallback de disco
+    f = tmp_path / "d.jsonl"
+    f.write_text('{"ev": "turn"}\n"so-uma-string"\n[]\n', encoding="utf-8")
+    h2 = metrics.MetricsHistory(f)
+    assert len(h2.tail(10)) == 1
+
+
+def test_metrics_endpoint_truncado_flag(monkeypatch):
+    class HistCheio:
+        mem_cheia = True
+
+        def tail(self, n):
+            return [{"ev": "turn", "ts": time.time(), "dur_ms": 5,
+                     "ok": True}]
+
+    monkeypatch.setitem(server.state, "metrics_history", HistCheio())
+    out = asyncio.run(server.metrics_endpoint(tail=10))
+    assert out["truncado"] is True
+
+
+def test_env_seconds_rejeita_inf_nan(monkeypatch):
+    for lixo in ("inf", "-inf", "nan", "1e400"):
+        monkeypatch.setenv("MUSE_TEST_ENV", lixo)
+        assert server._env_seconds("MUSE_TEST_ENV", 7.0) == 7.0, lixo
+    monkeypatch.setenv("MUSE_TEST_ENV", "0")
+    assert server._env_seconds("MUSE_TEST_ENV", 7.0) == 0.0
+    monkeypatch.setenv("MUSE_TEST_ENV", "45.5")
+    assert server._env_seconds("MUSE_TEST_ENV", 7.0) == 45.5

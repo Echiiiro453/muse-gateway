@@ -465,29 +465,43 @@ fallback da mesma URL (dedup por URL — as duas fontes nunca duplicam).
 Metricas, deteccao de drift de protocolo e watchdogs sao best-effort: falhas
 de I/O ou registro nunca derrubam o turno nem o probe.
 
-**Diretorio de state:** os logs e arquivos de observabilidade ficam em
+**Diretorio de state:** `metrics_history.jsonl` (e `turns_journal.jsonl`)
+ficam ao lado do `server.py` por default — ou em `MUSE_STATE_DIR` se
+definida — e sao ignorados pelo git. O watchdog **externo** grava em
 `%LOCALAPPDATA%\muse-gateway` (junto do `gateway.log`).
 
-- **Historico rotativo (`metrics_history.jsonl`, rotaciona para `.old` em 5 MB):**
-  JSONL append-only com dois tipos de registro:
+- **Historico rotativo (`metrics_history.jsonl`, rotaciona para `.old` em
+  5 MB, duas geracoes em disco ~12 dias em idle):**
+  JSONL append-only com dois tipos de registro; os ultimos 1000 registros
+  ficam tambem em memoria, entao o `GET /metrics` nunca le o arquivo no
+  caminho quente:
   - `turn` — gravado no fim de cada turno: `dur_ms`, `ok`, `protocol`,
-    `session`, `pck`, `turn_id`, enriquecido em best-effort a partir do
-    `/live` com `ttft_ms`, `chunks`, `chars` e `phase` (duracao/outcome
-    continuam precisos mesmo se turnos paralelos tirarem o rec do `/live`).
+    `session`, `pck`, `turn_id`, agregado em best-effort a partir do
+    `/live` (`ttft_ms` do PRIMEIRO segmento do turno, `chunks`/`chars`
+    somados de todos — turnos com tool/nudge registram as metricas reais
+    do turno; duracao/outcome continuam precisos mesmo se turnos paralelos
+    tirarem os recs do `/live`).
   - `snapshot` — gravado a cada probe do watchdog: `probe_ok`, `probe_ms`,
     `erro` e `stats` contendo `pool`, `rescue`, `keepalive`, `media`,
     `protocol`, `watchdog`, `sessions` e `mapa_media`.
 - **Tripwire de drift de protocolo:** `PROTOCOL_STATS`/`note_event` conta todo
-  evento parseado pelo client (teto de 64 nomes). Eventos fora dos prefixos
-  conhecidos (`delta.`, `task.`, `client.`, `media.`, `presence.`,
-  `command.`, `session.`) vao para `desconhecidos`, expondo mudancas de
-  nomes no backend antes de virarem falha confusa.
+  evento parseado pelo client (teto de 64 nomes, nome truncado a 64 chars;
+  cap cheio ejeta o menos contado — evento NOVO sempre fica visivel).
+  Eventos fora dos prefixos conhecidos (`delta.`, `task.`, `client.`,
+  `media.`, `presence.`, `command.`, `session.`) vao para `desconhecidos`
+  (visivel no `/healthz` → `protocol`). Cobertura: nomes novos/desconhecidos
+  e deslocamentos de frequencia via `top_eventos` — rename DENTRO de um
+  prefixo conhecido aparece so pela lista de top.
 - **Novas chaves no `GET /healthz`:** inclui `media` (`fetches`, `falhas`,
-  `bytes`, `serves`, `serve_502`), `protocol` (`total`, `desconhecidos`,
-  `ultimo_desconhecido`, `top_eventos`) e `watchdog` (`probes`,
-  `falhas_consecutivas`, `alertas`, `ultimo_ok_ts`, `ultimo_erro`).
-- **Variaveis de ambiente:** `MUSE_WATCHDOG_S` (default `120`, `0` desliga)
-  e `MUSE_WATCHDOG_FAILS` (default `3`).
+  `bytes`, `serves`, `serve_404`, `serve_502`), `protocol` (`total`,
+  `desconhecidos`, `ultimo_desconhecido`, `top_eventos`) e `watchdog`
+  (`probes`, `falhas_consecutivas`, `alertas`, `ultimo_ok_ts`,
+  `ultimo_erro`).
+- **Variaveis de ambiente:** `MUSE_WATCHDOG_S` (default `120`, `0` desliga),
+  `MUSE_WATCHDOG_FAILS` (default `3`) e `MUSE_WATCHDOG_TIMEOUT_S`
+  (default `30`, `0` desliga — teto rigido por probe, pool congestionado
+  nao pendura o loop do watchdog). Pool ocupado com turnos legitimos
+  (`PoolBusyError`) nao conta como falha de probe.
 
 ### Watchdog interno vs. externo
 
@@ -516,8 +530,10 @@ Execucao manual: `python scripts\watchdog.py [--chat] [--verbose]`.
 ### `GET /metrics`
 
 Protegido pela API key. Devolve os ultimos `tail` registros (default `100`,
-cap `500`) do `metrics_history.jsonl` e agregados best-effort de `5min` e
-`1h` sobre os turnos retornados:
+cap `500`) — lidos da janela em memoria (o arquivo so na 1a leitura apos
+restart, via `to_thread`) — e agregados de `5min` e `1h` sobre os turnos
+retornados (`truncado: true` quando a janela em memoria esta cheia e
+registros mais antigos ficam fora do calculo):
 
 ```json
 {

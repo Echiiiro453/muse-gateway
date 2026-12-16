@@ -29,6 +29,7 @@ import math
 import os
 import re
 import secrets
+import statistics
 import sys
 import threading
 import time
@@ -174,7 +175,9 @@ LIVE_TURNS: deque = deque(maxlen=8)
 
 
 def _env_seconds(name: str, default: float) -> float:
-    """Segundos via env, 0 = desabilitado; invalido/negativo = default."""
+    """Segundos via env, 0 = desabilitado; invalido/negativo = default.
+    muse baixa (r-obs): inf/nan do env nao passa (MUSE_X=inf era
+    aceite como valor >= 0)."""
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
@@ -182,7 +185,7 @@ def _env_seconds(name: str, default: float) -> float:
         val = float(raw)
     except ValueError:
         return default
-    return val if val >= 0 else default
+    return val if (val >= 0 and math.isfinite(val)) else default
 
 
 class PoolBusyError(MuseError):
@@ -246,14 +249,21 @@ async def _keepalive_loop(interval: float | None = None) -> None:
 async def _watchdog_probe() -> bool:
     """Probe barato do watchdog interno: identity via pool (mesmo caminho
     do /healthz — respeita session auto/fixed). Sem geracao. Levantar
-    aqui e falha (metrics._probe_once captura)."""
+    aqui e falha (metrics._probe_once captura). muse M4 (r-obs): pool
+    SATURADO por turnos legitimos (PoolBusy) nao e doenca da sessao —
+    conta como ok (senao uso intenso gera alerta falso)."""
     pool: ConnPool = state["pool"]
     cfg = state.get("session", "auto")
     key = "__fixed__" if cfg != "auto" else "__control__"
-    async with pool.acquire(key) as entry:
-        status, _body = await entry.client.request("GET", "/identity",
-                                                   timeout=15)
-        return status == 200
+    try:
+        async with pool.acquire(key) as entry:
+            status, _body = await entry.client.request("GET", "/identity",
+                                                       timeout=15)
+            return status == 200
+    except PoolBusyError:
+        return True  # ocupado com turnos: sessao saudavel
+    except asyncio.CancelledError:
+        raise
 
 
 def _watchdog_snapshot() -> dict:
@@ -2463,10 +2473,11 @@ _MEDIA_LOCK_REFS: dict[str, int] = {}  # sha -> refs ativos do lock
 # Observabilidade (fase 3): contadores do proxy de media — /healthz
 # ("media") e snapshots do watchdog. fetches = tentativas; falhas =
 # path invalido/sem pool/erro/parcial/status!=200; bytes = soma dos
-# downloads completos; serves/serve_502 = respostas do endpoint
-# /media/<token>.
+# downloads completos; serves/serve_404/serve_502 = respostas do
+# endpoint /media/<token> (gemini M1: 404 desconhecido/expirado e
+# SEPARADO de 502 fetch falho na VM — nao mascara falha real).
 _MEDIA_STATS = {"fetches": 0, "falhas": 0, "bytes": 0, "serves": 0,
-                "serve_502": 0}
+                "serve_404": 0, "serve_502": 0}
 
 
 def _media_lock(sha: str) -> asyncio.Lock:
@@ -3478,17 +3489,28 @@ def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
                   session, pck) -> None:
     """Registro de fim de turno no historico de metricas (fase 3).
 
-    Enriquecido (best-effort) com ttft/chunks/chars/phase do rec do
-    /live amarrado por turn_id — se turnos paralelos evictarem o rec
-    do deque (maxlen 8), os campos ficam None e a duracao/outcome
-    (medidos AQUI, nao no rec) seguem precisos. Falha nunca derruba.
+    muse M1 (r-obs): um turno com tool/nudge gera VARIOS recs do /live
+    com o MESMO turn_id (um por segmento de chat_events) — pegar o mais
+    recente gravava ttft/chunks/chars do SEGMENTO FINAL (ttft otimista
+    nos turnos longos). Agrega: ttft do segmento mais antigo (primeiro
+    output do turno), chunks/chars SOMADOS. turnos paralelos que
+    evictam os recs degradam pra None sem perder duracao/outcome
+    (medidos AQUI). Falha nunca derruba.
     """
     try:
         hist = state.get("metrics_history")
         if hist is None:
             return
-        rec = next((t for t in LIVE_TURNS if t.get("turn_id") == turn_id),
-                   None)
+        recs = [t for t in LIVE_TURNS if t.get("turn_id") == turn_id]
+        ttft = next((r.get("ttft_ms") for r in sorted(
+            recs, key=lambda r: r.get("started") or 0)
+            if isinstance(r.get("ttft_ms"), (int, float))), None)
+        chunks = sum(r.get("chunks") for r in recs
+                     if isinstance(r.get("chunks"), (int, float)))
+        chars = sum(r.get("chars") for r in recs
+                    if isinstance(r.get("chars"), (int, float)))
+        phase = next((r.get("phase") for r in recs if r.get("phase")),
+                     None)
         hist.append({
             "ev": "turn", "ts": time.time(),
             "dur_ms": round((time.monotonic() - t0) * 1000),
@@ -3496,10 +3518,8 @@ def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
             "session": (session or "?")[:8],
             "pck": (str(pck)[:64] if pck else None),
             "turn_id": turn_id,
-            "ttft_ms": rec.get("ttft_ms") if rec else None,
-            "chunks": rec.get("chunks") if rec else None,
-            "chars": rec.get("chars") if rec else None,
-            "phase": rec.get("phase") if rec else None,
+            "ttft_ms": ttft, "chunks": chunks or None,
+            "chars": chars or None, "phase": phase,
         })
     except Exception as e:
         print(f"[metrics] falha no registro de turno: {e!r}", flush=True)
@@ -3622,7 +3642,7 @@ async def media_proxy(token: str):
     info = _media_map().get(token)
     if not isinstance(info, dict) or \
             not isinstance(info.get("url"), str) or not info["url"]:
-        _MEDIA_STATS["serve_502"] += 1
+        _MEDIA_STATS["serve_404"] += 1  # gemini M1: 404 != 502
         return _oa_err(404, "media desconhecida ou expirada",
                        "invalid_request_error")
     # muse M7: token nao expirava enquanto o processo vivesse (cleanup
@@ -3633,7 +3653,7 @@ async def media_proxy(token: str):
     except (TypeError, ValueError):
         age = float("inf")
     if ttl_s > 0 and age > ttl_s:
-        _MEDIA_STATS["serve_502"] += 1
+        _MEDIA_STATS["serve_404"] += 1  # expirado = 404, nao fetch falho
         return _oa_err(404, "media desconhecida ou expirada",
                        "invalid_request_error")
     mime = _media_mime_clean(info.get("mime"))
@@ -4331,17 +4351,21 @@ async def metrics_endpoint(tail: int = 100):
     metrics_history.jsonl (turn/snapshot/watchdog_alerta) + agregados
     de 5min/1h sobre os turnos. Protegido pelo GatewayGuard (API key).
 
-    tail limitado a 500 (payload cap); agregados sao best-effort sobre
-    o TAIL lido (janela real = quanto houver no arquivo, cap 5MB)."""
+    tail limitado a 500 (payload cap). muse M2 (r-obs): tail le da
+    memoria O(1) (fallback a disco via to_thread); agregados calculados
+    com statistics.median (lista par = media dos 2 centrais) e
+    "truncado": true quando a janela em memoria esta saturada (registros
+    mais antigos fora do calculo)."""
     hist = state.get("metrics_history")
     if hist is None:
         return {"error": "historico nao inicializado"}
     try:
-        tail = int(tail)
+        tail = int(tail)  # chamada direta (HTTP valida antes com 422)
     except (TypeError, ValueError):
         tail = 100
     tail = max(1, min(tail, 500))
-    recs = hist.tail(tail)
+    recs = await asyncio.to_thread(hist.tail, tail)
+    truncado = hist.mem_cheia
     now = time.time()
 
     def _agg(window_s: float) -> dict:
@@ -4354,13 +4378,13 @@ async def metrics_endpoint(tail: int = 100):
                                                        (int, float))]
         return {"turnos": len(rs),
                 "erros": sum(1 for r in rs if not r.get("ok")),
-                "dur_ms_mediana": (sorted(durs)[len(durs) // 2]
-                                   if durs else None),
+                "dur_ms_mediana": (statistics.median(durs) if durs
+                                   else None),
                 "dur_ms_max": max(durs) if durs else None,
-                "ttft_ms_mediana": (sorted(ttfts)[len(ttfts) // 2]
-                                    if ttfts else None)}
+                "ttft_ms_mediana": (statistics.median(ttfts) if ttfts
+                                    else None)}
 
-    return {"now": now, "tail": len(recs),
+    return {"now": now, "tail": len(recs), "truncado": truncado,
             "agregados": {"5min": _agg(300), "1h": _agg(3600)},
             "registros": recs}
 

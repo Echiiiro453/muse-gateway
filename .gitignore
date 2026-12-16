@@ -34,3 +34,4 @@ media_map.json*
 
 # ambiente
 .env*
+metrics_history.jsonl*

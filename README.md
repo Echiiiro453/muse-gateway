@@ -461,29 +461,42 @@ the same URL (deduplicated by URL, so both sources never double-deliver).
 Metrics, protocol-drift detection and watchdogs are best-effort: I/O or
 recording failures never break a chat turn or probe.
 
-**State directory:** runtime logs and observability files live in
+**State directory:** `metrics_history.jsonl` (and `turns_journal.jsonl`)
+live next to `server.py` by default — or in `MUSE_STATE_DIR` if set — and
+are git-ignored. The **external** watchdog writes to
 `%LOCALAPPDATA%\muse-gateway` (alongside `gateway.log`).
 
-- **Rotating history (`metrics_history.jsonl`, rotates to `.old` at 5 MB):**
-  append-only JSONL with two record types:
+- **Rotating history (`metrics_history.jsonl`, rotates to `.old` at 5 MB,
+  two generations on disk ≈ ~12 days in idle):**
+  append-only JSONL with two record types; the last 1000 records are also
+  kept in memory so `GET /metrics` never reads the file in the hot path:
   - `turn` — recorded at the end of every turn: `dur_ms`, `ok`, `protocol`,
-    `session`, `pck`, `turn_id`, enriched best-effort from `/live` with
-    `ttft_ms`, `chunks`, `chars` and `phase` (duration/outcome stay accurate
-    even if parallel turns evict the `/live` entry).
+    `session`, `pck`, `turn_id`, aggregated best-effort from `/live`
+    (`ttft_ms` from the turn's FIRST segment, `chunks`/`chars` summed over
+    all segments — tool-call/nudge turns record the real turn metrics;
+    duration/outcome stay accurate even if parallel turns evict `/live`).
   - `snapshot` — recorded on each watchdog probe: `probe_ok`, `probe_ms`,
     `erro` and `stats` containing `pool`, `rescue`, `keepalive`, `media`,
     `protocol`, `watchdog`, `sessions` and `mapa_media`.
 - **Protocol drift tripwire:** `PROTOCOL_STATS`/`note_event` counts every
-  event parsed by the client (capped at 64 event names). Events outside the
-  known prefixes (`delta.`, `task.`, `client.`, `media.`, `presence.`,
-  `command.`, `session.`) go into `desconhecidos`, surfacing backend event
-  renames before they turn into confusing failures.
+  event parsed by the client (capped at 64 event names, names truncated to
+  64 chars; when the cap is full the least-counted name is evicted so new
+  events always become visible). Events outside the known prefixes
+  (`delta.`, `task.`, `client.`, `media.`, `presence.`, `command.`,
+  `session.`) go into `desconhecidos` (visible in `/healthz` →
+  `protocol`). Coverage: NEW/unknown event names and frequency shifts via
+  `top_eventos` — a rename *within* a known prefix shows up only through
+  the top list.
 - **`GET /healthz` additions:** now includes `media` (`fetches`, `falhas`,
-  `bytes`, `serves`, `serve_502`), `protocol` (`total`, `desconhecidos`,
-  `ultimo_desconhecido`, `top_eventos`) and `watchdog` (`probes`,
-  `falhas_consecutivas`, `alertas`, `ultimo_ok_ts`, `ultimo_erro`).
-- **Environment variables:** `MUSE_WATCHDOG_S` (default `120`, `0` disables)
-  and `MUSE_WATCHDOG_FAILS` (default `3`).
+  `bytes`, `serves`, `serve_404`, `serve_502`), `protocol` (`total`,
+  `desconhecidos`, `ultimo_desconhecido`, `top_eventos`) and `watchdog`
+  (`probes`, `falhas_consecutivas`, `alertas`, `ultimo_ok_ts`,
+  `ultimo_erro`).
+- **Environment variables:** `MUSE_WATCHDOG_S` (default `120`, `0` disables),
+  `MUSE_WATCHDOG_FAILS` (default `3`) and `MUSE_WATCHDOG_TIMEOUT_S`
+  (default `30`, `0` disables — hard ceiling on each probe so a congested
+  pool can never hang the watchdog loop). A pool busy with legitimate
+  turns (`PoolBusyError`) does not count as a probe failure.
 
 ### Internal vs. external watchdog
 
@@ -511,8 +524,10 @@ Manual run: `python scripts\watchdog.py [--chat] [--verbose]`.
 ### `GET /metrics`
 
 Protected by the API key. Returns the last `tail` records (default `100`,
-cap `500`) from `metrics_history.jsonl` plus best-effort `5min` and `1h`
-aggregates over the returned turns:
+cap `500`) — read from the in-memory window (the file only on the first
+read after restart, via `to_thread`) — plus `5min` and `1h` aggregates over
+the returned turns (`truncado: true` when the in-memory window is full and
+older records are outside the calculation):
 
 ```json
 {

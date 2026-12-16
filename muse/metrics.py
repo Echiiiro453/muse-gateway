@@ -30,18 +30,38 @@ import asyncio
 import json
 import os
 import time
+from collections import deque
 from pathlib import Path
 
 # ---------- tripwire de drift de protocolo ----------
 
 # Vocabulario conhecido (probes + codigo de parse). Prefixo novo no
 # backend = entra em "desconhecidos" ate ser adicionado aqui de proposito.
+# NOTA (muse M3 r-obs): RENAME dentro de prefixo conhecido
+# (delta.text_append -> delta.texto_append) NAO entra em desconhecidos —
+# o tripwire cobre prefixo NOVO e eventos de somimento via top_eventos.
 KNOWN_PREFIXES = ("delta.", "task.", "client.", "media.", "presence.",
                   "command.", "session.")
 _MAX_EVENT_NAMES = 64  # teto anti-crecimento (payload adversario)
+_MAX_EVENT_NAME_LEN = 64
 
 PROTOCOL_STATS = {"total": 0, "eventos": {}, "desconhecidos": {},
                   "ultimo_desconhecido": None}
+
+
+def _conta(ev: dict, name: str) -> None:
+    """Incrementa `ev[name]` com teto de 64 nomes. muse M3 (r-obs): nome
+    truncado a 64 chars antes de virar chave; com o teto CHEIO, o nome
+    com menor contagem cede lugar ao NOVO (drift sempre entra — um cap
+    cheio e estatico congelaria a deteccao depois do 64o nome)."""
+    if len(name) > _MAX_EVENT_NAME_LEN:
+        name = name[:_MAX_EVENT_NAME_LEN]
+    if name in ev:
+        ev[name] += 1
+        return
+    if len(ev) >= _MAX_EVENT_NAMES:
+        del ev[min(ev, key=ev.get)]  # o NOVO nome fica visivel sempre
+    ev[name] = 1
 
 
 def note_event(name) -> None:
@@ -52,25 +72,25 @@ def note_event(name) -> None:
         return
     st = PROTOCOL_STATS
     st["total"] += 1
-    ev = st["eventos"]
-    if name in ev or len(ev) < _MAX_EVENT_NAMES:
-        ev[name] = ev.get(name, 0) + 1
+    _conta(st["eventos"], name)
     if name.startswith(KNOWN_PREFIXES):
         return
-    desc = st["desconhecidos"]
-    if name in desc or len(desc) < _MAX_EVENT_NAMES:
-        desc[name] = desc.get(name, 0) + 1
-    st["ultimo_desconhecido"] = {"event": name[:64], "ts": time.time()}
+    _conta(st["desconhecidos"], name)
+    st["ultimo_desconhecido"] = {"event": name[:_MAX_EVENT_NAME_LEN],
+                                 "ts": time.time()}
 
 
 def protocol_summary() -> dict:
-    """Resumo pro /healthz e snapshots: desconhecidos + top 8 eventos."""
-    desc = PROTOCOL_STATS["desconhecidos"]
-    ev = PROTOCOL_STATS["eventos"]
+    """Resumo pro /healthz e snapshots: desconhecidos + top 8 eventos.
+    Devolve COPIAS (muse baixa r-obs: caller que guarda/muta o retorno
+    nao pode corromper o estado global)."""
+    desc = dict(PROTOCOL_STATS["desconhecidos"])
+    ev = dict(PROTOCOL_STATS["eventos"])
     top = sorted(ev.items(), key=lambda kv: -kv[1])[:8]
     return {"total": PROTOCOL_STATS["total"],
             "desconhecidos": desc,
-            "ultimo_desconhecido": PROTOCOL_STATS["ultimo_desconhecido"],
+            "ultimo_desconhecido": dict(PROTOCOL_STATS["ultimo_desconhecido"])
+            if PROTOCOL_STATS["ultimo_desconhecido"] else None,
             "top_eventos": top}
 
 
@@ -79,13 +99,25 @@ def protocol_summary() -> dict:
 
 class MetricsHistory:
     """Append-only JSONL com rotacao por tamanho (.old). Falha de I/O
-    vira print — o registrador (turno/probe) nunca derruba."""
+    vira print — o registrador (turno/probe) nunca derruba.
+
+    muse M2 (r-obs): os ultimos `MEM_N` registros ficam tambem em
+    memoria — tail() quase sempre le dali (O(1), zero I/O no event
+    loop); o disco so e lido se a memoria esta vazia (primeira leitura
+    apos restart). Retencao em disco: 2 geracoes de ~5MB (corrente +
+    .old substituido) — ~12 dias em idle com snapshot a cada 120s.
+    """
+
+    MEM_N = 1000
 
     def __init__(self, path: Path, max_bytes: int = 5 * 1024 * 1024):
         self.path = Path(path)
         self.max_bytes = max_bytes
+        self._mem: deque = deque(maxlen=self.MEM_N)
 
     def append(self, rec: dict) -> bool:
+        if isinstance(rec, dict):
+            self._mem.append(rec)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if (self.path.exists()
@@ -102,7 +134,15 @@ class MetricsHistory:
 
     def tail(self, n: int = 100) -> list[dict]:
         """Ultimos n registros (leitura resiliente: linha corrompida
-        e pulada)."""
+        e pulada; nao-dict e filtrado — muse M2). Se chamado pelo
+        endpoint, rodar via asyncio.to_thread quando o fallback a disco
+        pode acontecer (arquivo ate 5MB)."""
+        if self._mem:
+            return list(self._mem)[-max(0, int(n)):] if n \
+                else list(self._mem)
+        return self._tail_disk(n)
+
+    def _tail_disk(self, n: int = 100) -> list[dict]:
         out: list[dict] = []
         try:
             with self.path.open("r", encoding="utf-8",
@@ -112,15 +152,23 @@ class MetricsHistory:
                     if not line:
                         continue
                     try:
-                        out.append(json.loads(line))
+                        rec = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if isinstance(rec, dict):
+                        out.append(rec)
         except FileNotFoundError:
             return []
         except Exception as e:
             print(f"[metrics] falha lendo historico: {e!r}", flush=True)
             return out
         return out[-max(0, int(n)):] if n else out
+
+    @property
+    def mem_cheia(self) -> bool:
+        """True quando a janela em memoria esta saturada — agregados
+        do /metrics sobre a mem podem estar truncados (flag pro caller)."""
+        return len(self._mem) >= self.MEM_N
 
 
 # ---------- watchdog interno ----------
@@ -130,12 +178,19 @@ WATCHDOG = {"probes": 0, "falhas_consecutivas": 0, "alertas": 0,
             "ultimo_ok_ts": None, "ultimo_erro": None}
 
 
-async def _probe_once(probe) -> tuple[bool, str | None, float]:
-    """Roda um probe; devolve (ok, erro, duracao_ms). Probe levantando
-    e tratado como falha (nunca mata o loop)."""
+async def _probe_once(probe, timeout: float | None = None) -> tuple[
+        bool, str | None, float]:
+    """Roda um probe com teto de tempo proprio (muse M4 r-obs: sem
+    wait_for externo, um pool saturado/conexao presa pendurava o loop
+    do watchdog — probes e snapshots paravam ate liberar). Probe
+    levantando (incl. TimeoutError do wait_for) e falha contada.
+    Nunca levanta (exceto CancelledError)."""
     t0 = time.monotonic()
     try:
-        ok = bool(await probe())
+        coro = probe()
+        if timeout is not None:
+            coro = asyncio.wait_for(coro, timeout=timeout)
+        ok = bool(await coro)
         err = None if ok else "probe devolveu falso"
     except asyncio.CancelledError:
         raise
@@ -166,9 +221,15 @@ async def watchdog_loop(probe, history: MetricsHistory | None,
                                                   "3")))
         except ValueError:
             max_fails = 3
+    try:
+        probe_timeout = float(os.environ.get("MUSE_WATCHDOG_TIMEOUT_S",
+                                             "30") or 0)
+    except ValueError:
+        probe_timeout = 30.0
     while True:
         await asyncio.sleep(interval)
-        ok, err, dur_ms = await _probe_once(probe)
+        ok, err, dur_ms = await _probe_once(
+            probe, timeout=probe_timeout or None)
         wd = WATCHDOG
         wd["probes"] += 1
         rec = {"ev": "snapshot", "ts": time.time(), "probe_ok": ok,
