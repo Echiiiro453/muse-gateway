@@ -142,6 +142,55 @@ replies "tool not available in this session". Field-proven names
 (`exec_command`) invoke on the first try under `auto`. Tool-name bias:
 separate issue, pre-existing, unquantified.
 
+## Tool visibility: why unknown tool names get refused (16/12 mechanism study)
+
+Symptom: a custom tool registered via the bridge (`registrar_linha`,
+command_count=1 visible on the node) was refused with "not available in
+this session" when the user prompt NAMED it, while neutral prompts
+invoked it first try — and `exec_command` (a native-catalog name)
+always worked. Measured across 3 experiment rounds (raw data in the
+experiment dirs of 16/12).
+
+Mechanism, established empirically:
+
+- The Muse protocol carries NO tool list in the prompt (`/chat/stream`
+  sends only `session_id`+`message`). The model's perceived tool list —
+  what it recites on introspection — is ONLY the backend's native
+  catalog (~90 functions across `muse.*`, `browser.*`, `process.*`,
+  ...). Registered client tools never appear there, not even after
+  `tool_search.load_tool_namespace("device")` (which exposes only
+  `device.describe/invoke/list/unpair`).
+- Invoking a client tool nonetheless WORKS by name: the backend routes
+  it as an origin-device command — the model (or the backend on its
+  behalf) goes `device.list` → `device.describe` → `device.invoke(
+  command="registrar_linha")`, and the gateway surfaces it to the client
+  as the plain `function_call`. A request for `device.registrar_linha`
+  arrived as plain `registrar_linha`.
+- The refusal was the model checking its *perceived* list, not finding
+  the name, and concluding "not available" — introspection and
+  invocation are different layers.
+
+Fixes applied:
+
+- Rule 9 amended: `device_commands` declared the legitimate channel
+  (the old wording banned "paired-device native paths" — which IS the
+  channel), name examples removed.
+- Rule 10 v3: introspective catalog ≠ source of truth; call by exact
+  name even if absent from the function list; try before declaring
+  unavailable; real failure ≠ perceived absence; plus the invocation
+  map (`tool_search.load_tool_namespace` → `device.list` →
+  `device.describe` → `device.invoke(command=...)`).
+- A system-prompt tool list was ALSO tested (commit `e173842`) and
+  REVERTED to a flag (`MUSE_TOOLS_LIST`, default off): it did not win
+  the introspective check, and the neutral path regressed (1/3
+  post-fix, naming the tool spontaneously) — listing names can trigger
+  the very check that refuses them. Rule 10 alone measured 3/3 with no
+  native substitution.
+
+Residual: premature turn end (preamble without call) still occasionally
+happens — covered by the existing rescue/nudge machinery, not by this
+layer.
+
 ## Reproducing
 
 Any of these can be re-run against a live gateway with only the API key
