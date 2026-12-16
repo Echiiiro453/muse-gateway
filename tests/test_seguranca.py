@@ -55,6 +55,75 @@ def test_disciplina_injetada_sem_system():
     assert norm[0]["text"] == server.AGENT_DISCIPLINE
 
 
+# ---------- vies de nome de tool (16/12): lista registrada no system ----------
+
+def test_bloco_tools_injetado_com_tools():
+    norm = [{"role": "system", "text": "voce e util"}]
+    tools = [{"type": "function", "function": {
+        "name": "registrar_linha",
+        "description": "Adiciona uma linha ao arquivo de registro",
+        "parameters": {"type": "object",
+                       "properties": {"texto": {"type": "string"},
+                                      "arquivo": {"type": "string"}},
+                       "required": ["texto"]}}}]
+    server._inject_agent_discipline(norm, tools)
+    txt = norm[0]["text"]
+    assert txt.startswith(server.AGENT_DISCIPLINE)
+    assert "FERRAMENTAS REGISTRADAS NESTA SESSÃO" in txt
+    assert "- registrar_linha — Adiciona uma linha ao arquivo de registro " \
+           "(args: texto*, arquivo)" in txt
+
+
+def test_bloco_tools_ausente_sem_tools():
+    # comportamento historico preservado: sem tools no request, o system
+    # termina na disciplina (nenhum bloco vazio)
+    norm = [{"role": "user", "text": "oi"}]
+    server._inject_agent_discipline(norm, [])
+    assert norm[0]["text"] == server.AGENT_DISCIPLINE
+
+
+def test_bloco_tools_sanitizado():
+    # descricao e texto do cliente: 1 linha (newlines colapsados), truncada
+    # no cap — nunca vira bloco multiline
+    tools = [{"function": {
+        "name": "t1",
+        "description": "linha1\nlinha2\n" + "x" * 200,
+        "parameters": {"type": "object", "properties": {}}}}]
+    block = server._registered_tools_block(tools)
+    assert len(block.splitlines()) == 3  # header, linha da tool, fecho
+    line = [l for l in block.splitlines() if l.startswith("- t1")][0]
+    desc = line.split("—")[1].split("(args")[0]
+    assert "\n" not in desc and "linha1 linha2" in desc
+    assert desc.rstrip().endswith("…") and len(desc.rstrip()) <= 121
+    assert "(args: nenhum)" in line
+
+
+def test_bloco_tools_teto():
+    # muitas tools com descricao longa: o bloco respeita o teto e marca
+    # truncagem (custo de prompt limitado)
+    tools = [{"function": {
+        "name": "t%d" % i,
+        "description": "ferramenta %d " % i + "z" * 300,
+        "parameters": {"type": "object", "properties": {"a": {}}}}}
+        for i in range(40)]
+    block = server._registered_tools_block(tools)
+    assert len(block) <= server._TOOLS_BLOCK_MAX_CHARS
+    if "- t39" not in block:  # cortou — tem que estar rotulado
+        assert "lista truncada" in block
+
+
+def test_disciplina_regra10_e_regra9_emendada():
+    d = server.AGENT_DISCIPLINE
+    # regra 10: lista e a fonte da verdade; proibicao de alegar
+    # indisponibilidade de nome registrado
+    assert "FONTE DA VERDADE" in d
+    assert "NUNCA declare que uma ferramenta da lista" in d
+    # regra 9 emendada: device_commands e canal legitimo; sem exemplares
+    # de nome que legitimam so o repertorio nativo
+    assert "device_commands" in d and "canal legítimo" in d
+    assert "(shell/exec_command/read)" not in d
+
+
 # ---------- S11: guardas de memoria do backend Muse ----------
 
 def test_disciplina_proibe_dump_de_memoria():
