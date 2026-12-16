@@ -40,7 +40,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 
 from muse.client import MuseClient, MuseError, _ws_alive
-from muse import bridge, responses_bridge
+from muse import bridge, presence, responses_bridge
 
 
 def _state_file(name: str) -> Path:
@@ -254,6 +254,17 @@ async def lifespan(_app: FastAPI):
             state["cookies_file"], shared=state["pool"].shared_token)
         state["keepalive_task"] = asyncio.get_running_loop().create_task(
             _keepalive_loop(keepalive_s))
+    # presenca persistente read-only (spec v1): conexao dedicada FORA do
+    # pool, atras de MUSE_PRESENCE (default off = zero task, zero
+    # registro, comportamento identico). Ver muse/presence.py.
+    if presence.presence_enabled() and "presence_task" not in state:
+        state["presence_client"] = MuseClient(
+            state["cookies_file"], shared=state["pool"].shared_token)
+        state["presence_task"] = asyncio.get_running_loop().create_task(
+            presence.presence_loop(
+                state["presence_client"],
+                node_id=presence.load_or_create_node_id(
+                    _state_file("presence-node.json"))))
     print(f"[startup] mode={state.get('session')} "
           f"max_conns={state['pool'].max_conns} "
           f"idle_close={os.environ.get('MUSE_IDLE_CLOSE', '900')}s "
@@ -267,6 +278,13 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        # shutdown simetrico da presenca: cancela o supervisor (que fecha
+        # o client dedicado no finally dele) antes de derrubar o pool
+        pr_task = state.pop("presence_task", None)
+        if pr_task is not None:
+            pr_task.cancel()
+            await asyncio.gather(pr_task, return_exceptions=True)
+        state.pop("presence_client", None)
         ka_task = state.pop("keepalive_task", None)
         if ka_task is not None:
             ka_task.cancel()
@@ -2703,11 +2721,19 @@ async def healthz():
             return {"ok": status == 200, "vm_id": client._vm_id,
                     "noise": client.ws is not None, "version": "0.5.0",
                     "pool": pool.stats(), "rescue": dict(_RESCUE),
-                    "keepalive": dict(_KEEPALIVE)}
+                    "keepalive": dict(_KEEPALIVE),
+                    "presence_invokes":
+                        presence.PRESENCE_STATS["presence_invokes"],
+                    "presence_denied":
+                        presence.PRESENCE_STATS["presence_denied"]}
     except Exception as e:
         return {"ok": False, "error": str(e), "version": "0.5.0",
                 "pool": pool.stats(), "rescue": dict(_RESCUE),
-                "keepalive": dict(_KEEPALIVE)}
+                "keepalive": dict(_KEEPALIVE),
+                "presence_invokes":
+                    presence.PRESENCE_STATS["presence_invokes"],
+                "presence_denied":
+                    presence.PRESENCE_STATS["presence_denied"]}
 
 
 # ---------------- dashboard ao vivo (/live) ----------------

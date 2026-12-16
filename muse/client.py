@@ -635,6 +635,48 @@ class MuseClient:
         except ValueError:
             pass
 
+    async def client_invokes(self):
+        """Async generator de payloads client.invoke, fora de turno.
+
+        E o consumo permanente da presenca (muse/presence.py): mesmo
+        padrao de parsing do chat() — waiter broadcast + NDJSON com
+        leftovers por stream — mas SEM casar sessao: nesta conexao
+        dedicada, todo invoke que chega e do set read-only registrado
+        nela. Termina quando a conexao cai (reset disconnected); quem
+        chama (supervisor) reconecta, re-registra e cria um gerador
+        novo. Nao altera chat/continue_turn: waiter proprio, removido
+        no finally.
+        """
+        w = self._register(lambda r: True)
+        leftovers: dict[int, bytes] = {}
+        try:
+            while True:
+                resp = await w.queue.get()
+                if resp.kind == "reset":
+                    if resp.reset_reason == "disconnected":
+                        return
+                    continue
+                if resp.kind != "body_chunk" or not resp.body:
+                    continue
+                for line in _ndjson_lines(leftovers, resp.stream_id,
+                                          resp.body):
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    # sem dedupe de linha (diferente do chat): invoke
+                    # repetido tem que chegar ao dispatcher, que
+                    # responde o resultado em cache por invoke_id
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") != "event":
+                        continue
+                    if ev.get("event") == "client.invoke":
+                        yield ev.get("payload") or {}
+        finally:
+            self._unregister(w)
+
     # ---------- RPC ----------
 
     def _headers_for(self, method: str) -> list[tuple[str, str]]:
