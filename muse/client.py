@@ -955,11 +955,19 @@ class MuseClient:
         PARCIAL (timeout/reset no meio do body) indistinguivel de
         completo — status 200 com o que juntou. Devolve
         (status, corpo, corpo_completo): complete=True so com end_body;
-        cap>0 para de acumular ao exceder (complete=False)."""
+        cap>0 para de acumular ao exceder (complete=False). muse M3
+        (r7): cap conferido ANTES do break de end_body (frame unico
+        grande "completo" nao escapa); retry desconectado desregistra o
+        waiter VELHO antes de reabrir (a fila dele prendia refs de
+        todos os frames broadcast durante o retry). Nota: abort por
+        cap nao envia reset do stream — o daemon termina de enviar pro
+        vazio (sem waiter, o dispatcher descarta); banda desperdicada,
+        RAM limitada."""
         await self._connect_restored()
         w = self._register(lambda r: True)  # antes do _send: nada se perde
         status, parts = 0, []
         complete = False
+        total = 0
         try:
             stream_id = await self._send(method, path, body)
             deadline = time.monotonic() + timeout
@@ -974,27 +982,35 @@ class MuseClient:
                     status = resp.status
                     if resp.body:
                         parts.append(resp.body)
+                        total += len(resp.body)
+                        if cap and total > cap:
+                            break  # over cap: complete fica False
                     if resp.end_body:
                         complete = True
                         break
                 elif resp.kind == "body_chunk":
                     if resp.stream_id == stream_id:
                         parts.append(resp.body)
+                        total += len(resp.body)
+                        if cap and total > cap:
+                            break
                         if resp.end_body:
                             complete = True
                             break
                 elif resp.kind == "reset":
                     if resp.reset_reason == "disconnected":
                         if _retry:
-                            # reader ja desconectou (gen); nao matar conn nova
+                            # reader ja desconectou (gen); nao matar conn
+                            # nova. muse M3 (r7): tira o waiter VELHO da
+                            # lista antes — sem ninguem drenando, ele
+                            # prendia refs dos frames do retry inteiro
+                            self._unregister(w)
                             return await self.request_full(
                                 method, path, body, timeout, cap,
                                 _retry=False)
                         break
                     if resp.stream_id == stream_id:
                         break
-                if cap and sum(len(p) for p in parts) > cap:
-                    break
         finally:
             self._unregister(w)
         return status, b"".join(parts), complete

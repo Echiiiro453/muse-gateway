@@ -2005,3 +2005,70 @@ def _done_msg_resources_interrupted():
                                                         "https://vm/x.webp"},
                                            "size_bytes": 10})}],
                                    "transcript": {}}})
+
+
+def test_request_full_cap_rejeita_frame_unico_com_end_body():
+    # muse M3 (r7): cap era conferido DEPOIS do break de end_body —
+    # frame unico maior que o cap vinha "completo"
+    import types
+    from muse.client import MuseClient
+
+    c = MuseClient.__new__(MuseClient)
+    c._waiters = []
+
+    async def noop_restore():
+        return None
+
+    async def fake_send(method, path, body=b""):
+        return 7
+
+    c._connect_restored = noop_restore
+    c._send = fake_send
+
+    async def go():
+        task = asyncio.create_task(
+            c.request_full("GET", "/media/x", timeout=2, cap=5))
+        while not c._waiters:
+            await asyncio.sleep(0.01)
+        w = c._waiters[0]
+        await w.queue.put(types.SimpleNamespace(
+            kind="response", status=200, body=b"x" * 10, end_body=True,
+            stream_id=7, reset_reason=""))
+        return await task
+
+    st, data, complete = asyncio.run(go())
+    assert st == 200
+    assert len(data) == 10
+    assert complete is False  # over cap: nunca "completo"
+    assert c._waiters == []  # waiter desregistrado no finally
+
+
+def test_request_full_end_body_normal_completa():
+    import types
+    from muse.client import MuseClient
+
+    c = MuseClient.__new__(MuseClient)
+    c._waiters = []
+
+    async def noop_restore():
+        return None
+
+    async def fake_send(method, path, body=b""):
+        return 7
+
+    c._connect_restored = noop_restore
+    c._send = fake_send
+
+    async def go():
+        task = asyncio.create_task(
+            c.request_full("GET", "/media/x", timeout=2, cap=100))
+        while not c._waiters:
+            await asyncio.sleep(0.01)
+        w = c._waiters[0]
+        await w.queue.put(types.SimpleNamespace(
+            kind="response", status=200, body=b"abc", end_body=True,
+            stream_id=7, reset_reason=""))
+        return await task
+
+    st, data, complete = asyncio.run(go())
+    assert (st, data, complete) == (200, b"abc", True)

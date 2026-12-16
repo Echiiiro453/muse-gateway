@@ -285,7 +285,10 @@ class GatewayGuard:
             if norm.startswith("[") and "]" in norm:
                 norm = norm[1:norm.index("]")]
             elif ":" in norm:
-                norm = norm.rsplit(":", 1)[0]
+                host_part, _, maybe_port = norm.rpartition(":")
+                # muse B4 (r7): porta precisa ser numerica —
+                # "host:lixo" nao vira "host"
+                norm = host_part if maybe_port.isdigit() else norm
             if norm in media_hosts:
                 bare = norm  # aceito como host de media
         if bare not in self.ALLOWED_HOSTS and bare not in media_hosts:
@@ -2239,7 +2242,7 @@ _MEDIA_MIME_RE = re.compile(
 def _media_mime_clean(m) -> str:
     if isinstance(m, str):
         v = m.strip().lower()
-        if ("\\r" not in v and "\\n" not in v and " " not in v
+        if ("\r" not in v and "\n" not in v and " " not in v
                 and "charset" not in v
                 and _MEDIA_MIME_RE.fullmatch(v)):
             return v
@@ -2268,7 +2271,9 @@ def _media_register(url: str, mime: str, request: Request,
         if info.get("mime") in (None, "", "application/octet-stream") \
                 and clean != "application/octet-stream":
             info["mime"] = clean
-        if "bytes" not in info and size is not None:
+        if "bytes" not in info and (
+                isinstance(size, (int, float)) and not isinstance(size, bool)
+                and math.isfinite(size) and size > 0):
             info["bytes"] = int(size)
         _media_map_save()
         return f"{_media_public_base(request)}/media/{token}"
@@ -2360,6 +2365,23 @@ def _item_mime(item: dict, meta: dict | None = None) -> str:
             if isinstance(v, str) and v.strip():
                 return v.strip()
     return ""
+
+
+def _res_item(r: dict, mv: dict) -> dict:
+    """Item normalizado pro rewriter com fallthrough POR VALOR entre o
+    topo do resource (r, prioridade) e o metadata (mv).
+
+    muse M1 (r7)/gemini M1 (r7): dict merge ({**r, **mv} ou o inverso)
+    deixa None/vazio de uma fonte APAGAR valor valido da outra —
+    byte_len errado do metadata virava o bytes persistido do token e o
+    anexo integro ficava 502 eterno; mime nulo apagava mime valido."""
+    item = {k: v for k, v in mv.items() if v is not None and v != ""}
+    for k in ("kind", "label", "mime", "mime_type", "byte_len",
+              "size_bytes", "uri"):
+        v = r.get(k)
+        if v is not None and v != "":
+            item[k] = v  # topo valido vence; ausente/None cai no metadata
+    return item
 
 
 def _make_media_rewriter(request: Request):
@@ -2668,9 +2690,10 @@ def _resources_markdown(ev: dict, seen: set | None = None,
         url_out = url
         if url_rewrite is not None:
             try:
-                # item normalizado: rewriter acha mime/size (muse M3 +
-                # A3) no topo E no metadata
-                url_out = url_rewrite(url, {**r, **mv})
+                # item normalizado com fallthrough por valor entre topo
+                # e metadata (muse M1 r7) — merge simples deixava
+                # None/vazio de uma fonte apagar a outra
+                url_out = url_rewrite(url, _res_item(r, mv))
             except Exception:
                 url_out = url
         if any(ch in url_out for ch in " ()<>\n\r\t"):
@@ -3510,6 +3533,14 @@ async def media_proxy(token: str):
                         "Cache-Control": "private, max-age=31536000, "
                                          "immutable",
                         "X-Content-Type-Options": "nosniff",
+                        # muse M2 (r7): image/svg+xml passava na allowlist
+                        # e roda script quando ABERTO na aba (nosniff nao
+                        # ajuda — o tipo declarado E o ativo). sandbox sem
+                        # allow-* + default-src 'none' neutraliza script
+                        # e subrecursos na origem do gateway, agora e no
+                        # futuro; <img> em outra pagina nao e afetado
+                        "Content-Security-Policy": "default-src 'none'; "
+                                                   "sandbox",
                     })
 
 
@@ -3517,12 +3548,11 @@ async def _media_b64(url: str) -> str:
     """b64 dos bytes de uma URL do proxy (response_format=b64_json).
 
     muse B8 (r6): parse do token agora pelo formato exato (24 urlsafe)
-    — fragmento/query/sufixo estranho nao derruba mais o b64."""
-    if not isinstance(url, str):
+    — muse B5 (r7): query/fragmento/sufixo nao derrubam o parse."""
+    if not isinstance(url, str) or "/media/" not in url:
         return ""
-    m = _MEDIA_TOKEN_RE.search(url.rsplit("/media/", 1)[-1]) \
-        if "/media/" in url else None
-    token = m.group(0) if m else ""
+    seg = url.rsplit("/media/", 1)[-1].split("?")[0].split("#")[0]
+    token = seg if _MEDIA_TOKEN_RE.fullmatch(seg) else ""
     info = _media_map().get(token) if token else None
     if not isinstance(info, dict) or not info.get("url"):
         return ""
@@ -3597,6 +3627,10 @@ async def oa_images(request: Request):
         for u in _MD_IMG_RE.findall(text or ""):
             if u in seen_urls:
                 continue
+            # muse M4 (r7): so URL do NOSSO proxy e entregue — URL
+            # externa ecoada/citada pelo modelo nao e media gerada
+            if "/media/" not in u:
+                continue
             if fmt == "url":
                 seen_urls.add(u)
                 data_out.append({"url": u})
@@ -3605,6 +3639,8 @@ async def oa_images(request: Request):
                 if b64:
                     seen_urls.add(u)
                     data_out.append({"b64_json": b64})
+        if len(data_out) >= n:
+            break  # muse M4 (r7): round com varias imagens trunca no n
         if isinstance(result, dict) and result.get("calls"):
             # muse M5 (r6): turno virou tool call (invoke ficaria orfao
             # sem resposta) — com sucesso parcial entrega o parcial em

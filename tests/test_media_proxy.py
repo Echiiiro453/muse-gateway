@@ -947,17 +947,39 @@ def test_item_mime_size_fallthrough_por_valor():
     assert server._item_size({"byte_len": float("inf")}) is None
 
 
-def test_resources_merge_topo_vence_metadata():
-    # muse M3 (r6): {**r, **mv} fazia metadata sobrescrever o topo —
-    # agora topo (r) vence, igual ao criterio do kind
-    res = {"kind": "image", "mime_type": "image/webp",
-           "metadata": json.dumps({"mime": "", "size_bytes": 7,
+def test_resources_merge_topo_vence_metadata(media_env):
+    # muse M1 (r7)/gemini M1 (r7): o merge anunciado no commit r6 NUNCA
+    # foi aplicado ({**r, **mv}) e este teste era vacuo (sem rewriter).
+    # Agora captura o item entregue ao rewriter: topo valido vence
+    # metadata degradado; None/vazio do topo NAO apaga o metadata.
+    captured = []
+
+    def rw(url, item):
+        captured.append(item)
+        return server._media_register(url, server._item_mime(item),
+                                      FakeReq(),
+                                      server._item_size(item))
+
+    res = {"kind": "image", "mime_type": "image/webp", "byte_len": 100,
+           "metadata": json.dumps({"mime_type": None, "byte_len": 7,
                                    "variants": {"original": VM_URL}})}
-    md = server._resources_markdown(_done(resources=[res]))
-    m = server.state.get("media_map") or {}
-    # sem media_env: registra via rw? _resources_markdown sem rewrite
-    # nao registra — so confere que a URL sobreviveu
-    assert VM_URL in md
+    md = server._resources_markdown(_done(resources=[res]),
+                                    url_rewrite=rw)
+    assert "/media/" in md and VM_URL not in md  # reescreveu mesmo
+    item = captured[0]
+    assert server._item_mime(item) == "image/webp"  # topo, nao None
+    assert server._item_size(item) == 100  # topo, nao 7
+
+    captured.clear()
+    res2 = {"kind": "image", "mime_type": None, "byte_len": None,
+            "metadata": json.dumps({"mime": "image/webp",
+                                    "size_bytes": 42,
+                                    "variants": {"original": VM_URL}})}
+    server._resources_markdown(_done(resources=[res2]), url_rewrite=rw)
+    item2 = captured[0]
+    # None/vazio no topo cai no metadata (fallthrough por valor)
+    assert server._item_mime(item2) == "image/webp"
+    assert server._item_size(item2) == 42
 
 
 def test_media_load_incompleto_sem_byte_len_nao_cacheia(
@@ -1115,3 +1137,73 @@ def test_gen_hint_nao_casa_falso_positivo():
     assert server._GEN_IMG_HINT_RE.search("fotossintese") is None
     assert server._GEN_IMG_HINT_RE.search("gere uma imagem") is not None
     assert server._GEN_IMG_HINT_RE.search("um gato") is None
+
+
+# ---------- rodada 7 (fechamento) ----------
+
+def test_media_response_tem_csp_sandbox(media_env, monkeypatch):
+    # muse M2 (r7): image/svg+xml roda script quando ABERTO na aba —
+    # CSP sandbox neutraliza na origem do gateway
+    token, m = _register(monkeypatch, mime="image/svg+xml")
+
+    async def fake_fetch(url):
+        return b"<svg/>", True
+
+    monkeypatch.setattr(server, "_media_fetch", fake_fetch)
+    resp = asyncio.run(server.media_proxy(token))
+    assert resp.status_code == 200
+    assert resp.headers["content-security-policy"] \
+        == "default-src 'none'; sandbox"
+    assert resp.media_type == "image/svg+xml"
+
+
+def test_media_b64_tolerante_a_query(media_env, monkeypatch):
+    # muse B5 (r7): token?x=1 derrubava o parse
+    token, m = _register(monkeypatch)
+
+    async def fake_load(info):
+        return b"BYTES"
+
+    monkeypatch.setattr(server, "_media_load", fake_load)
+    out = asyncio.run(server._media_b64(
+        f"http://127.0.0.1:18081/media/{token}?x=1"))
+    assert out == base64.b64encode(b"BYTES").decode()
+
+
+def test_images_ignora_url_externa_no_markdown(media_env, monkeypatch):
+    # muse M4 (r7): URL externa ecoada pelo modelo nao e media gerada
+    async def fake_round(request, body, protocol, result):
+        result["text"] = ("veja: ![gato](https://exemplo.com/gato.png)"
+                          " e ![cachorro](https://cdn.exemplo.org/d.png)")
+        return
+        yield
+
+    monkeypatch.setattr(server, "run_chat_round", fake_round)
+    resp = asyncio.run(server.oa_images(_req()))
+    assert resp.status_code == 502  # nada entregue
+
+
+def test_images_trunca_no_n_pedido(media_env, monkeypatch):
+    # muse M4 (r7): round com 2 imagens e n=1 entrega 1
+    token, _ = _register(monkeypatch)
+
+    async def fake_round(request, body, protocol, result):
+        result["text"] = (
+            f"![a](http://127.0.0.1:18081/media/{token})\n"
+            f"![b](http://127.0.0.1:18081/media/{token})")
+        return
+        yield
+
+    monkeypatch.setattr(server, "run_chat_round", fake_round)
+    resp = asyncio.run(server.oa_images(_req()))
+    assert isinstance(resp, dict)
+    assert len(resp["data"]) == 1
+
+
+def test_guard_media_host_port_nao_numerica_403(monkeypatch):
+    # muse B4 (r7): "host:lixo" nao colapsa em "host"
+    monkeypatch.setitem(server.state, "media_public_hosts",
+                        {"media.example.com"})
+    seen = _guard_call(monkeypatch, "/v1/models",
+                       [(b"host", b"media.example.com:lixo")])
+    assert "reached" not in seen
