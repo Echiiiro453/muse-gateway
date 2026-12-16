@@ -299,6 +299,8 @@ schemas de funcao achatados pelo backend.
 | `MUSE_SSE_KEEPALIVE_S` | `15` | Segundos entre comentarios SSE `: keepalive` enquanto espera o primeiro token. `0` desliga |
 | `MUSE_PRESENCE` | `0` | Node pareado de presenca persistente (acesso read-only a arquivos para chats do muse.ai web/app) — `1` ativa. Veja "Presenca persistente" abaixo |
 | `MUSE_PRESENCE_ROOTS` | seu `Downloads` | Allowlist de raizes (separadas por `;`) para os comandos de arquivo do node de presenca |
+| `MUSE_WATCHDOG_S` | `120` | Segundos entre probes `identity` do watchdog interno e snapshots de metricas. `0` desliga |
+| `MUSE_WATCHDOG_FAILS` | `3` | Falhas consecutivas do watchdog interno antes de emitir `watchdog_alerta` |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
 estatisticas do pool. `GET /debug/tasks` (mesma API key) despeja as stacks
@@ -458,6 +460,80 @@ ignorado — o modelo escolhe a resolucao. Se o `delta.presentation` se
 perder, o `resources[]` do `message_done` final e usado como fonte
 fallback da mesma URL (dedup por URL — as duas fontes nunca duplicam).
 
+## Observabilidade
+
+Metricas, deteccao de drift de protocolo e watchdogs sao best-effort: falhas
+de I/O ou registro nunca derrubam o turno nem o probe.
+
+**Diretorio de state:** os logs e arquivos de observabilidade ficam em
+`%LOCALAPPDATA%\muse-gateway` (junto do `gateway.log`).
+
+- **Historico rotativo (`metrics_history.jsonl`, rotaciona para `.old` em 5 MB):**
+  JSONL append-only com dois tipos de registro:
+  - `turn` — gravado no fim de cada turno: `dur_ms`, `ok`, `protocol`,
+    `session`, `pck`, `turn_id`, enriquecido em best-effort a partir do
+    `/live` com `ttft_ms`, `chunks`, `chars` e `phase` (duracao/outcome
+    continuam precisos mesmo se turnos paralelos tirarem o rec do `/live`).
+  - `snapshot` — gravado a cada probe do watchdog: `probe_ok`, `probe_ms`,
+    `erro` e `stats` contendo `pool`, `rescue`, `keepalive`, `media`,
+    `protocol`, `watchdog`, `sessions` e `mapa_media`.
+- **Tripwire de drift de protocolo:** `PROTOCOL_STATS`/`note_event` conta todo
+  evento parseado pelo client (teto de 64 nomes). Eventos fora dos prefixos
+  conhecidos (`delta.`, `task.`, `client.`, `media.`, `presence.`,
+  `command.`, `session.`) vao para `desconhecidos`, expondo mudancas de
+  nomes no backend antes de virarem falha confusa.
+- **Novas chaves no `GET /healthz`:** inclui `media` (`fetches`, `falhas`,
+  `bytes`, `serves`, `serve_502`), `protocol` (`total`, `desconhecidos`,
+  `ultimo_desconhecido`, `top_eventos`) e `watchdog` (`probes`,
+  `falhas_consecutivas`, `alertas`, `ultimo_ok_ts`, `ultimo_erro`).
+- **Variaveis de ambiente:** `MUSE_WATCHDOG_S` (default `120`, `0` desliga)
+  e `MUSE_WATCHDOG_FAILS` (default `3`).
+
+### Watchdog interno vs. externo
+
+| Watchdog | Onde roda | O que cobre | Alerta apos | Saida |
+|---|---|---|---|---|
+| Interno (`muse/metrics.py`) | Loop no lifespan do processo | Sessao ou protocolo doente (probe barato `GET /identity` via pool, sem geracao) | `MUSE_WATCHDOG_FAILS` falhas consecutivas (default `3`), uma vez por rajada | Print alto no log + `watchdog_alerta` no `metrics_history.jsonl` |
+| Externo (`scripts/watchdog.py`) | Fora do processo via Scheduled Task (a cada 5 min) | Processo morto, porta nao escuta, event loop travado (`GET /healthz` com Bearer key; `--chat` opcional faz geracao real de 1 frase, ~2–5s, so para diagnostico) | `3` falhas consecutivas (estado em `watchdog_state.json`) | Alerta em `watchdog.jsonl` + exit code `0` (ok) / `1` (falha) |
+
+Como registrar o watchdog externo no Windows (ajuste os caminhos para a sua
+instalacao):
+
+```powershell
+$action   = New-ScheduledTaskAction -Execute "<python>" `
+                                      -Argument '"<repo>\scripts\watchdog.py"' `
+                                      -WorkingDirectory "<repo>"
+$trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date) `
+                                       -RepetitionInterval (New-TimeSpan -Minutes 5)
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+              -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "muse-gateway-watchdog" -Action $action `
+                       -Trigger $trigger -Settings $settings -Force
+```
+
+Execucao manual: `python scripts\watchdog.py [--chat] [--verbose]`.
+
+### `GET /metrics`
+
+Protegido pela API key. Devolve os ultimos `tail` registros (default `100`,
+cap `500`) do `metrics_history.jsonl` e agregados best-effort de `5min` e
+`1h` sobre os turnos retornados:
+
+```json
+{
+  "now": 1765936800.12,
+  "tail": 100,
+  "agregados": {
+    "5min": {"turnos": 4, "erros": 0, "dur_ms_mediana": 6420, "dur_ms_max": 11850, "ttft_ms_mediana": 2310},
+    "1h":   {"turnos": 18, "erros": 1, "dur_ms_mediana": 5900, "dur_ms_max": 19400, "ttft_ms_mediana": 2180}
+  },
+  "registros": [
+    {"ev": "turn", "ts": 1765936790.4, "dur_ms": 6420, "ok": true, "protocol": "openai", "session": "a1b2c3d4", "turn_id": "...", "ttft_ms": 2310, "chunks": 14, "chars": 512, "phase": "done"},
+    {"ev": "snapshot", "ts": 1765936740.1, "probe_ok": true, "probe_ms": 185, "erro": null, "stats": {"pool": {}, "media": {}, "protocol": {}, "watchdog": {}}}
+  ]
+}
+```
+
 ## Seguranca
 
 O gateway expoe sua sessao Muse inteira, entao ele vem travado por padrao:
@@ -510,6 +586,8 @@ O gateway expoe sua sessao Muse inteira, entao ele vem travado por padrao:
 | `muse/transport.py` | RPC sobre Noise: request/response, body chunks, reassembly |
 | `muse/client.py` | Token, wake, WebSocket, handshake, dispatcher, materializacao de sessao, chat/continue_turn, registro de tools por conexao, invoke-result |
 | `muse/bridge.py` | Conversao de schemas OpenAI/Anthropic, normalizacao/achatamento de historico, extracao de imagens |
+| `muse/metrics.py` | Historico JSONL rotativo, tripwire de drift de protocolo, loop do watchdog interno |
+| `scripts/watchdog.py` | Probe do watchdog externo fora do processo (para Scheduled Task) |
 | `opencode.example.json` | Exemplo de configuracao de provider do OpenCode |
 | `sessions.json` | Mapa persistido `conv_key -> sessao` (runtime, local) |
 | `gateway-nodes.json` | UUIDs fixos dos slots do pool (runtime, local) |

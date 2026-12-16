@@ -296,6 +296,8 @@ flattened by the backend.
 | `MUSE_SSE_KEEPALIVE_S` | `15` | Seconds between SSE `: keepalive` comments while waiting for the first token. `0` disables |
 | `MUSE_PRESENCE` | `0` | Persistent paired presence node (read-only file access for Muse web/app chats) — `1` enables. See "Persistent presence" below |
 | `MUSE_PRESENCE_ROOTS` | your `Downloads` | Semicolon-separated root allowlist for the presence node's file commands |
+| `MUSE_WATCHDOG_S` | `120` | Seconds between internal watchdog `identity` probes and metrics snapshots. `0` disables |
+| `MUSE_WATCHDOG_FAILS` | `3` | Consecutive internal watchdog failures before emitting a `watchdog_alerta` record |
 
 `GET /healthz` (requires the API key) reports VM status, Noise state and pool
 statistics. `GET /debug/tasks` (same API key) dumps suspended asyncio task
@@ -454,6 +456,79 @@ the resolution. If the `delta.presentation` event is ever lost, the
 `resources[]` of the final `message_done` are used as a fallback source for
 the same URL (deduplicated by URL, so both sources never double-deliver).
 
+## Observability
+
+Metrics, protocol-drift detection and watchdogs are best-effort: I/O or
+recording failures never break a chat turn or probe.
+
+**State directory:** runtime logs and observability files live in
+`%LOCALAPPDATA%\muse-gateway` (alongside `gateway.log`).
+
+- **Rotating history (`metrics_history.jsonl`, rotates to `.old` at 5 MB):**
+  append-only JSONL with two record types:
+  - `turn` — recorded at the end of every turn: `dur_ms`, `ok`, `protocol`,
+    `session`, `pck`, `turn_id`, enriched best-effort from `/live` with
+    `ttft_ms`, `chunks`, `chars` and `phase` (duration/outcome stay accurate
+    even if parallel turns evict the `/live` entry).
+  - `snapshot` — recorded on each watchdog probe: `probe_ok`, `probe_ms`,
+    `erro` and `stats` containing `pool`, `rescue`, `keepalive`, `media`,
+    `protocol`, `watchdog`, `sessions` and `mapa_media`.
+- **Protocol drift tripwire:** `PROTOCOL_STATS`/`note_event` counts every
+  event parsed by the client (capped at 64 event names). Events outside the
+  known prefixes (`delta.`, `task.`, `client.`, `media.`, `presence.`,
+  `command.`, `session.`) go into `desconhecidos`, surfacing backend event
+  renames before they turn into confusing failures.
+- **`GET /healthz` additions:** now includes `media` (`fetches`, `falhas`,
+  `bytes`, `serves`, `serve_502`), `protocol` (`total`, `desconhecidos`,
+  `ultimo_desconhecido`, `top_eventos`) and `watchdog` (`probes`,
+  `falhas_consecutivas`, `alertas`, `ultimo_ok_ts`, `ultimo_erro`).
+- **Environment variables:** `MUSE_WATCHDOG_S` (default `120`, `0` disables)
+  and `MUSE_WATCHDOG_FAILS` (default `3`).
+
+### Internal vs. external watchdog
+
+| Watchdog | Runs | Covers | Alert after | Output |
+|---|---|---|---|---|
+| Internal (`muse/metrics.py`) | In-process loop in lifespan | Sick session or protocol (cheap `GET /identity` via pool, no generation) | `MUSE_WATCHDOG_FAILS` consecutive failures (default `3`), once per burst | Loud log line + `watchdog_alerta` in `metrics_history.jsonl` |
+| External (`scripts/watchdog.py`) | Out-of-process via Scheduled Task (every 5 min) | Dead process, closed port, hung event loop (`GET /healthz` with Bearer key; optional `--chat` runs a real 1-sentence generation, ~2–5s, for diagnostics) | `3` consecutive failures (tracked in `watchdog_state.json`) | Alert record in `watchdog.jsonl` + exit code `0` (ok) / `1` (fail) |
+
+Register the external watchdog on Windows (adjust paths to your install):
+
+```powershell
+$action   = New-ScheduledTaskAction -Execute "<python>" `
+                                      -Argument '"<repo>\scripts\watchdog.py"' `
+                                      -WorkingDirectory "<repo>"
+$trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date) `
+                                       -RepetitionInterval (New-TimeSpan -Minutes 5)
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+              -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "muse-gateway-watchdog" -Action $action `
+                       -Trigger $trigger -Settings $settings -Force
+```
+
+Manual run: `python scripts\watchdog.py [--chat] [--verbose]`.
+
+### `GET /metrics`
+
+Protected by the API key. Returns the last `tail` records (default `100`,
+cap `500`) from `metrics_history.jsonl` plus best-effort `5min` and `1h`
+aggregates over the returned turns:
+
+```json
+{
+  "now": 1765936800.12,
+  "tail": 100,
+  "agregados": {
+    "5min": {"turnos": 4, "erros": 0, "dur_ms_mediana": 6420, "dur_ms_max": 11850, "ttft_ms_mediana": 2310},
+    "1h":   {"turnos": 18, "erros": 1, "dur_ms_mediana": 5900, "dur_ms_max": 19400, "ttft_ms_mediana": 2180}
+  },
+  "registros": [
+    {"ev": "turn", "ts": 1765936790.4, "dur_ms": 6420, "ok": true, "protocol": "openai", "session": "a1b2c3d4", "turn_id": "...", "ttft_ms": 2310, "chunks": 14, "chars": 512, "phase": "done"},
+    {"ev": "snapshot", "ts": 1765936740.1, "probe_ok": true, "probe_ms": 185, "erro": null, "stats": {"pool": {}, "media": {}, "protocol": {}, "watchdog": {}}}
+  ]
+}
+```
+
 ## Security
 
 The gateway exposes your entire Muse session, so it is locked down by
@@ -505,6 +580,8 @@ default:
 | `muse/transport.py` | RPC over Noise: request/response, body chunks, reassembly |
 | `muse/client.py` | Token, wake, WebSocket, handshake, dispatcher, session materialization, chat/continue_turn, per-connection tool registry, invoke-result |
 | `muse/bridge.py` | OpenAI/Anthropic schema conversion, history normalization/flattening, image extraction |
+| `muse/metrics.py` | Rotating JSONL metrics history, protocol-drift tripwire, internal watchdog loop |
+| `scripts/watchdog.py` | External out-of-process watchdog probe (for Scheduled Task) |
 | `opencode.example.json` | Example OpenCode provider config |
 | `sessions.json` | Persistent `conv_key -> session` map (runtime, local) |
 | `gateway-nodes.json` | Fixed node UUIDs for pool slots (runtime, local) |

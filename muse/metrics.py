@@ -1,0 +1,199 @@
+"""Observabilidade do gateway (fase 3 do backlog): historico de
+metricas, tripwire de drift de protocolo e watchdog interno.
+
+Pecas:
+
+1. MetricsHistory — JSONL rotativo no state dir (mesmo padrao do
+   journal de resiliencia: append-only, rotacao por tamanho, falha de
+   I/O NUNCA derruba o fluxo que registra). Dois tipos de registro:
+   turn (fim de turno: duracao, ttft, outcome) e snapshot (pool,
+   rescue, keepalive, media, protocolo, watchdog — tirado a cada probe
+   do watchdog).
+2. PROTOCOL_STATS/note_event — contador por nome de evento visto no
+   parse do client + registro de eventos FORA do vocabulario conhecido
+   (delta.*/task.*/client.*/media.*). O backend e reverse-engineered:
+   se a muse renomear/sumir com um evento, aparece aqui ANTES de virar
+   sintoma confuso (rescue looping, media 502).
+3. watchdog_loop — probe barato (identity, sem geracao) a cada
+   MUSE_WATCHDOG_S; N falhas consecutivas (MUSE_WATCHDOG_FAILS,
+   default 3) = ALERTA: print alto + registro no historico. O probe
+   interno cobre sessao/protocolo doente; o EXTERNO
+   (scripts/watchdog.py + Scheduled Task) cobre processo travado
+   (event loop bloqueado nao roda watchdog interno).
+
+Tudo aqui e best-effort: nenhuma funcao levanta pro chamador.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+
+# ---------- tripwire de drift de protocolo ----------
+
+# Vocabulario conhecido (probes + codigo de parse). Prefixo novo no
+# backend = entra em "desconhecidos" ate ser adicionado aqui de proposito.
+KNOWN_PREFIXES = ("delta.", "task.", "client.", "media.", "presence.",
+                  "command.", "session.")
+_MAX_EVENT_NAMES = 64  # teto anti-crecimento (payload adversario)
+
+PROTOCOL_STATS = {"total": 0, "eventos": {}, "desconhecidos": {},
+                  "ultimo_desconhecido": None}
+
+
+def note_event(name) -> None:
+    """Conta um evento visto no parse; eventos fora do vocabulario
+    conhecido vao para 'desconhecidos' (sinal de drift). Nunca levanta.
+    """
+    if not isinstance(name, str) or not name:
+        return
+    st = PROTOCOL_STATS
+    st["total"] += 1
+    ev = st["eventos"]
+    if name in ev or len(ev) < _MAX_EVENT_NAMES:
+        ev[name] = ev.get(name, 0) + 1
+    if name.startswith(KNOWN_PREFIXES):
+        return
+    desc = st["desconhecidos"]
+    if name in desc or len(desc) < _MAX_EVENT_NAMES:
+        desc[name] = desc.get(name, 0) + 1
+    st["ultimo_desconhecido"] = {"event": name[:64], "ts": time.time()}
+
+
+def protocol_summary() -> dict:
+    """Resumo pro /healthz e snapshots: desconhecidos + top 8 eventos."""
+    desc = PROTOCOL_STATS["desconhecidos"]
+    ev = PROTOCOL_STATS["eventos"]
+    top = sorted(ev.items(), key=lambda kv: -kv[1])[:8]
+    return {"total": PROTOCOL_STATS["total"],
+            "desconhecidos": desc,
+            "ultimo_desconhecido": PROTOCOL_STATS["ultimo_desconhecido"],
+            "top_eventos": top}
+
+
+# ---------- historico de metricas (JSONL rotativo) ----------
+
+
+class MetricsHistory:
+    """Append-only JSONL com rotacao por tamanho (.old). Falha de I/O
+    vira print — o registrador (turno/probe) nunca derruba."""
+
+    def __init__(self, path: Path, max_bytes: int = 5 * 1024 * 1024):
+        self.path = Path(path)
+        self.max_bytes = max_bytes
+
+    def append(self, rec: dict) -> bool:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if (self.path.exists()
+                    and self.path.stat().st_size > self.max_bytes):
+                old = self.path.with_suffix(self.path.suffix + ".old")
+                os.replace(self.path, old)
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=True,
+                                   default=str) + "\n")
+            return True
+        except Exception as e:
+            print(f"[metrics] falha no historico: {e!r}", flush=True)
+            return False
+
+    def tail(self, n: int = 100) -> list[dict]:
+        """Ultimos n registros (leitura resiliente: linha corrompida
+        e pulada)."""
+        out: list[dict] = []
+        try:
+            with self.path.open("r", encoding="utf-8",
+                                errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        out.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        except FileNotFoundError:
+            return []
+        except Exception as e:
+            print(f"[metrics] falha lendo historico: {e!r}", flush=True)
+            return out
+        return out[-max(0, int(n)):] if n else out
+
+
+# ---------- watchdog interno ----------
+
+# Contadores expostos no /healthz ("watchdog") e nos snapshots.
+WATCHDOG = {"probes": 0, "falhas_consecutivas": 0, "alertas": 0,
+            "ultimo_ok_ts": None, "ultimo_erro": None}
+
+
+async def _probe_once(probe) -> tuple[bool, str | None, float]:
+    """Roda um probe; devolve (ok, erro, duracao_ms). Probe levantando
+    e tratado como falha (nunca mata o loop)."""
+    t0 = time.monotonic()
+    try:
+        ok = bool(await probe())
+        err = None if ok else "probe devolveu falso"
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        ok, err = False, repr(e)[:200]
+    return ok, err, round((time.monotonic() - t0) * 1000)
+
+
+async def watchdog_loop(probe, history: MetricsHistory | None,
+                        snapshot_fn=None, interval: float | None = None,
+                        max_fails: int | None = None) -> None:
+    """Probe periodico (identity — barato, sem geracao) + snapshot no
+    historico. Dorme PRIMEIRO: o startup ja exercita a sessao (prewarm/
+    token), o probe importa na escala de minutos.
+
+    N falhas CONSECUTIVAS (default 3) = alerta: print alto + registro
+    "watchdog_alerta" no historico. O alerta dispara uma vez por rajada
+    (na probe N, nao a cada falha seguinte) e o contador zera no
+    primeiro ok. CancelledError encerra limpo (shutdown do lifespan).
+    """
+    if interval is None:
+        interval = float(os.environ.get("MUSE_WATCHDOG_S", "120") or 0)
+    if interval <= 0:
+        return
+    if max_fails is None:
+        try:
+            max_fails = max(1, int(os.environ.get("MUSE_WATCHDOG_FAILS",
+                                                  "3")))
+        except ValueError:
+            max_fails = 3
+    while True:
+        await asyncio.sleep(interval)
+        ok, err, dur_ms = await _probe_once(probe)
+        wd = WATCHDOG
+        wd["probes"] += 1
+        rec = {"ev": "snapshot", "ts": time.time(), "probe_ok": ok,
+               "probe_ms": dur_ms, "erro": err}
+        if ok:
+            wd["falhas_consecutivas"] = 0
+            wd["ultimo_ok_ts"] = time.time()
+            wd["ultimo_erro"] = None
+        else:
+            wd["falhas_consecutivas"] += 1
+            wd["ultimo_erro"] = err
+            if wd["falhas_consecutivas"] == max_fails:
+                wd["alertas"] += 1
+                print(f"[{_now()}] [watchdog] *** ALERTA *** probe falhou "
+                      f"{max_fails}x consecutivas: {err}", flush=True)
+                rec["ev"] = "watchdog_alerta"
+                rec["falhas_consecutivas"] = wd["falhas_consecutivas"]
+        if snapshot_fn is not None:
+            try:
+                rec["stats"] = snapshot_fn()
+            except Exception as e:
+                rec["stats_err"] = repr(e)[:120]
+        if history is not None:
+            history.append(rec)
+
+
+def _now() -> str:
+    return time.strftime("%H:%M:%S")

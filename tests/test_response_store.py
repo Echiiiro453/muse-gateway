@@ -328,7 +328,7 @@ def test_run_chat_round_journala_start_e_end(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_state_file",
                         lambda name: tmp_path / name)
 
-    async def fake_impl(request, body, protocol, result):
+    async def fake_impl(request, body, protocol, result, turn_id=None):
         yield ("text", "ola")
         result["text"] = "ola"
         result["calls"] = None
@@ -359,7 +359,7 @@ def test_run_chat_round_journala_end_em_erro(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_state_file",
                         lambda name: tmp_path / name)
 
-    async def fake_impl(request, body, protocol, result):
+    async def fake_impl(request, body, protocol, result, turn_id=None):
         yield ("text", "parcial")
         raise RuntimeError("backend caiu")
 

@@ -18,6 +18,8 @@ from urllib.parse import urlencode
 import requests
 import websockets
 
+from . import metrics
+
 from .noise import NoiseXX
 from .transport import NoiseTransport, Response
 
@@ -1377,6 +1379,10 @@ class MuseClient:
                                     # nao pode derrubar o generator (o
                                     # finally cancelaria a geracao em curso)
                                     continue
+                                # observabilidade (fase 3): drift de
+                                # protocolo — evento fora do vocabulario
+                                # conhecido aparece em PROTOCOL_STATS
+                                metrics.note_event(name)
                                 p = ev.get("payload")
                                 if not isinstance(p, dict):
                                     p = {}  # muse B2: payload lixo vira vazio
@@ -1734,6 +1740,7 @@ class MuseClient:
                         if not isinstance(name, str):
                             # muse B1 (ver chat()): lixo de protocolo
                             continue
+                        metrics.note_event(name)  # drift (fase 3)
                         p = ev.get("payload")
                         if not isinstance(p, dict):
                             p = {}  # muse B2: payload lixo vira vazio

@@ -43,6 +43,7 @@ from fastapi.responses import StreamingResponse, JSONResponse, Response
 
 from muse.client import MuseClient, MuseError, _ws_alive
 from muse import bridge, presence, responses_bridge
+from muse import metrics as _metrics
 
 
 def _state_file(name: str) -> Path:
@@ -239,6 +240,37 @@ async def _keepalive_loop(interval: float | None = None) -> None:
         await _keepalive_once()
 
 
+# ---------- observabilidade: probe e snapshot do watchdog (fase 3) ----------
+
+
+async def _watchdog_probe() -> bool:
+    """Probe barato do watchdog interno: identity via pool (mesmo caminho
+    do /healthz — respeita session auto/fixed). Sem geracao. Levantar
+    aqui e falha (metrics._probe_once captura)."""
+    pool: ConnPool = state["pool"]
+    cfg = state.get("session", "auto")
+    key = "__fixed__" if cfg != "auto" else "__control__"
+    async with pool.acquire(key) as entry:
+        status, _body = await entry.client.request("GET", "/identity",
+                                                   timeout=15)
+        return status == 200
+
+
+def _watchdog_snapshot() -> dict:
+    """Estado interno completo pra o snapshot do historico (ev=snapshot)."""
+    pool: ConnPool = state.get("pool")
+    return {
+        "pool": pool.stats() if pool else None,
+        "rescue": dict(_RESCUE),
+        "keepalive": dict(_KEEPALIVE),
+        "media": dict(_MEDIA_STATS),
+        "protocol": _metrics.protocol_summary(),
+        "watchdog": dict(_metrics.WATCHDOG),
+        "sessions": len(state.get("sessions") or {}),
+        "mapa_media": len(state.get("media_map") or {}),
+    }
+
+
 class _BodyTooLarge(Exception):
     """Body excedeu 64MB lendo em chunks (S2 do review seguranca)."""
 
@@ -399,6 +431,21 @@ async def lifespan(_app: FastAPI):
             state["cookies_file"], shared=state["pool"].shared_token)
         state["keepalive_task"] = asyncio.get_running_loop().create_task(
             _keepalive_loop(keepalive_s))
+    # observabilidade (fase 3): historico de metricas + watchdog interno.
+    # Probe = identity via pool (barato, sem geracao) — cobre sessao/
+    # protocolo doente; processo TRAVADO (event loop bloqueado) e coberto
+    # pelo watchdog EXTERNO (scripts/watchdog.py + Scheduled Task), que
+    # bate no /healthz via HTTP. Snapshot do estado interno vai pro
+    # historico a cada probe (ev=snapshot) — tendencia, nao so instante.
+    if "metrics_history" not in state:
+        state["metrics_history"] = _metrics.MetricsHistory(
+            _state_file("metrics_history.jsonl"))
+    watchdog_s = _env_seconds("MUSE_WATCHDOG_S", 120.0)
+    if watchdog_s > 0 and "watchdog_task" not in state:
+        state["watchdog_task"] = asyncio.get_running_loop().create_task(
+            _metrics.watchdog_loop(_watchdog_probe,
+                                   state["metrics_history"],
+                                   _watchdog_snapshot, interval=watchdog_s))
     # presenca persistente read-only (spec v1): conexao dedicada FORA do
     # pool, atras de MUSE_PRESENCE (default off = zero task, zero
     # registro, comportamento identico). Ver muse/presence.py.
@@ -418,7 +465,8 @@ async def lifespan(_app: FastAPI):
           f"cached_sessions={len(state['sessions'])} "
           f"agent_discipline={AGENT_DISCIPLINE_ENABLED} "
           f"keepalive={_env_seconds('MUSE_KEEPALIVE_S', 600.0):g}s "
-          f"sse_keepalive={_env_seconds('MUSE_SSE_KEEPALIVE_S', 15.0):g}s",
+          f"sse_keepalive={_env_seconds('MUSE_SSE_KEEPALIVE_S', 15.0):g}s "
+          f"watchdog={_env_seconds('MUSE_WATCHDOG_S', 120.0):g}s",
           flush=True)
     try:
         yield
@@ -430,6 +478,10 @@ async def lifespan(_app: FastAPI):
             pr_task.cancel()
             await asyncio.gather(pr_task, return_exceptions=True)
         state.pop("presence_client", None)
+        wd_task = state.pop("watchdog_task", None)
+        if wd_task is not None:
+            wd_task.cancel()
+            await asyncio.gather(wd_task, return_exceptions=True)
         ka_task = state.pop("keepalive_task", None)
         if ka_task is not None:
             ka_task.cancel()
@@ -1681,7 +1733,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                       invoke_results: list | None = None,
                       pre_text: str = "",
                       items: list | None = None,
-                      media_seen: set | None = None):
+                      media_seen: set | None = None,
+                      turn_id: str | None = None):
     """Itera client.chat()/continue_turn() com ping enquanto a Muse 'pensa'.
 
     listen_only=True: continuação pós-invoke — envia os invoke-results (com
@@ -1713,6 +1766,9 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
         "tool": None,
         "other_events": {},
         "finished": None,
+        # observabilidade (fase 3): amarra o rec do /live ao registro de
+        # fim de turno no historico de metricas
+        "turn_id": turn_id,
     }
     _t0 = time.monotonic()
     LIVE_TURNS.appendleft(rec)  # maxlen evicta sozinho
@@ -2404,6 +2460,14 @@ def _make_media_rewriter(request: Request):
 
 _MEDIA_LOCK_REFS: dict[str, int] = {}  # sha -> refs ativos do lock
 
+# Observabilidade (fase 3): contadores do proxy de media — /healthz
+# ("media") e snapshots do watchdog. fetches = tentativas; falhas =
+# path invalido/sem pool/erro/parcial/status!=200; bytes = soma dos
+# downloads completos; serves/serve_502 = respostas do endpoint
+# /media/<token>.
+_MEDIA_STATS = {"fetches": 0, "falhas": 0, "bytes": 0, "serves": 0,
+                "serve_502": 0}
+
 
 def _media_lock(sha: str) -> asyncio.Lock:
     """Lock por sha com refcount: o chamador DEVE chamar
@@ -2440,12 +2504,18 @@ async def _media_fetch(url: str) -> tuple[bytes, bool]:
     muse M6 (r6): client.request devolvia corpo PARCIAL (timeout/reset
     no meio) indistinguivel de completo — request_full propaga o
     end_body e impoe o teto de bytes DURANTE a recepcao (default
-    256MB, MUSE_MEDIA_MAX_BYTES), nao depois da RAM ja consumida."""
+    256MB, MUSE_MEDIA_MAX_BYTES), nao depois da RAM ja consumida.
+
+    Observabilidade (fase 3): cada tentativa alimenta _MEDIA_STATS
+    (exposto no /healthz e nos snapshots)."""
+    _MEDIA_STATS["fetches"] += 1
     path = _vm_media_path(url)
     if path is None:
+        _MEDIA_STATS["falhas"] += 1
         return b"", False
     pool = state.get("pool")
     if pool is None:
+        _MEDIA_STATS["falhas"] += 1
         return b"", False
     cap = _env_seconds("MUSE_MEDIA_MAX_BYTES", 256 * 1024 * 1024)
     t0 = time.monotonic()
@@ -2454,16 +2524,20 @@ async def _media_fetch(url: str) -> tuple[bytes, bool]:
             status, data, complete = await entry.client.request_full(
                 "GET", path, timeout=120, cap=int(cap) if cap else 0)
     except Exception as e:
+        _MEDIA_STATS["falhas"] += 1
         print(f"[media] fetch falhou: {e!r}", flush=True)
         return b"", False
     dt = time.monotonic() - t0
     if not complete:
+        _MEDIA_STATS["falhas"] += 1
         print(f"[media] corpo incompleto ({len(data)}B, sem end_body) "
               f"em {dt:.1f}s — descartado", flush=True)
         return b"", False
     if status != 200:
+        _MEDIA_STATS["falhas"] += 1
         print(f"[media] fetch {status} em {dt:.1f}s", flush=True)
         return b"", False
+    _MEDIA_STATS["bytes"] += len(data)
     print(f"[media] fetch {status} {len(data)}B em {dt:.1f}s", flush=True)
     return data, True
 
@@ -2717,7 +2791,7 @@ async def _client_gone(request: Request) -> bool:
 
 
 async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
-                               result: dict):
+                               result: dict, turn_id: str | None = None):
     """Uma rodada de chat. Yields ('text', str) | ('invoke', payload) | ping.
 
     Fluxo nativo: registra tools como device_commands; a Muse chama via
@@ -2867,7 +2941,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             request, entry.client, "", listen_only=True,
                             session_id=session_id,
                             invoke_results=to_send, pre_text=pre_text,
-                            media_seen=round_media_seen):
+                            media_seen=round_media_seen,
+                            turn_id=turn_id):
                         if kind == "ping":
                             yield ("ping", None)
                             continue
@@ -2955,7 +3030,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             async for kind, ev in chat_events(
                                     request, entry.client, TURN_NUDGE,
                                     session_id=session_id,
-                                    media_seen=round_media_seen):
+                                    media_seen=round_media_seen,
+                                    turn_id=turn_id):
                                 if kind == "ping":
                                     yield ("ping", None)
                                     continue
@@ -3158,7 +3234,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 async for kind, ev in chat_events(request, client, prompt,
                                                   session_id=session_id,
                                                   items=items,
-                                                  media_seen=round_media_seen):
+                                                  media_seen=round_media_seen,
+                                                  turn_id=turn_id):
                     if kind == "ping":
                         yield ("ping", None)
                         continue
@@ -3280,7 +3357,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     async for kind, ev in chat_events(
                             request, client, nudge_prompt,
                             session_id=session_id,
-                            media_seen=round_media_seen):
+                            media_seen=round_media_seen,
+                            turn_id=turn_id):
                         if kind == "ping":
                             yield ("ping", None)
                             continue
@@ -3396,6 +3474,37 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             result["calls"] = calls
 
 
+def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
+                  session, pck) -> None:
+    """Registro de fim de turno no historico de metricas (fase 3).
+
+    Enriquecido (best-effort) com ttft/chunks/chars/phase do rec do
+    /live amarrado por turn_id — se turnos paralelos evictarem o rec
+    do deque (maxlen 8), os campos ficam None e a duracao/outcome
+    (medidos AQUI, nao no rec) seguem precisos. Falha nunca derruba.
+    """
+    try:
+        hist = state.get("metrics_history")
+        if hist is None:
+            return
+        rec = next((t for t in LIVE_TURNS if t.get("turn_id") == turn_id),
+                   None)
+        hist.append({
+            "ev": "turn", "ts": time.time(),
+            "dur_ms": round((time.monotonic() - t0) * 1000),
+            "ok": ok, "protocol": protocol,
+            "session": (session or "?")[:8],
+            "pck": (str(pck)[:64] if pck else None),
+            "turn_id": turn_id,
+            "ttft_ms": rec.get("ttft_ms") if rec else None,
+            "chunks": rec.get("chunks") if rec else None,
+            "chars": rec.get("chars") if rec else None,
+            "phase": rec.get("phase") if rec else None,
+        })
+    except Exception as e:
+        print(f"[metrics] falha no registro de turno: {e!r}", flush=True)
+
+
 async def run_chat_round(request: Request, body: dict, protocol: str,
                          result: dict):
     """run_chat_round com journal de resiliencia (start/end).
@@ -3422,7 +3531,9 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
     _journal_append({"ev": "start", "id": turn_id, "ts": time.time(),
                      "pck": pck, "session": session,
                      "protocol": protocol})
-    agen = _run_chat_round_impl(request, body, protocol, result)
+    agen = _run_chat_round_impl(request, body, protocol, result,
+                                turn_id=turn_id)
+    _t_start = time.monotonic()
     ok = False
     try:
         async for item in agen:
@@ -3439,6 +3550,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             # e virando falso orfao no boot seguinte.
             _journal_append({"ev": "end", "id": turn_id, "ts": time.time(),
                              "ok": ok})
+            _metrics_turn(turn_id, _t_start, ok, protocol, session, pck)
 
 
 def _parse_params(params_json) -> dict:
@@ -3506,9 +3618,11 @@ def _oa_err(status: int, message: str, etype: str):
 
 @app.get("/media/{token}")
 async def media_proxy(token: str):
+    _MEDIA_STATS["serves"] += 1
     info = _media_map().get(token)
     if not isinstance(info, dict) or \
             not isinstance(info.get("url"), str) or not info["url"]:
+        _MEDIA_STATS["serve_502"] += 1
         return _oa_err(404, "media desconhecida ou expirada",
                        "invalid_request_error")
     # muse M7: token nao expirava enquanto o processo vivesse (cleanup
@@ -3519,11 +3633,13 @@ async def media_proxy(token: str):
     except (TypeError, ValueError):
         age = float("inf")
     if ttl_s > 0 and age > ttl_s:
+        _MEDIA_STATS["serve_502"] += 1
         return _oa_err(404, "media desconhecida ou expirada",
                        "invalid_request_error")
     mime = _media_mime_clean(info.get("mime"))
     data = await _media_load(info)
     if not data:
+        _MEDIA_STATS["serve_502"] += 1
         return _oa_err(502, "anexo indisponivel na VM (pode ter "
                        "expirado — gere novamente)", "api_error")
     return Response(content=data, media_type=mime,
@@ -4113,6 +4229,9 @@ async def healthz():
                     "noise": client.ws is not None, "version": "0.5.0",
                     "pool": pool.stats(), "rescue": dict(_RESCUE),
                     "keepalive": dict(_KEEPALIVE),
+                    "media": dict(_MEDIA_STATS),
+                    "protocol": _metrics.protocol_summary(),
+                    "watchdog": dict(_metrics.WATCHDOG),
                     "presence_invokes":
                         presence.PRESENCE_STATS["presence_invokes"],
                     "presence_denied":
@@ -4121,6 +4240,9 @@ async def healthz():
         return {"ok": False, "error": str(e), "version": "0.5.0",
                 "pool": pool.stats(), "rescue": dict(_RESCUE),
                 "keepalive": dict(_KEEPALIVE),
+                "media": dict(_MEDIA_STATS),
+                "protocol": _metrics.protocol_summary(),
+                "watchdog": dict(_metrics.WATCHDOG),
                 "presence_invokes":
                     presence.PRESENCE_STATS["presence_invokes"],
                 "presence_denied":
@@ -4201,6 +4323,46 @@ async def live_data():
         "pool": pool.stats() if pool else None,
         "turns": [dict(t) for t in LIVE_TURNS],
     }
+
+
+@app.get("/metrics")
+async def metrics_endpoint(tail: int = 100):
+    """Historico de metricas (fase 3): ultimos `tail` registros do
+    metrics_history.jsonl (turn/snapshot/watchdog_alerta) + agregados
+    de 5min/1h sobre os turnos. Protegido pelo GatewayGuard (API key).
+
+    tail limitado a 500 (payload cap); agregados sao best-effort sobre
+    o TAIL lido (janela real = quanto houver no arquivo, cap 5MB)."""
+    hist = state.get("metrics_history")
+    if hist is None:
+        return {"error": "historico nao inicializado"}
+    try:
+        tail = int(tail)
+    except (TypeError, ValueError):
+        tail = 100
+    tail = max(1, min(tail, 500))
+    recs = hist.tail(tail)
+    now = time.time()
+
+    def _agg(window_s: float) -> dict:
+        rs = [r for r in recs if r.get("ev") == "turn"
+              and isinstance(r.get("ts"), (int, float))
+              and now - r["ts"] <= window_s]
+        durs = [r["dur_ms"] for r in rs if isinstance(r.get("dur_ms"),
+                                                     (int, float))]
+        ttfts = [r["ttft_ms"] for r in rs if isinstance(r.get("ttft_ms"),
+                                                       (int, float))]
+        return {"turnos": len(rs),
+                "erros": sum(1 for r in rs if not r.get("ok")),
+                "dur_ms_mediana": (sorted(durs)[len(durs) // 2]
+                                   if durs else None),
+                "dur_ms_max": max(durs) if durs else None,
+                "ttft_ms_mediana": (sorted(ttfts)[len(ttfts) // 2]
+                                    if ttfts else None)}
+
+    return {"now": now, "tail": len(recs),
+            "agregados": {"5min": _agg(300), "1h": _agg(3600)},
+            "registros": recs}
 
 
 @app.get("/debug/tasks")
