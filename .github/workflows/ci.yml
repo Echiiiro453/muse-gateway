@@ -25,7 +25,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build image
-        run: docker build -t muse-gateway .
+        # retry: 429 do registry e transiente; segunda tentativa apos
+        # janela de throttle costuma passar
+        run: |
+          for i in 1 2 3; do
+            if docker build -t muse-gateway .; then exit 0; fi
+            echo "build falhou (tentativa $i); aguardando 30s"
+            sleep 30
+          done
+          exit 1
       - name: Smoke test (container starts, guard fails closed, key generated)
         run: |
           printf '# Netscape HTTP Cookie File\n.metaservices.apple.com\tTRUE\t/\tTRUE\t0\tplaceholder\tplaceholder\n' > cookies-smoke.txt

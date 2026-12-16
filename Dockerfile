@@ -4,7 +4,14 @@
 # Netscape em runtime (compose: bind mount read-only) e aponte MUSE_COOKIES
 # para o caminho dentro do container (default abaixo: /app/cookies-muse.txt).
 
-FROM python:3.13-slim
+# Base via mirror publico do Google (read-through cache do Docker Hub).
+# O Docker Hub aplica rate-limit por IP aos pulls ANONIMOS, e os runners
+# do GitHub Actions compartilham pools de IP muito reutilizados — CI
+# quebrando com "429 Too Many Requests: too many failed login attempts"
+# no fetch do oauth token (runs #52/#53, 16/12). O mirror nao tem esse
+# throttle e nao exige segredos. Se um dia sumir, voltar pra
+# python:3.13-slim direto (e/ou autenticar com DOCKERHUB_TOKEN).
+FROM mirror.gcr.io/library/python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
