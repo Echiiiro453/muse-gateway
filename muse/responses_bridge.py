@@ -42,6 +42,18 @@ def _log(msg: str) -> None:
     print(f"[responses] {msg}", flush=True)
 
 
+def _diag(value, limit: int = 220) -> str:
+    """Serializa valor p/ log de diagnostico, truncado (nunca vazar
+    megabytes de instructions no log)."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:
+        text = repr(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"...[+{len(text) - limit} chars]"
+
+
 def estimate_tokens(text: str) -> int:
     """Mesma formula de server.estimate_tokens (fallback local).
 
@@ -453,6 +465,15 @@ def responses_request_to_openai(body) -> dict:
     instructions = body.get("instructions")
     if instructions is not None and not isinstance(instructions, str):
         raise ValueError("instructions deve ser string")
+    _raw = body.get("input")
+    _log("[diag] stream=%r model=%r user=%r pck=%r meta=%s input=%s instr=%d"
+         % (body.get("stream"), model,
+            body.get("user"), body.get("prompt_cache_key"),
+            _diag(body.get("client_metadata")),
+            ("list:%d" % len(_raw)) if isinstance(_raw, list)
+            else (("str:%d" % len(_raw)) if isinstance(_raw, str)
+                  else repr(_raw)),
+            len(instructions) if isinstance(instructions, str) else 0))
 
     messages = []
     if instructions and instructions.strip():
