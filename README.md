@@ -290,10 +290,33 @@ flattened by the backend.
 | `MUSE_AGENT_DISCIPLINE` | `1` | Inject an agent-discipline block into every prompt's system section (stops intent-only preamble turns; set `0` to disable) |
 | `MUSE_KEEPALIVE_S` | `600` | Seconds between cookie-session renewals (`GET /api/session`, rotated cookies merged back into the cookie file atomically). `0` disables |
 | `MUSE_SSE_KEEPALIVE_S` | `15` | Seconds between SSE `: keepalive` comments while waiting for the first token. `0` disables |
+| `MUSE_PRESENCE` | `0` | Persistent paired presence node (read-only file access for Muse web/app chats) — `1` enables. See "Persistent presence" below |
+| `MUSE_PRESENCE_ROOTS` | your `Downloads` | Semicolon-separated root allowlist for the presence node's file commands |
 
 `GET /healthz` (requires the API key) reports VM status, Noise state and pool
 statistics. `GET /debug/tasks` (same API key) dumps suspended asyncio task
 stacks and per-entry pool state — use it to diagnose hung handlers.
+
+## Persistent presence (read-only paired node)
+
+With `MUSE_PRESENCE=1` the gateway keeps a dedicated paired node online
+(`muse-gateway-presence`, outside the connection pool) registered with
+read-only commands: `list_dir`, `stat`, `read_text`, `zip_list`,
+`zip_read_text` (zips are processed in memory — never extracted to disk).
+Conversations in the Muse web/app can then read allowed folders on your
+machine through Meta's paired-device routing — no chat needs to pass
+through the gateway, and the node stays online while idle (automatic
+reconnect with backoff).
+
+Security model — the executor is the boundary: root allowlist
+(`MUSE_PRESENCE_ROOTS`, semicolon-separated; default: your `Downloads`),
+secret denylist (`.env*`, cookies, `.ssh`, browser profiles... rejected
+even through symlinks), byte caps and zip-bomb protection, 30
+invokes/min rate limit, 10s timeout, an audit log line per invoke and
+`presence_invokes` / `presence_denied` counters in `/healthz`. Shell and
+write are never registered on this node — if writing is ever added, it
+will be a different node, a different flag, a different decision.
+`MUSE_PRESENCE=0` (default) disables everything.
 
 ## Native tool calling
 

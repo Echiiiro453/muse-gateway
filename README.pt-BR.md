@@ -293,11 +293,34 @@ schemas de funcao achatados pelo backend.
 | `MUSE_AGENT_DISCIPLINE` | `1` | Injeta bloco de disciplina de agente no system de todo prompt (impede turnos de preambulo sem acao; use `0` para desativar) |
 | `MUSE_KEEPALIVE_S` | `600` | Segundos entre renovacoes da sessao de cookies (`GET /api/session`, cookies rotacionados mergeados de volta no arquivo atomicamente). `0` desliga |
 | `MUSE_SSE_KEEPALIVE_S` | `15` | Segundos entre comentarios SSE `: keepalive` enquanto espera o primeiro token. `0` desliga |
+| `MUSE_PRESENCE` | `0` | Node pareado de presenca persistente (acesso read-only a arquivos para chats do muse.ai web/app) — `1` ativa. Veja "Presenca persistente" abaixo |
+| `MUSE_PRESENCE_ROOTS` | seu `Downloads` | Allowlist de raizes (separadas por `;`) para os comandos de arquivo do node de presenca |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
 estatisticas do pool. `GET /debug/tasks` (mesma API key) despeja as stacks
 das tasks asyncio suspensas e o estado de cada entrada do pool — use para
 diagnosticar handlers travados.
+
+## Presenca persistente (node pareado read-only)
+
+Com `MUSE_PRESENCE=1` o gateway mantem um node pareado dedicado sempre
+online (`muse-gateway-presence`, fora do pool de conexoes) registrado com
+comandos somente-leitura: `list_dir`, `stat`, `read_text`, `zip_list`,
+`zip_read_text` (zips sao processados em memoria — nunca extraidos para
+disco). Conversas no muse.ai (web/app) passam a ler pastas permitidas do
+seu PC via roteamento de dispositivos pareados da Meta — nenhuma conversa
+precisa passar pelo gateway, e o node fica online mesmo idle
+(reconexao automatica com backoff).
+
+Modelo de seguranca — a contencao mora no executor: allowlist de raizes
+(`MUSE_PRESENCE_ROOTS`, separadas por `;`; default: seu `Downloads`),
+denylist de segredos (`.env*`, cookies, `.ssh`, perfis de browser...
+rejeitados inclusive via symlink), caps de bytes e protecao anti
+zip-bomb, rate-limit de 30 invokes/min, timeout de 10s, uma linha de
+auditoria por invoke e contadores `presence_invokes` /
+`presence_denied` no `/healthz`. Shell e escrita nunca sao registrados
+nesse node — se escrita algum dia entrar, sera outro node, outra flag,
+outra decisao. `MUSE_PRESENCE=0` (default) desliga tudo.
 
 ## Tool-calling nativo
 
