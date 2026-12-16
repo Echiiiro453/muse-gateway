@@ -85,3 +85,59 @@ def test_send_expired_error_nunca_propaga_e_passa_reason():
                                     "unroutable: flatten"))  # nao levanta
     assert got["id"] == "inv-9"
     assert got["payload"] == {"error": "unroutable: flatten"}
+
+
+def test_default_reason_resultado_desconhecido():
+    # review externo 16/12: o gateway so sabe que o RESULTADO nao chegou —
+    # nunca que a ferramenta falhou; "gateway timeout" induzia retry cego
+    # de escrita (duplicacao). O default tem que dizer resultado
+    # desconhecido e mandar verificar o alvo antes de repetir.
+    import asyncio
+    from server import _RESULT_UNKNOWN, _send_expired_error
+
+    assert "RESULTADO DESCONHECIDO" in _RESULT_UNKNOWN
+    assert "verifique o estado" in _RESULT_UNKNOWN
+
+    got = {}
+
+    class _Cli:
+        async def invoke_result(self, inv_id, payload):
+            got["payload"] = payload
+
+    asyncio.run(_send_expired_error(_Cli(), "inv-1"))  # sem reason = default
+    assert got["payload"] == {"error": _RESULT_UNKNOWN}
+
+
+def test_orfao_flatten_compoe_resultado_desconhecido():
+    # o pior caso do review: flatten sem tool_results costuma significar
+    # execução JÁ ocorrida com resultado malformado — o erro composto tem
+    # que carregar a semantica de resultado desconhecido, nao "falhou"
+    import asyncio
+    from server import _RESULT_UNKNOWN
+    with open("server.py", encoding="utf-8") as f:
+        src = f.read()
+    # o call site do flatten tem que compor o motivo com a semantica nova
+    assert '"tool_results reconheciveis. " + _RESULT_UNKNOWN' in src
+    assert _RESULT_UNKNOWN.startswith("[gateway]")
+
+
+def test_invoke_result_none_vira_result_unknown():
+    # ramo latente ok=False: se um dia usado para "resultado nao obtido",
+    # nao pode nascer com semantica de falha definitiva (client_failed)
+    import json as _json
+    from muse.client import MuseClient
+
+    got = {}
+
+    async def fake_request(self, method, path, body=None, **kw):
+        got["body"] = body
+        return 200, b"{}"
+
+    c = MuseClient.__new__(MuseClient)
+    c.request = fake_request.__get__(c, MuseClient)
+    import asyncio
+    asyncio.run(c.invoke_result("inv-x", None))
+    body = _json.loads(got["body"])
+    assert body["ok"] is False
+    assert body["error"]["code"] == "result_unknown"
+    assert "verifique" in body["error"]["message"]

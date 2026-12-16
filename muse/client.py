@@ -1408,7 +1408,11 @@ class MuseClient:
         return json.loads(resp)
 
     async def invoke_result(self, invoke_id: str, payload) -> dict:
-        """Responde uma invocacao da Muse (client.invoke -> invoke-result)."""
+        """Responde uma invocacao da Muse (client.invoke -> invoke-result).
+        Ramo ok=False e latente (nenhum call site passa None hoje); se um
+        dia for usado para "resultado nao obtido", o code="result_unknown"
+        evita nascer com semantica de falha definitiva (que induz retry
+        cego de escrita — review externo 16/12)."""
         ok = payload is not None
         if isinstance(payload, (dict, list)):
             payload_json = json.dumps(payload, ensure_ascii=False)
@@ -1420,7 +1424,10 @@ class MuseClient:
             "invoke_id": invoke_id,
             "ok": ok,
             **({"payload_json": payload_json} if ok else
-               {"error": {"code": "client_failed", "message": str(payload)}}),
+               {"error": {"code": "result_unknown",
+                          "message": "resultado nao obtido — pode ter "
+                                     "executado; verifique o estado antes "
+                                     "de repetir escrita"}}),
         }).encode()
         status, resp = await self.request("POST", "/client/invoke-result",
                                           body, timeout=30)

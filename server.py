@@ -970,10 +970,20 @@ def _spawn_bg(coro) -> None:
     t.add_done_callback(_BG_TASKS.discard)
 
 
+_RESULT_UNKNOWN = ("[gateway] RESULTADO DESCONHECIDO — a ferramenta pode ter "
+                   "executado e so o resultado atrasou ou se perdeu. Antes de "
+                   "repetir operacao de escrita (criar/append/insert/edit), "
+                   "verifique o estado atual do alvo (leia-o); repetir sem "
+                   "verificar so e seguro para leitura ou operacao idempotente")
+
+
 async def _send_expired_error(client, inv_id,
-                              reason: str = "gateway timeout") -> None:
+                              reason: str = _RESULT_UNKNOWN) -> None:
     """Erro de invoke expirado/orfao, best-effort: NUNCA propaga (o turno
-    ja morreu; reconexao/retry aqui so geraria ruido ou exception orfa)."""
+    ja morreu; reconexao/retry aqui so geraria ruido ou exception orfa).
+    Semantica (review externo 16/12): o gateway so sabe que o RESULTADO
+    nao chegou — nunca que a ferramenta falhou; escrita pode ter
+    executado, e "falhou" induz retry cego = registro duplicado."""
     try:
         await client.invoke_result(inv_id, {"error": reason})
     except Exception:
@@ -1052,7 +1062,9 @@ TURN_NUDGE = ("(Sistema: o turno anterior terminou sem resposta completa. "
               "completo que a tarefa pede — sem preâmbulo, sem anunciar "
               "ações. Se o resultado final JÁ foi entregue no turno anterior, "
               "repita-o integralmente agora. Se ainda faltar dado essencial, "
-              "faça AGORA a chamada de ferramenta que falta.)")
+              "faça AGORA a chamada de ferramenta que falta. Se uma operação "
+              "de escrita já foi executada neste turno, NÃO a repita sem "
+              "antes verificar o estado atual do alvo.)")
 
 # Variante para tool_choice exigido: campo A/B do teste da regra 6
 # (15/12) mostraram o pior comportamento possivel — o modelo NAO chama a
@@ -1675,7 +1687,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                         _spawn_bg(_send_expired_error(
                             e.client, k,
                             "unroutable: historico achatado sem "
-                            "tool_results reconheciveis"))
+                            "tool_results reconheciveis. " + _RESULT_UNKNOWN))
                         n += 1
                 except Exception:
                     pass
