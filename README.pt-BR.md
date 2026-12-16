@@ -465,6 +465,12 @@ O script reporta TTFT, tempo total e contagem de chunks SSE por round, com
 min/mediana/p95/max e um overhead estimado do gateway relativo a um baseline
 configuravel do backend.
 
+Para testes de campo usando o muse **como subagente** (missoes longas
+multi-etapa, subagents paralelos, canarios de contaminacao cruzada, probes de
+memoria do backend), veja [docs/agent-battery.md](docs/agent-battery.md) —
+inclui os resultados medidos em 15/12/2026 (3/3 agentes paralelos, zero
+contaminacao, um resgate de turno transparente).
+
 ## Limitacoes conhecidas
 
 - Saturacao do pool: acima de `MUSE_MAX_CONNS` turnos ativos simultaneos (ou

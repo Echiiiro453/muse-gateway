@@ -458,6 +458,12 @@ It reports per-round TTFT, total time and SSE chunk counts, with
 min/median/p95/max and an estimated gateway overhead relative to a
 configurable backend baseline.
 
+For field-testing muse **as a subagent** (long multi-step missions,
+parallel subagents, cross-contamination canaries, backend-memory
+probes), see [docs/agent-battery.md](docs/agent-battery.md) — includes
+the 2026-12-15 measured results (3/3 parallel agents, zero
+contamination, one transparent turn rescue).
+
 ## Known limitations
 
 - Pool saturation: above `MUSE_MAX_CONNS` active turns (or pending invokes),
