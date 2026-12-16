@@ -303,3 +303,44 @@ external ledger as source of truth (append-only JSONL + per-artifact
 hashes + idempotent scripts). The agent's own assessment matches:
 degradation appeared in fluidity (interrupted turns, queued invokes),
 not in data coherence or memory.
+
+## Day forensics — log mining snapshot (16/12, post-`1513408`)
+
+Statistical mining of the full day's `gateway.log` (~7k lines in
+scope, 22 boots, two clock eras after the power outage). Top
+findings:
+
+1. **Zero exceptions all day** (0 Traceback / 0 ERROR / 0 5xx)
+   despite a real power outage, 22 boots, PoolBusy bursts and two
+   endurance marathons. All degradation is "soft": dropped invokes
+   (45), invoke TTL expiry (28), `resolved=false` (17), interrupted
+   turns (14) — invisible to anyone watching only HTTP status
+   (622 POSTs, 621 returned 200).
+2. **Invoke accounting does not close + zombie session.** 530
+   invokes seen vs 535 results; 45 dropped with no waiter
+   (`[reader.diag] client.invoke SEM WAITER`). Worst window: one
+   stream dropped 21 invokes over ~53 minutes with regular
+   expiry→purge→flatten cycles — a conversation kept invoking after
+   death, silently.
+3. **Rescue is the main path, half of it false positives.** 319
+   turns served; 165 prompts ≤500 chars (nudge/continuation), a
+   total gap of prompts between 501–2,000 chars, median prompt =
+   459 chars (the nudge itself). 43/80 nudge captures suppressed as
+   repetition (text already streamed).
+4. **Standby pool wastes ~57%**: 237 pre-warmed → 102 adopted,
+   95 evicted unused; PoolBusy 23× always on prewarm, never on a
+   user request. `cached_sessions` fell 20→0 and 43→3 across boots
+   with no log line explaining why.
+5. **Clock forensics**: only 30.9% of log lines carry timestamps;
+   epoch regressed −2h01m34s at the outage (measured from the
+   nudge `t=` fields); the window 07:42–10:00 exists twice in the
+   file. No shutdown lines, no heartbeat — outage duration is
+   unmeasurable from the log alone.
+
+Observability backlog (from the mining): timestamp + boot_id on
+every line; shutdown line with reason + periodic heartbeat; clock-jump
+detection (monotonic vs wall); request/invoke correlation id +
+periodic counter snapshots; single-enum nudge outcome; pool
+occupation/standby age at adopt/evict + cached_sessions drop reason;
+latency per route in access lines; fix log encoding (mojibake on
+accents). Full report and scripts: `%TEMP%\opencode\exp_logmining\`.
