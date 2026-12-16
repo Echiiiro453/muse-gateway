@@ -646,7 +646,9 @@ class MuseClient:
     def _orphan_capture(self, stream_id: int, body: bytes) -> None:
         """client.invoke sem nenhum waiter (fora de turno): enfileira.
 
-        Roda na thread do _reader_loop. Parse NDJSON com leftovers
+        Chamado inline pelo _reader_loop (metodo SYNC — roda na task do
+        reader, mesmo event loop; nao e thread — baixa 11 do review).
+        Parse NDJSON com leftovers
         proprios por stream — so alimentados quando o chunk casou no
         branch SEM WAITER (chunk com waiter que termine no meio de uma
         linha de invoke e edge case aceito: o invoke completo chega no
@@ -682,7 +684,28 @@ class MuseClient:
                 self._orphan_seen.pop(next(iter(self._orphan_seen)))
             self._orphan_invokes.append((now, ev))
             while len(self._orphan_invokes) > self.ORPHAN_QUEUE_MAX:
-                self._orphan_invokes.popleft()
+                _, ev_old = self._orphan_invokes.popleft()
+                iid_old = str((ev_old.get("payload") or {}).get(
+                    "invoke_id") or "")
+                # review gemini (media 4): evictado NAO pode ficar preso no
+                # _orphan_seen sem resposta — backend reenviaria e o dedup
+                # bloquearia, voltando o hang de 125s que o fix zumbi
+                # eliminou. Libera com result_unknown em background (mesmo
+                # racional dos velhos do drain).
+                if iid_old:
+                    async def _rel(iid=iid_old):
+                        try:
+                            await self.invoke_result(iid, None)
+                        except Exception as e:
+                            print(f"[{_now()}] [client.orphan] release "
+                                  f"(overflow) {iid[:8]} falhou: {e!r}",
+                                  flush=True)
+                    t = asyncio.ensure_future(_rel())
+                    self._bg_tasks.add(t)
+                    t.add_done_callback(self._bg_tasks.discard)
+                print(f"[{_now()}] [reader.diag] orphan evictado por "
+                      f"overflow invoke={iid_old[:8]} release em bg",
+                      flush=True)
             print(f"[{_now()}] [reader.diag] client.invoke SEM WAITER -> "
                   f"enfileirado (orphan) invoke={iid[:8]} "
                   f"cmd={p.get('command_id')} "
@@ -1101,6 +1124,7 @@ class MuseClient:
                 # tail de media (ver MEDIA_TAIL_MAX_S): task.status e o
                 # sinal de geracao em andamento; commentary done = preambulo
                 task_state: str | None = None
+                saw_media_task = False  # sticky (review gemini, media 5)
                 tail_deadline: float | None = None
                 last_ev_at = time.monotonic()
                 try:
@@ -1165,7 +1189,6 @@ class MuseClient:
                                       flush=True)
                                 outcome = "timeout"
                                 break
-                            last_ev_at = time.monotonic()
                             if resp.kind == "reset":
                                 if resp.reset_reason == "disconnected":
                                     if grace:
@@ -1221,9 +1244,6 @@ class MuseClient:
                                     continue
                                 name = ev.get("event")
                                 p = ev.get("payload") or {}
-                                if name == "task.status":
-                                    task_state = (str(p.get("status") or "")
-                                                  or None)
                                 if name == "client.invoke":
                                     mine = self._invoke_mine(
                                         resp.stream_id, p, session_id,
@@ -1250,19 +1270,37 @@ class MuseClient:
                                 ev_sid = _event_session_id(ev)
                                 if ev_sid is not None and ev_sid != session_id:
                                     continue  # evento de outra sessao
+                                # FILTRO DE SESSAO ANTES do tracking (review
+                                # gemini, alta 1): waiter casar TUDO —
+                                # task.status de outra sessao na mesma conn
+                                # nao pode ligar/desligar o tail desta
+                                if name == "task.status":
+                                    task_state = (str(p.get("status") or "")
+                                                  or None)
+                                    if task_state == "running":
+                                        saw_media_task = True
+                                # quiet timer do tail so com evento
+                                # RELEVANTE da sessao (alta 2): trafego de
+                                # outras sessoes nao estende o tail
+                                last_ev_at = time.monotonic()
                                 if name == "delta.text_append" and p.get("text"):
                                     got_text = True
                                 if name == "delta.message_done":
                                     st = p.get("status")
                                     if (st == "completed"
                                             and tail_deadline is None
-                                            and task_state == "running"
+                                            and saw_media_task
                                             and _done_is_commentary(ev)):
                                         # comentario do turno de MEDIA — o
                                         # final (texto + delta.presentation +
                                         # resources[]) chega depois. Swallow:
                                         # nem yield (o consumidor fecharia no
-                                        # done), nem outcome="done"
+                                        # done), nem outcome="done". Flag
+                                        # sticky saw_media_task (setada em
+                                        # qualquer task running do turno)
+                                        # sobrevive a task.status=completed
+                                        # que chegue antes do done
+                                        # (review gemini, media 5)
                                         outcome = "tail"
                                         tail_deadline = (time.monotonic()
                                                          + self.MEDIA_TAIL_MAX_S)
@@ -1273,7 +1311,7 @@ class MuseClient:
                                               flush=True)
                                         continue
                                     if (st == "interrupted"
-                                            and task_state == "running"
+                                            and saw_media_task
                                             and not got_text
                                             and not _transcript_text(ev)):
                                         # stub de arranque (probe: done
@@ -1303,6 +1341,14 @@ class MuseClient:
                                 if name == "delta.message_done" and \
                                         outcome == "done":
                                     break
+                    if outcome == "tail":
+                        # deadline GLOBAL estourou durante o tail (review
+                        # gemini, baixa 10): o turno ja rodou no backend —
+                        # normaliza pra done antes do finally, senao o
+                        # _cancel_chat mataria a geracao terminada. (Se o
+                        # CONSUMIDOR abortar, GeneratorExit propaga no
+                        # yield e este trecho nao roda — cancela mesmo.)
+                        outcome = "done"
                     if not reconnect:
                         return
                 finally:
@@ -1345,6 +1391,7 @@ class MuseClient:
             seen: set = set()
             leftovers: dict[int, bytes] = {}
             task_state: str | None = None  # tail de media (ver chat())
+            saw_media_task = False  # sticky (review gemini, media 5)
             try:
                 # invokes orfaos da janela entre-turnos (chegaram SEM
                 # WAITER no reader) entram ANTES dos invoke-results: o
@@ -1352,9 +1399,33 @@ class MuseClient:
                 # tool_call do agente -> resposta -> continue_turn com
                 # os resultados), e o backend para de esperar 125s sem
                 # pista. Velhos sao liberados com result_unknown.
-                for ev in await self._drain_orphans(session_id):
-                    outcome = "invoke"
-                    yield ev
+                # Baixa 9 do review: se o consumidor abortar no meio dos
+                # yields (GeneratorExit), os fresh restantes sao
+                # liberados com result_unknown — sem isso eles sumiam da
+                # fila sem resposta e o backend esperava 125s.
+                fresh = await self._drain_orphans(session_id)
+                try:
+                    for ev in fresh:
+                        outcome = "invoke"
+                        yield ev
+                except (GeneratorExit, asyncio.CancelledError):
+                    async def _rel_fresh():
+                        for ev in fresh:
+                            iid = str((ev.get("payload") or {}).get(
+                                "invoke_id") or "")
+                            if not iid:
+                                continue
+                            try:
+                                await self.invoke_result(iid, None)
+                            except Exception as e:
+                                print(f"[{_now()}] [client.orphan] release "
+                                      f"(abort) {iid[:8]} falhou: {e!r}",
+                                      flush=True)
+                    t = asyncio.ensure_future(_rel_fresh())
+                    self._bg_tasks.add(t)
+                    t.add_done_callback(self._bg_tasks.discard)
+                    raise
+                del fresh
                 async def _one(inv_id, payload):
                     try:
                         await self.invoke_result(inv_id, payload)
@@ -1437,9 +1508,6 @@ class MuseClient:
                             continue
                         name = ev.get("event")
                         p = ev.get("payload") or {}
-                        if name == "task.status":
-                            task_state = (str(p.get("status") or "")
-                                          or None)
                         if name == "client.invoke":
                             mine = self._invoke_mine(
                                 resp.stream_id, p, session_id,
@@ -1464,6 +1532,14 @@ class MuseClient:
                         ev_sid = _event_session_id(ev)
                         if ev_sid is not None and ev_sid != session_id:
                             continue
+                        # tracking POS-filtro (review gemini, alta 1 —
+                        # waiter casa TUDO; task.status de outra sessao
+                        # nao pode ligar/desligar o swallow desta)
+                        if name == "task.status":
+                            task_state = (str(p.get("status") or "")
+                                          or None)
+                            if task_state == "running":
+                                saw_media_task = True
                         if name == "delta.text_append" and p.get("text"):
                             got_text = True
                             yield ev
@@ -1473,12 +1549,24 @@ class MuseClient:
                             tr_text = _transcript_text(ev)
                             if tr_text:
                                 last_done_text = tr_text
-                            if (st == "completed" and _done_is_commentary(ev)
-                                    and task_state == "running"):
+                            if (st == "completed"
+                                    and _done_is_commentary(ev)
+                                    and saw_media_task):
                                 # comentario do turno de media ("Vou
                                 # gerar..."): intermediario — o final com o
                                 # anexo chega depois (idle_timeout cobre a
-                                # geracao de ~25s do video)
+                                # geracao de ~25s do video). Flag sticky
+                                # sobrevive a task.status=completed que
+                                # chegue antes do done (media 5)
+                                continue
+                            if (st == "interrupted"
+                                    and saw_media_task
+                                    and not got_text
+                                    and not tr_text):
+                                # stub de arranque vazio com geracao em
+                                # andamento (review gemini, media 6 —
+                                # mesmo guard do chat()): cleanup do
+                                # runtime, nao encerra a continuacao
                                 continue
                             final = (bool(tr_text)
                                      and tr_text.strip() != pre_text.strip())

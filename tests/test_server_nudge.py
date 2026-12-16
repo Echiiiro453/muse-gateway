@@ -20,8 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from server import (MARKER, ToolCallFilter, _PREAMBLE_RE,
                     _presentation_markdown)  # noqa: E402
-
-
 # ---------------------------------------------------------------------
 # Media attachment (probe RAW 16/12): delta.presentation -> markdown.
 # O anexo vem em payload.data.images[]/videos[] com variants.original.
@@ -307,3 +305,103 @@ def test_g7_500_chars_com_vou_nao_dispara_regex_para_em_400():
     full = _texto("Vou entregar o relatório completo a seguir. ", 500, "a")
     assert len(full) == 500
     assert _deve_disparar_nudge(full) is False
+
+
+# ---------------------------------------------------------------------
+# chat_events: separador de message_id (bb92e59) + fixes do review gemini
+# (media 3/7): markdown com \n\n se texto imediatamente antes; chunk
+# vazio da msg 1 nao apaga prev_had_text. Fake client + fake request.
+
+import asyncio
+
+
+class _FakeReq:
+    async def is_disconnected(self):
+        return False
+
+
+class _FakeClient:
+    def __init__(self, events):
+        self._events = events
+
+    async def chat(self, session_id, prompt, items=None):
+        for ev in self._events:
+            yield ev
+
+    async def _cancel_chat(self, session_id):
+        pass
+
+
+def _ta(text, mid=None):
+    p = {"text": text}
+    if mid:
+        p["message_id"] = mid
+    return {"type": "event", "event": "delta.text_append", "payload": p}
+
+
+def _pres():
+    return {"type": "event", "event": "delta.presentation",
+            "payload": {"kind": "image", "data": {"images": [{
+                "label": "img", "variants": {
+                    "original": "https://v/x.webp"}}]}}}
+
+
+async def _run(events):
+    from server import chat_events
+    c = _FakeClient(events)
+    got = []
+    agen = chat_events(_FakeReq(), c, "prompt", idle=0,
+                       session_id="sid-a")
+    async for kind, ev in agen:
+        if kind == "event" and ev.get("event") == "delta.text_append":
+            got.append(ev["payload"]["text"])
+    return got
+
+
+def test_chat_events_separador_na_troca_de_message_id():
+    got = asyncio.run(_run([
+        _ta("Gerando a imagem.", mid="m1"),
+        _ta("Pronto, gerei.", mid="m2"),
+    ]))
+    assert got == ["Gerando a imagem.", "\n\nPronto, gerei."]
+
+
+def test_chat_events_markdown_colado_ganha_separador():
+    # media 3: presentation logo apos o texto final — sem o fix o
+    # markdown sairia "gerei a imagem.[https://...]"
+    got = asyncio.run(_run([
+        _ta("Gerando.", mid="m1"),
+        _ta("Pronto, gerei a imagem.", mid="m2"),
+        _pres(),
+    ]))
+    assert got[-1] == "\n\n![img](https://v/x.webp)"
+    assert got[-2] == "\n\nPronto, gerei a imagem."
+
+
+def test_chat_events_chunk_vazio_nao_apaga_prev_had_text():
+    # media 7: text_append vazio da msg 1 no mesmo mid nao pode fazer a
+    # msg 2 vir sem separador
+    got = asyncio.run(_run([
+        _ta("abc", mid="m1"),
+        _ta("", mid="m1"),
+        _ta("Pronto.", mid="m2"),
+    ]))
+    assert got == ["abc", "", "\n\nPronto."]
+
+
+def test_chat_events_markdown_sem_texto_antes_sem_separador():
+    got = asyncio.run(_run([_pres()]))
+    assert got == ["![img](https://v/x.webp)"]
+
+
+def test_presentation_images_e_videos_juntos():
+    # baixa 8: `or` short-circuit perdia os videos quando havia images
+    ev = {"type": "event", "event": "delta.presentation",
+          "payload": {"kind": "mixed", "data": {
+              "images": [{"label": "a", "variants": {
+                  "original": "https://v/1.webp"}}],
+              "videos": [{"label": "b", "variants": {
+                  "original": "https://v/2.mp4"}}]}}}
+    md = _presentation_markdown(ev)
+    assert "![a](https://v/1.webp)" in md
+    assert "![b](https://v/2.mp4)" in md

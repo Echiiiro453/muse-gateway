@@ -532,13 +532,37 @@ def test_orphan_capture_descarta_sem_invoke_id():
 
 
 def test_orphan_fila_bounded_fifo():
-    c = _fake_client_chat()
-    for n in range(10):
-        c._orphan_capture(7, _chunk(7, _invoke_line(f"i{n}", "read")).body)
-    assert len(c._orphan_invokes) == c.ORPHAN_QUEUE_MAX
-    # os MAIS NOVOS sobram (o mais velho saiu da frente)
-    ids = [ev["payload"]["invoke_id"] for _, ev in c._orphan_invokes]
-    assert ids == [f"i{n}" for n in range(10 - c.ORPHAN_QUEUE_MAX, 10)]
+    # review gemini (media 4): evictado por overflow NAO fica preso —
+    # recebe invoke_result(iid, None) em background (mesmo racional dos
+    # velhos do drain); o dedup (_orphan_seen) mantem para nao re-capturar
+    # reenvio do backend apos o result_unknown
+    async def go():
+        c = _fake_client_chat()
+        released = []
+
+        async def fake_invoke(inv_id, payload):
+            released.append(inv_id)
+
+        c.invoke_result = fake_invoke
+        for n in range(10):
+            c._orphan_capture(7, _chunk(7, _invoke_line(f"i{n}",
+                                                        "read")).body)
+        assert len(c._orphan_invokes) == c.ORPHAN_QUEUE_MAX
+        # os MAIS NOVOS sobram (o mais velho saiu da frente)
+        ids = [ev["payload"]["invoke_id"] for _, ev in c._orphan_invokes]
+        assert ids == [f"i{n}" for n in range(10 - c.ORPHAN_QUEUE_MAX, 10)]
+        # evictados (i0, i1) liberados em background
+        for _ in range(40):
+            if len(released) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert sorted(released) == ["i0", "i1"]
+        # dedup intacto para reenvio posterior (nao re-enfileira)
+        c._orphan_capture(7, _chunk(7, _invoke_line("i0", "read")).body)
+        assert [ev["payload"]["invoke_id"]
+                for _, ev in c._orphan_invokes] == ids
+        await asyncio.sleep(0.05)  # bg tasks penduradas no fake encerram
+    asyncio.run(go())
 
 
 def test_drain_orphans_fresh_vira_evento_stale_recebe_result_unknown():
@@ -875,6 +899,198 @@ def test_continue_turn_swallow_comentario_media():
         names = [e.get("event") for e in got]
         assert names.count("delta.message_done") == 1  # so o final
         assert "delta.presentation" in names
+    asyncio.run(go())
+
+
+# ---------------------------------------------------------------------
+# Fixes do review gemini (sessao concorrente, alta 1/2; media 5/6).
+
+def _task_status_sid(status, sid):
+    return json.dumps({"type": "event", "event": "task.status",
+                       "payload": {"status": status, "session_id": sid}})
+
+
+def test_chat_task_status_de_outra_sessao_nao_liga_tail():
+    # alta 1: waiter casa TUDO na conn; task.status=running da sessao B
+    # nao pode fazer o commentary done da sessao A virar tail
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "oi"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status_sid("running", "sid-B")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "resposta.", "commentary")))
+        await asyncio.wait_for(task, timeout=5)
+        # fecha NO comentario (comportamento normal) — sem tail
+        assert [e.get("event") for e in got] == ["delta.text_append",
+                                                 "delta.message_done"]
+        assert c.send_calls.count("/chat/stream") == 1
+        assert c.cancel_calls == []
+    asyncio.run(go())
+
+
+def test_chat_task_completed_de_outra_sessao_nao_desliga_tail():
+    # alta 1 (direcao oposta): task.status=completed da sessao B durante
+    # a geracao de A nao pode limpar o estado e fechar o turno de A no
+    # commentary — o final com o anexo viria depois
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status_sid("running", "sid-a")))
+        await w.queue.put(_chunk(7, _task_status_sid("completed", "sid-B")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(_chunk(7, _presentation_line()))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Pronto, gerei.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1
+        assert "delta.presentation" in names
+    asyncio.run(go())
+
+
+def test_chat_tail_complet_de_outra_sessao_antes_do_comentario():
+    # media 5 (ordem invertida): task.status=completed da MESMA sessao
+    # antes do commentary done — flag sticky saw_media_task mantem o tail
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status_sid("running", "sid-a")))
+        await w.queue.put(_chunk(7, _task_status_sid("completed", "sid-a")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(_chunk(7, _presentation_line()))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Pronto, gerei.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1
+        assert "delta.presentation" in names
+    asyncio.run(go())
+
+
+def test_chat_trafego_de_outra_sessao_nao_estende_tail_quiet():
+    # alta 2: last_ev_at so com evento RELEVANTE da sessao — chunk de
+    # outra sessao durante o tail nao reseta o quiet timer
+    async def go():
+        c = _fake_client_chat()
+        c.TAIL_QUIET_S = 0.3
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status_sid("running", "sid-a")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.1)
+        # trafego de outra sessao no meio do tail: nao deve estender
+        for _ in range(3):
+            await w.queue.put(_chunk(
+                7, json.dumps({"type": "event", "event": "agent.status",
+                               "payload": {"session_id": "sid-B",
+                                           "state": "busy"}})))
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        # quiet esgotou apesar do trafego de sid-B
+        assert "delta.message_done" not in [e.get("event") for e in got]
+        assert c.send_calls.count("/chat/stream") == 1
+    asyncio.run(go())
+
+
+def test_continue_turn_stub_interrupted_com_media_swallow():
+    # media 6: mesmo guard do chat() em continue_turn — stub interrupted
+    # vazio com geracao em andamento nao encerra a continuacao
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn("sid-a", []):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status_sid("running", "sid-a")))
+        await w.queue.put(_chunk(7, _done_msg("interrupted")))  # stub vazio
+        await asyncio.sleep(0.01)
+        await w.queue.put(_chunk(7, _presentation_line()))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Pronto, gerei.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1
+        assert "delta.presentation" in names
+    asyncio.run(go())
+
+
+def test_continue_turn_comentario_de_outra_sessao_nao_swallow():
+    # alta 1 no continue_turn: task.status=completed da sessao B entre o
+    # running da A e o commentary done da A — sem filtro, B limparia o
+    # task_state e o comentario de A viria pro consumidor (turno fechado
+    # no preambulo, anexo perdido)
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        sent = []
+
+        async def fake_invoke(inv_id, payload):
+            sent.append(inv_id)
+
+        c.invoke_result = fake_invoke
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn("sid-a", []):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status_sid("running", "sid-a")))
+        await w.queue.put(_chunk(7, _task_status_sid("completed", "sid-B")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(_chunk(7, _presentation_line()))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Pronto, gerei.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        # comentario engolido: so o done FINAL chega ao consumidor
+        assert names.count("delta.message_done") == 1
+        assert "delta.presentation" in names
+        assert "Pronto" in json.dumps(got[-1])
     asyncio.run(go())
 
 

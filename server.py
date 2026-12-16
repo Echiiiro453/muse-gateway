@@ -1736,6 +1736,13 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     print(f"[chat_ev] media attachment session="
                           f"{(session_id or '?')[:8]} "
                           f"{len(md)} chars markdown", flush=True)
+                    # review gemini (media 3): o synthetic nao carrega
+                    # message_id — se o texto final streamou imediatamente
+                    # antes, o markdown sairia colado ("gerei a
+                    # imagem.[https://...]"). prev_had_text cobre o mesmo
+                    # caso do separador de message_id
+                    if prev_had_text:
+                        md = "\n\n" + md
                     ev = {"type": "event", "event": "delta.text_append",
                           "payload": {"session_id": session_id, "text": md}}
                 else:
@@ -1748,15 +1755,20 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # gerei...") — injeta \n\n na troca de message_id
                 pt = ev.get("payload") or {}
                 mid = pt.get("message_id")
-                if (mid and prev_msg_id and mid != prev_msg_id
-                        and prev_had_text and pt.get("text")):
-                    ev = {**ev, "payload": {**pt,
-                                            "text": "\n\n" + pt["text"]}}
-                elif mid:
-                    pass
                 if mid:
-                    prev_msg_id = mid
-                    prev_had_text = bool(pt.get("text"))
+                    if mid != prev_msg_id:
+                        # msg nova: separador se a anterior ja emitiu texto;
+                        # review gemini (media 7): prev_had_text resetado
+                        # SOMENTE na troca de mid — chunk vazio da msg 1
+                        # nao apaga o fato de ela ter emitido texto
+                        if prev_msg_id and prev_had_text and pt.get("text"):
+                            ev = {**ev, "payload": {**pt,
+                                                    "text": "\n\n"
+                                                    + pt["text"]}}
+                        prev_msg_id = mid
+                        prev_had_text = bool(pt.get("text"))
+                    elif pt.get("text"):
+                        prev_had_text = True
             if ev.get("type") == "event":
                 name = ev.get("event")
                 if name in ("client.invoke", "delta.message_done",
@@ -1851,7 +1863,9 @@ def _presentation_markdown(ev: dict) -> str:
     """
     p = ev.get("payload") or {}
     data = p.get("data") or {}
-    items = data.get("images") or data.get("videos") or []
+    # review gemini (baixa 8): nao usar `or` — um payload com images E
+    # videos perderia os videos no short-circuit
+    items = (data.get("images") or []) + (data.get("videos") or [])
     out = []
     for it in items:
         if not isinstance(it, dict):
