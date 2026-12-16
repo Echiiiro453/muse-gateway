@@ -458,6 +458,16 @@ def test_check_denied_dois_pontos_em_membro(root):
     assert check_denied(root / "ola.txt") is False
 
 
+def test_check_denied_dois_pontos_com_espaco_antes(root):
+    # gemini review: '.env :backup' -> _norm_part da string INTEIRA
+    # mantem o espaco antes do ':'; o candidato '.env ' (com espaco)
+    # nao casa com '.env' e escapava. O trecho antes do ':' precisa
+    # ser RE-normalizado.
+    assert check_denied(".env :backup") is True
+    assert check_denied("chave.pem :extra") is True
+    assert check_denied("pasta/credentials :copia") is True
+
+
 def test_resolve_ads_no_alvo_resolvido_rejeitado(root, monkeypatch):
     # Symlink dentro da raiz apontando para ADS: o path pedido nao
     # tem ':', so o alvo resolvido tem. realpath fake simula o link

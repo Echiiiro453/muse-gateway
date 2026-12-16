@@ -892,6 +892,8 @@ class ConnPool:
         async with self._slot_cond:
             if self.entries.get(e.key) is e:
                 del self.entries[e.key]
+            # key morta nao pode ficar pendente na fila de adocao
+            self._standby_fifo.pop(e.key, None)
             if e.slot is not None and e.slot not in self._free_slots:
                 self._free_slots.append(e.slot)
             self._slot_cond.notify_all()
@@ -1080,6 +1082,7 @@ class ConnPool:
         async with self._slot_cond:
             entries = list(self.entries.values())
             self.entries.clear()
+            self._standby_fifo.clear()
             self._free_slots = list(range(len(self.nodes)))
             self._slot_cond.notify_all()
         for e in entries:

@@ -163,9 +163,12 @@ def check_denied(path: str | Path) -> bool:
         if not name or name in (".", ".."):
             continue
         # ':' em membro de zip ('.env:backup') ou ADS: o nome real e
-        # o trecho antes do ':', entao ele tambem passa pelas regras.
-        # No drive do Windows ('C:') o trecho e 'c', inofensivo.
-        for candidate in {name, name.split(":", 1)[0]}:
+        # o trecho antes do ':', entao ele tambem passa pelas regras —
+        # RE-NORMALIZADO (strip/rstrip/lower), senao '.env :backup'
+        # virava candidato '.env ' com espaco e escapava. No drive do
+        # Windows ('C:') o trecho e 'c', inofensivo.
+        base = _norm_part(name.split(":", 1)[0])
+        for candidate in {name, base}:
             if (candidate in _DENIED_NAMES
                     or candidate.startswith(_DENIED_PREFIXES)
                     or candidate.endswith(_DENIED_SUFFIXES)):

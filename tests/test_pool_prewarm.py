@@ -239,7 +239,7 @@ def test_padrao_opencode_aux_e_principal_herdam(pool_n2):
             assert main.client.open_calls == 1  # tambem herdou sem abrir
             sid = server.state["sessions"]["main"]["sid"]
             # pareamento aux/standby especifico e detalhe de implementacao
-            # (FIFO por last_used decide); a garantia e: cada um herdou
+            # (FIFO por ordem de criacao decide); a garantia e: cada um herdou
             # uma SESSAO DIFERENTE — nenhum nasceu frio.
             assert sid.startswith("sid-") and sid != sid_aux
     asyncio.run(go())
@@ -249,10 +249,11 @@ def test_adocao_fifo_rota_entre_as_standbys(pool_n2):
     # mineracao 16/12: adocao por ordem de indice adotava sempre
     # __standby:0__ ('0' ordena antes de '1'); a :1__ nunca era
     # consumida e morria evictada sem uso (119 evictions no dia, todas
-    # dela; 237 pre-aquecidas p/ 102 adotadas). FIFO por last_used
-    # (empate no mesmo tick do monotonic vai pro indice maior): as duas
-    # adocoes tem que consumir as DUAS conexoes originais, cada uma
-    # herdando a SESSAO ORIGINAL de standby (sid-1/sid-2), nao refill.
+    # dela; 237 pre-aquecidas p/ 102 adotadas). FIFO por ORDEM DE
+    # CRIACAO (dict _standby_fifo) — last_used nao serve: monotonic()
+    # no Windows tem resolucao ~15.6ms e tudo empata no mesmo tick.
+    # As duas adocoes tem que consumir as DUAS conexoes originais,
+    # cada uma herdando a SESSAO ORIGINAL (sid-1/sid-2), nao refill.
     async def go():
         await pool_n2.prewarm()
         c0 = pool_n2.entries["__standby:0__"].client
@@ -275,6 +276,26 @@ def test_adocao_fifo_rota_entre_as_standbys(pool_n2):
             assert b.client.open_calls == 1  # herdou, sem open_session
             sid = server.state["sessions"]["b"]["sid"]
             assert sid in ("sid-1", "sid-2")  # sessao ORIGINAL herdada
+    asyncio.run(go())
+
+
+def test_drop_limpa_fila_fifo_do_pool(pool_n2):
+    # gemini review: _drop/close_all nao limpavam _standby_fifo — sem
+    # vazamento real hoje (limpeza lazy na adocao cobre), mas key
+    # morta na fila e armadilha futura. _drop tem que remover.
+    async def go():
+        await pool_n2.prewarm()
+        c1 = pool_n2.entries["__standby:1__"].client
+        s0 = pool_n2.entries["__standby:0__"]
+        assert "__standby:0__" in pool_n2._standby_fifo
+        await pool_n2._drop(s0)
+        assert "__standby:0__" not in pool_n2._standby_fifo
+        assert "__standby:0__" not in pool_n2.entries
+        # adocao segue funcionando com a fila sem a key morta: a 1a
+        # elegivel agora e a :1 ORIGINAL (repoe :0 foi pro fim da fila)
+        await pool_n2.prewarm()  # repoe :0 (vai pro FIM da fila)
+        async with pool_n2.acquire("conv:x") as e:
+            assert e.client is c1  # rotacao passou pela limpeza da fila
     asyncio.run(go())
 
 
