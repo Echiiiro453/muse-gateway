@@ -566,3 +566,50 @@ def test_chat_events_synthetic_final_consome_prev_md():
     assert got == ["![img](https://v/x.webp)",
                    "\n\nPronto.",
                    "\n\nMais texto."]
+
+
+def test_chat_events_synthetic_sem_mid_apos_preambulo_puro_ganha_separador():
+    # muse baixa 1 (validacao): preambulo streamou (mid), final so veio
+    # no transcript (synthetic sem mid, SEM markdown no meio) — colava
+    # "Vou gerar.Pronto..."
+    got = asyncio.run(_run([
+        _ta("Vou gerar.", mid="m1"),
+        _ta("Pronto, gerei."),
+    ]))
+    assert got == ["Vou gerar.", "\n\nPronto, gerei."]
+
+
+def test_chat_events_dois_synthetic_sem_mid_nao_duplicam_separador():
+    # muse baixa 1: chunks subsequentes sem mid (mesma "mensagem") nao
+    # ganham \n\n de novo — prev_msg_id="__synth__" segura
+    got = asyncio.run(_run([
+        _ta("Vou gerar.", mid="m1"),
+        _ta("Pronto, "),
+        _ta("gerei."),
+    ]))
+    assert got == ["Vou gerar.", "\n\nPronto, ", "gerei."]
+
+
+def test_chat_events_texto_nao_string_e_payload_lixo_nao_explodem():
+    # muse B2: payload lista / texto int nao derrubam o generator
+    from server import chat_events
+
+    async def collect():
+        got = []
+        c = _FakeClient([
+            {"type": "event", "event": "delta.text_append",
+             "payload": ["lixo"]},
+            {"type": "event", "event": "delta.text_append",
+             "payload": {"text": 7, "message_id": "m1"}},
+            _ta("ok", mid="m1"),
+        ])
+        agen = chat_events(_FakeReq(), c, "prompt", idle=0,
+                           session_id="sid-a")
+        async for kind, ev in agen:
+            if kind == "event" and ev.get("event") == "delta.text_append":
+                t = (ev.get("payload") or {}).get("text")
+                if isinstance(t, str) and t:
+                    got.append(t)
+        return got
+
+    assert asyncio.run(collect()) == ["ok"]

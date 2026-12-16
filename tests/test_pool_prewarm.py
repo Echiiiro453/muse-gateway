@@ -581,8 +581,10 @@ def test_drain_orphans_fresh_vira_evento_stale_recebe_result_unknown():
         ts, ev = c._orphan_invokes[0]
         c._orphan_invokes[0] = (ts - (c.ORPHAN_TTL_S + 5.0), ev)
         fresh = await c._drain_orphans("sid-a")
-        assert [e["payload"]["invoke_id"] for e in fresh] == ["fresco"]
-        assert fresh[0]["payload"]["session_id"] == "sid-a"  # anotado
+        # muse baixa 3: fresh devolve (ts, ev) — ts da fila
+        assert [e["payload"]["invoke_id"] for _, e in fresh] == ["fresco"]
+        assert fresh[0][1]["payload"]["session_id"] == "sid-a"  # anotado
+        assert isinstance(fresh[0][0], float)
         # stale liberado em background task — espera o _bg_tasks drenar
         for _ in range(40):
             if released:
@@ -1724,7 +1726,7 @@ def test_orphan_unsee_respeita_marca_da_recaptura():
         c._orphan_unsee("i0", "teste", ts=ts_orig)
         # marca NOVA preservada — ts nao casou
         assert c._orphan_seen.get("i0") == ts_orig + 999.0
-        # sem ts: remove incondicional (camino abort)
+        # sem ts: remove incondicional (legacy/call direto)
         c._orphan_unsee("i0", "teste")
         assert "i0" not in c._orphan_seen
         await asyncio.sleep(0.05)

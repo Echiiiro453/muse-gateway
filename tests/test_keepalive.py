@@ -415,3 +415,38 @@ def test_chat_stream_retry_esgota_3_tentativas():
     assert ei.value.status == 503
     assert h.sends == 3
     assert h.connects == [True, True]
+
+
+def test_sse_keepalive_durante_tail_de_media(monkeypatch):
+    # muse B5/M3 (validacao): o tail de media e mudo no SSE (ate 120s) —
+    # cliente/proxy idle desconecta e o finally CANCELARIA a geracao.
+    # O marcador media.commentary arma o ping pos-output.
+    monkeypatch.setenv("MUSE_SSE_KEEPALIVE_S", "0.03")
+
+    class MediaClient:
+        async def chat(self, session_id, prompt, items=None):
+            await asyncio.sleep(0.09)  # thinking antes do 1o output
+            yield {"type": "event", "event": "delta.text_append",
+                   "payload": {"session_id": session_id,
+                               "text": "Vou gerar.", "message_id": "m1"}}
+            yield {"type": "event", "event": "media.commentary",
+                   "payload": {"session_id": session_id}}
+            await asyncio.sleep(0.15)  # tail mudo (geracao)
+            yield {"type": "event", "event": "delta.presentation",
+                   "payload": {"kind": "image", "data": {"images": [{
+                       "label": "img", "variants": {
+                           "original": "https://v/x.webp"}}]}}}
+            yield {"type": "event", "event": "delta.message_done",
+                   "payload": {"session_id": session_id,
+                               "status": "completed"}}
+
+    async def collect():
+        return [item async for item in server.chat_events(
+            FakeRequest(), MediaClient(), "gere", session_id="sid-123456")]
+
+    items = asyncio.run(collect())
+    kinds = [k for k, _ in items]
+    first_event = kinds.index("event")
+    # ping ANTES do 1o output (thinking) E DURANTE o tail mudo
+    assert "ping" in kinds[:first_event]
+    assert "ping" in kinds[first_event:]

@@ -184,7 +184,9 @@ def _transcript_text(ev: dict) -> str:
     muse B1: shape inesperado (transcript lista, messages dict, ultima msg
     string, content text nao-string) devolve \"\" — vizinho do
     _done_is_commentary nao pode derrubar o generator."""
-    p = ev.get("payload") or {}
+    p = ev.get("payload")
+    if not isinstance(p, dict):
+        return ""  # muse B2 (validacao): payload lista/string truthy
     tr = p.get("transcript")
     msgs = tr.get("messages") if isinstance(tr, dict) else None
     if not isinstance(msgs, list) or not msgs:
@@ -210,8 +212,10 @@ def _done_is_commentary(ev: dict) -> bool:
     ULTIMA mensagem do transcript (se cumulativo, o historico anterior
     votaria contra); contents nao-texto nao votam; exige >=1 content de
     texto commentary e nenhum texto de outro recipient."""
-    p = ev.get("payload") or {}
-    tr = p.get("transcript") or {}
+    p = ev.get("payload")
+    if not isinstance(p, dict):
+        return False  # muse B2 (validacao): payload lixo
+    tr = p.get("transcript")
     msgs = tr.get("messages") if isinstance(tr, dict) else None
     if not isinstance(msgs, list) or not msgs:
         return False
@@ -219,7 +223,10 @@ def _done_is_commentary(ev: dict) -> bool:
     if not isinstance(m, dict):
         return False
     seen_content = False
-    for c in (m.get("content") or []):
+    content = m.get("content")
+    if not isinstance(content, list):
+        content = []  # muse B2: content int/str nao gera TypeError
+    for c in content:
         if not isinstance(c, dict):
             continue
         if c.get("type") != "text" or not c.get("text"):
@@ -769,15 +776,20 @@ class MuseClient:
         Velhos: invoke-result result_unknown em background — o backend
         solta a espera de 125s sem pista; ok=False/result_unknown e
         latente de proposito (nao induz retry cego de escrita).
+
+        muse baixa 3 (validacao): fresh tambem devolve (ts, ev) — a
+        release de abort usa o ts DA FILA, nao uma re-leitura do
+        _orphan_seen (invariante implcita de que a marca da captura e
+        o mesmo `now` da fila nao precisaria existir).
         """
         if not self._orphan_invokes:
             return []
         now = time.monotonic()
-        fresh, stale = [], []  # stale guarda (ts, ev) p/ unsee com marca
+        fresh, stale = [], []  # ambos guardam (ts, ev)
         while self._orphan_invokes:
             ts, ev = self._orphan_invokes.popleft()
             if now - ts <= self.ORPHAN_TTL_S:
-                fresh.append(ev)
+                fresh.append((ts, ev))
             else:
                 stale.append((ts, ev))
         if stale:
@@ -799,7 +811,7 @@ class MuseClient:
             t = asyncio.ensure_future(_release())
             self._bg_tasks.add(t)
             t.add_done_callback(self._bg_tasks.discard)
-        for ev in fresh:
+        for ts, ev in fresh:
             (ev.setdefault("payload", {})).setdefault("session_id",
                                                       session_id)
         if fresh or stale:
@@ -1311,7 +1323,9 @@ class MuseClient:
                                     # nao pode derrubar o generator (o
                                     # finally cancelaria a geracao em curso)
                                     continue
-                                p = ev.get("payload") or {}
+                                p = ev.get("payload")
+                                if not isinstance(p, dict):
+                                    p = {}  # muse B2: payload lixo vira vazio
                                 if name == "client.invoke":
                                     mine = self._invoke_mine(
                                         resp.stream_id, p, session_id,
@@ -1515,19 +1529,13 @@ class MuseClient:
                 # liberados com result_unknown — sem isso eles sumiam da
                 # fila sem resposta e o backend esperava 125s.
                 fresh = await self._drain_orphans(session_id)
-                # muse M4: marca (ts) da captura de cada fresh — a release
-                # de abort so limpa a marca SE ainda for a MESMA (recaptura
-                # tardia com marca nova nao pode ser apagada por release
-                # antiga lenta; overflow/stale ja carregam ts)
-                fresh_marks = {}
-                for ev in fresh:
-                    _iid = str((ev.get("payload") or {}).get("invoke_id")
-                               or "")
-                    if _iid:
-                        fresh_marks[_iid] = self._orphan_seen.get(_iid)
+                # muse M4 + baixa 3: o drain devolve (ts, ev) — a release
+                # de abort usa o ts DA FILA e so limpa a marca SE ainda for
+                # a MESMA (recaptura tardia com marca nova nao pode ser
+                # apagada por release antiga lenta)
                 yielded_count = 0
                 try:
-                    for ev in fresh:
+                    for _ts, ev in fresh:
                         outcome = "invoke"
                         # incremento ANTES do yield: GeneratorExit e
                         # lancado NO ponto do yield — o codigo apos ele
@@ -1544,7 +1552,7 @@ class MuseClient:
                     rest = fresh[yielded_count:]
 
                     async def _rel_fresh():
-                        for ev in rest:
+                        for ts_old, ev in rest:
                             iid = str((ev.get("payload") or {}).get(
                                 "invoke_id") or "")
                             if not iid:
@@ -1554,11 +1562,10 @@ class MuseClient:
                                 if (not isinstance(res, dict)
                                         or res.get("status") != 200):
                                     self._orphan_unsee(
-                                        iid, "abort",
-                                        ts=fresh_marks.get(iid))
+                                        iid, "abort", ts=ts_old)
                             except Exception as e:
                                 self._orphan_unsee(
-                                    iid, "abort", ts=fresh_marks.get(iid))
+                                    iid, "abort", ts=ts_old)
                                 print(f"[{_now()}] [client.orphan] release "
                                       f"(abort) {iid[:8]} falhou: {e!r}",
                                       flush=True)
@@ -1566,7 +1573,7 @@ class MuseClient:
                     self._bg_tasks.add(t)
                     t.add_done_callback(self._bg_tasks.discard)
                     raise
-                del fresh, yielded_count, fresh_marks
+                del fresh, yielded_count
                 async def _one(inv_id, payload):
                     try:
                         await self.invoke_result(inv_id, payload)
@@ -1673,7 +1680,9 @@ class MuseClient:
                         if not isinstance(name, str):
                             # muse B1 (ver chat()): lixo de protocolo
                             continue
-                        p = ev.get("payload") or {}
+                        p = ev.get("payload")
+                        if not isinstance(p, dict):
+                            p = {}  # muse B2: payload lixo vira vazio
                         if name == "client.invoke":
                             mine = self._invoke_mine(
                                 resp.stream_id, p, session_id,
