@@ -1742,6 +1742,7 @@ class MuseClient:
                         if name == "delta.message_done":
                             st = p.get("status")
                             tr_text = _transcript_text(ev)
+                            res_has = bool(p.get("resources"))
                             if (st == "completed"
                                     and _done_is_commentary(ev)):
                                 # muse ALTA 2: commentary durante tail RENOVA
@@ -1791,7 +1792,14 @@ class MuseClient:
                             final = ((bool(tr_text)
                                       and tr_text.strip() != pre_text.strip())
                                      or (st == "completed"
-                                         and saw_presentation))
+                                         and saw_presentation)
+                                     # muse M4 (validacao fase 2): resources
+                                     # no done final = anexo entregue — e
+                                     # final MESMO sem texto novo/presentation
+                                     # (senao o fallback do server nunca via
+                                     # esse done e a continuacao esperava o
+                                     # tail inteiro por nada)
+                                     or res_has)
                             if not final and st not in ("failed", "interrupted"):
                                 continue  # done da msg do tool-call
                             # outcome ANTES de qualquer yield: o consumidor

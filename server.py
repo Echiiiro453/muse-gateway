@@ -24,6 +24,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -34,7 +35,7 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, JSONResponse, Response
@@ -273,7 +274,9 @@ class GatewayGuard:
         port = str(self.state.get("port", ""))
         if port and bare.endswith(":" + port):
             bare = bare[: -len(port) - 1]
-        if bare not in self.ALLOWED_HOSTS:
+        allowed_hosts = self.ALLOWED_HOSTS | \
+            set(self.state.get("media_public_hosts") or ())
+        if bare not in allowed_hosts:
             await self._deny(send, 403,
                              "host nao autorizado (somente loopback)")
             return
@@ -284,7 +287,10 @@ class GatewayGuard:
         #
         #    EXCECAO /media/* (fase 2): renderers de imagem nao enviam
         #    headers de auth — o token da URL (144 bits) E a
-        #    autorizacao, e o host allowlist acima continua valendo
+        #    autorizacao, e o host allowlist acima continua valendo.
+        #    muse (validacao fase 2): isencao SO em GET/HEAD com path
+        #    exatamente /media/<token de 24 chars urlsafe> — subpath,
+        #    metodo estranho ou token malformado caem na checagem de key
         expected = self.state.get("api_key") or ""
         if not expected:
             # fail-closed: sem api key configurada, nenhuma requisicao passa
@@ -293,7 +299,10 @@ class GatewayGuard:
                              etype="service_unavailable")
             return
         path_scope = scope.get("path") or ""
-        if not path_scope.startswith("/media/"):
+        media_exempt = (
+            scope.get("method") in ("GET", "HEAD")
+            and _MEDIA_TOKEN_PATH_RE.fullmatch(path_scope) is not None)
+        if not media_exempt:
             auth = headers.get("authorization", "")
             token = auth[7:].strip() if auth.lower().startswith("bearer ") \
                 else headers.get("x-api-key", "").strip()
@@ -1918,8 +1927,16 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                             "payload": {"session_id": session_id,
                                         "text": md_res, "media": True},
                         }
+                        # muse (baixa, validacao fase 2): mesmo estado que
+                        # o synthetic da presentation alimenta via branch
+                        # text_append — aqui o yield e manual, entao
+                        # explicito: markdown nao termina em \n, consome
+                        # pendencias e conta como output (B5)
                         prev_had_text = True
                         prev_md = True
+                        prev_end_nl = False
+                        pend_sep = False
+                        last_client_out = time.monotonic()
                         got_output = True
                         if rec["ttft_ms"] is None:
                             rec["ttft_ms"] = round(
@@ -2049,14 +2066,25 @@ def _md_escape_label(label: str) -> str:
 # NAO resolve a URL do markdown) e sao baixaveis por GET pelo MESMO
 # tunel Noise, inclusive de conexao NOVA, minutos depois da geracao.
 # Logo o gateway nao baixa nada no caminho do chat (zero latencia
-# extra): o markdown entrega URL do gateway com token de 128 bits
+# extra): o markdown entrega URL do gateway com token de 144 bits
 # (capability — o token E a autorizacao) e o proxy baixa LAZY no 1o GET,
 # cacheando em disco (content-addressed por sha256 da URL).
 
 MEDIA_MAP_FILE = _state_file("media_map.json")
 _MEDIA_LOCK = threading.Lock()
 _MEDIA_FETCH_LOCKS: dict[str, asyncio.Lock] = {}
-_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\(<?(https?://[^)\s>]+?)>?\)")
+_MEDIA_SHA_TOKEN: dict[str, str] = {}  # sha -> token (dedup de registro)
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+# guard: isencao de key SO no formato exato /media/<token urlsafe 24>
+_MEDIA_TOKEN_PATH_RE = re.compile(r"/media/[A-Za-z0-9_-]{24}")
+# label escapado pode conter \] — muse M6: [^\]]* parava no escape
+_MD_IMG_RE = re.compile(r"!\[(?:\\.|[^\]])*\]\(<?(https?://[^)\s>]+?)>?\)")
+# images API: prompt que ja pede geracao vai verbatim, o resto ganha
+# o prefixo "Gere uma imagem:" (muse M5)
+_GEN_IMG_HINT_RE = re.compile(
+    r"gera|gere|gerar|crie|cria|criar|creat|generat|desenh|ilustra"
+    r"|draw|paint|render|image|imagem|foto|picture|v[íi]deo|video",
+    re.IGNORECASE)
 
 
 def _media_cache_dir() -> Path:
@@ -2090,27 +2118,57 @@ def _media_map_save() -> None:
         with _MEDIA_LOCK:
             MEDIA_MAP_FILE.parent.mkdir(parents=True, exist_ok=True)
             tmp = MEDIA_MAP_FILE.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(_media_map(), ensure_ascii=False),
-                           encoding="utf-8")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(_media_map(), ensure_ascii=False))
+                f.flush()
+                os.fsync(f.fileno())  # muse M7: token entregue sobrevive a queda
             tmp.replace(MEDIA_MAP_FILE)
     except Exception as e:
         print(f"[media] falha ao salvar mapa: {e!r}", flush=True)
 
 
 def _media_map_load() -> int:
+    """Carrega o mapa; devolve o n de entradas validas, ou -1 se o
+    arquivo existe mas nao parseou (corrompido — o cleanup NAO pode
+    tratar um mapa perdido como vazio e apagar o cache inteiro)."""
     try:
-        data = json.loads(MEDIA_MAP_FILE.read_text(encoding="utf-8"))
-    except Exception:
+        raw = MEDIA_MAP_FILE.read_text(encoding="utf-8")
+    except OSError:
         return 0
-    if isinstance(data, dict):
-        state["media_map"] = data
-        return len(data)
-    return 0
+    try:
+        data = json.loads(raw)
+    except Exception:
+        print("[media] mapa corrompido (nao parseia) — mantido intacto; "
+              "cache NAO sera podado", flush=True)
+        return -1
+    if not isinstance(data, dict):
+        return -1
+    good = {}
+    for token, info in data.items():
+        # muse M7: entradas carregadas sao dados externos — sha vira path
+        # e ts vira aritmetica; lixo e descartado, nao confiado
+        if not isinstance(token, str) or not isinstance(info, dict):
+            continue
+        sha = info.get("sha")
+        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+            continue
+        if not isinstance(info.get("ts"), (int, float)):
+            continue
+        if not isinstance(info.get("url"), str) or not info["url"]:
+            continue
+        good[token] = info
+    state["media_map"] = good
+    _MEDIA_SHA_TOKEN.clear()
+    for token, info in good.items():
+        _MEDIA_SHA_TOKEN[str(info["sha"])] = token
+    return len(good)
 
 
 def _media_public_base(request: Request) -> str:
     """Base da URL publica do proxy: MUSE_MEDIA_PUBLIC_BASE > Host do
-    request > 127.0.0.1:port (fake de teste SEM headers cai aqui)."""
+    request > 127.0.0.1:port (fake de teste SEM headers cai aqui).
+    muse M8: Host sem porta (localhost via proxy local) ganhava :80 —
+    porta do state e anexada."""
     base = (os.environ.get("MUSE_MEDIA_PUBLIC_BASE") or "").strip()
     if base:
         return base.rstrip("/")
@@ -2119,94 +2177,288 @@ def _media_public_base(request: Request) -> str:
     except Exception:
         host = ""
     if host:
+        if ":" not in host and not host.startswith("["):
+            port = state.get("port") or 18081
+            return f"http://{host}:{port}"
         return f"http://{host}"
     return f"http://127.0.0.1:{state.get('port') or 18081}"
 
 
-def _media_register(url: str, mime: str, request: Request) -> str:
-    """URL original (VM efemera) -> URL do gateway /media/<token>."""
+def _media_register(url: str, mime: str, request: Request,
+                    size: int | None = None) -> str:
+    """URL original (VM efemera) -> URL do gateway /media/<token>.
+
+    muse M7: mesma URL (mesma presentation reemitida entre turnos)
+    reusa o MESMO token — o mapa nao cresce por reemissao. size =
+    byte_len/size_bytes do evento: _media_load confere e corpo parcial
+    (timeout no meio do body) nunca vira cache imutavel."""
+    sha = _media_sha(url)
+    token = _MEDIA_SHA_TOKEN.get(sha)
+    if token is not None and token in _media_map():
+        _media_map()[token]["ts"] = time.time()
+        if size:
+            _media_map()[token]["bytes"] = int(size)
+        return f"{_media_public_base(request)}/media/{token}"
     token = secrets.token_urlsafe(18)  # 24 chars, 144 bits
-    _media_map()[token] = {
+    info = {
         "url": url,
         "mime": (mime if isinstance(mime, str) and mime
                  else "application/octet-stream"),
-        "sha": _media_sha(url),
+        "sha": sha,
         "ts": time.time(),
     }
+    if isinstance(size, (int, float)) and size and size > 0:
+        info["bytes"] = int(size)
+    _media_map()[token] = info
+    _MEDIA_SHA_TOKEN[sha] = token
     _media_map_save()
     return f"{_media_public_base(request)}/media/{token}"
+
+
+def _vm_media_path(url: str) -> str | None:
+    """Valida a URL como anexo da VM e devolve o path pro GET no tunel.
+
+    muse A2/gemini M3 (validacao fase 2): substring '.metaaivm.com/'
+    deixava URL forjada (path/query arbitrarios, '..') virar GET
+    arbitrario no daemon. Agora: scheme http/https, hostname
+    *.metaaivm.com SEM userinfo, path /media/... sem '..' e sem
+    caracteres de controle. Devolve None = nao e URL nossa.
+    """
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https"):
+        return None
+    if parts.username or parts.password:
+        return None
+    host = (parts.hostname or "").lower()
+    if not host.endswith(".metaaivm.com") or host == ".metaaivm.com":
+        return None
+    path = parts.path or ""
+    if not path.startswith("/media/") or ".." in path:
+        return None
+    if any(ord(c) < 0x20 for c in path):
+        return None
+    return path
+
+
+def _item_size(item: dict, meta: dict | None = None) -> int | None:
+    """byte_len (presentation) / size_bytes (resources) — 0/None ignora."""
+    for src in (item, meta or {}):
+        v = src.get("byte_len", src.get("size_bytes"))
+        if isinstance(v, (int, float)) and v > 0:
+            return int(v)
+    return None
+
+
+def _item_mime(item: dict, meta: dict | None = None) -> str:
+    # muse M3/gemini M2: resources traz mime_type (topo e metadata) —
+    # so 'mime' registrava octet-stream no caminho fallback
+    for src in (item, meta or {}):
+        v = src.get("mime", src.get("mime_type"))
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
 
 
 def _make_media_rewriter(request: Request):
     """url_rewrite pra _presentation_markdown/_resources_markdown.
 
-    So reescreve URL do host da VM (.metaaivm.com — NXDOMAIN fora do
-    tunel); URL externa e repassada intacta. Falha de registro devolve
-    a original (anexo clicavel pelo tunel e melhor que markdown vazio).
+    So reescreve URL validada de anexo da VM (ver _vm_media_path); URL
+    externa e repassada intacta. Falha de registro devolve a original
+    (anexo clicavel pelo tunel e melhor que markdown vazio).
     """
     def rw(url: str, item: dict) -> str:
-        if ".metaaivm.com/" not in url:
+        if _vm_media_path(url) is None:
             return url
         try:
-            return _media_register(url, str(item.get("mime") or ""),
-                                   request)
+            return _media_register(url, _item_mime(item), request,
+                                   _item_size(item))
         except Exception:
             return url
     return rw
 
 
+def _media_lock(sha: str) -> asyncio.Lock:
+    # muse M7: locks de fetch nunca eram removidos — poda os livres
+    if len(_MEDIA_FETCH_LOCKS) > 256:
+        for k in [k for k, v in _MEDIA_FETCH_LOCKS.items()
+                  if not v.locked()]:
+            _MEDIA_FETCH_LOCKS.pop(k, None)
+    return _MEDIA_FETCH_LOCKS.setdefault(sha, asyncio.Lock())
+
+
 async def _media_fetch(url: str) -> bytes:
     """Baixa o anexo pelo tunel (entry __control__ do pool). Vazio =
-    falha/expirado (chamador decide o status). Lock por sha: dois GETs
-    simultaneos do mesmo token nao baixam 2x."""
-    if ".metaaivm.com/" not in url:
+    falha/expirado (chamador decide o status)."""
+    path = _vm_media_path(url)
+    if path is None:
         return b""
     pool = state.get("pool")
     if pool is None:
         return b""
-    sha = _media_sha(url)
-    lock = _MEDIA_FETCH_LOCKS.setdefault(sha, asyncio.Lock())
+    t0 = time.monotonic()
+    try:
+        async with pool.acquire("__control__") as entry:
+            status, data = await entry.client.request("GET", path,
+                                                      timeout=120)
+    except Exception as e:
+        print(f"[media] fetch falhou: {e!r}", flush=True)
+        return b""
+    dt = time.monotonic() - t0
+    # muse M9: teto de bytes por anexo (default 256MB) — sem ele um
+    # anexo gigante vira RAM por request
+    cap = _env_seconds("MUSE_MEDIA_MAX_BYTES", 256 * 1024 * 1024)
+    if cap and len(data) > cap:
+        print(f"[media] fetch excedeu teto ({len(data)}B > {cap}B)",
+              flush=True)
+        return b""
+    print(f"[media] fetch {status} {len(data)}B em {dt:.1f}s", flush=True)
+    return data if status == 200 else b""
+
+
+async def _media_load(info: dict) -> bytes:
+    """Bytes do anexo: cache -> fetch -> cache. VAZIO = indisponivel.
+
+    muse M2/gemini M1 (validacao fase 2): o lock por sha agora cobre
+    cache-check + fetch + write (antes 2 GETs simultaneos no miss
+    baixavam 2x e disputavam o mesmo .bin.tmp). muse A3: corpo com
+    tamanho != byte_len do evento = PARCIAL (timeout no meio do body) —
+    falha, nao cache imutavel truncado. IO de arquivo em to_thread.
+    """
+    url = info.get("url")
+    sha = info.get("sha")
+    if not isinstance(url, str) or not isinstance(sha, str) \
+            or not _SHA_RE.fullmatch(sha):
+        return b""
+    expected = info.get("bytes")
+    if not isinstance(expected, int) or expected <= 0:
+        expected = 0
+    cache = _media_cache_path(sha)
+    lock = _media_lock(sha)
     async with lock:
-        path = "/" + url.split(".metaaivm.com/", 1)[1]
-        t0 = time.monotonic()
+        data = b""
         try:
-            async with pool.acquire("__control__") as entry:
-                status, data = await entry.client.request(
-                    "GET", path, timeout=120)
-        except Exception as e:
-            print(f"[media] fetch falhou: {e!r}", flush=True)
+            if cache.exists():
+                data = await asyncio.to_thread(cache.read_bytes)
+        except OSError:
+            data = b""
+        if data:
+            if expected and len(data) != expected:
+                print(f"[media] cache com tamanho errado "
+                      f"({len(data)}B != {expected}B) — refetch", flush=True)
+                data = b""
+            else:
+                return data
+        data = await _media_fetch(url)
+        if not data:
             return b""
-        dt = time.monotonic() - t0
-        print(f"[media] fetch {status} {len(data)}B em {dt:.1f}s", flush=True)
-        return data if status == 200 else b""
+        if expected and len(data) != expected:
+            # corpo parcial (client.request devolve o que juntou no
+            # timeout) — NAO cachear como imutavel (muse A3)
+            print(f"[media] corpo parcial {len(data)}B != {expected}B "
+                  f"— descartado", flush=True)
+            return b""
+        try:
+            await asyncio.to_thread(
+                _media_cache_write, cache, data)
+        except Exception as e:
+            print(f"[media] cache write falhou (nao fatal): {e!r}",
+                  flush=True)
+        return data
+
+
+def _media_cache_write(cache: Path, data: bytes) -> None:
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    # tmp UNICO por chamada: chamadores concorrentes de shas distintos
+    # nao disputam o mesmo nome (muse M2)
+    tmp = cache.with_name(f"{cache.stem}.{secrets.token_hex(4)}.tmp")
+    tmp.write_bytes(data)
+    tmp.replace(cache)
+
+
+class _MediaAccessFilter(logging.Filter):
+    """muse M1: access log do uvicorn nao registra /media/<token> — a
+    URL inteira (capability) vai pro log de stdout, que e capturado."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            args = record.args
+            if args and len(args) >= 3:
+                path = str(args[2])
+                if path.startswith("/media/"):
+                    return False
+        except Exception:
+            pass
+        return True
 
 
 def _media_cleanup(ttl_s: float) -> None:
     """Boot: remove entradas/bytes mais velhos que TTL (default 30d —
-    media regeneravel, cache nao e backup)."""
+    media regeneravel, cache nao e backup).
+
+    muse M7 (validacao fase 2): TTL<=0 = desligado (padrao do projeto),
+    proxy desligado nao poda nada, mapa corrompido (load = -1) NAO
+    zera o cache, entrada com ts lixo e descartada em vez de abortar o
+    cleanup, .tmp orfao tambem sai.
+    """
+    if ttl_s is None or ttl_s <= 0:
+        return
+    if not state.get("media_proxy"):
+        return
     try:
         m = _media_map()
         now = time.time()
-        dead = [t for t, info in m.items()
-                if not isinstance(info, dict)
-                or now - float(info.get("ts") or 0) > ttl_s]
+        dead = []
+        for t, info in list(m.items()):
+            try:
+                expired = (not isinstance(info, dict)
+                           or now - float(info.get("ts") or 0) > ttl_s)
+            except (TypeError, ValueError):
+                expired = True  # ts lixo: descarta a entrada, nao o cleanup
+            if expired:
+                dead.append(t)
         for t in dead:
-            del m[t]
+            info = m.pop(t, None)
+            if isinstance(info, dict) and info.get("sha"):
+                _MEDIA_SHA_TOKEN.pop(str(info["sha"]), None)
         if dead:
             _media_map_save()
-        # bytes orfaos (sem entrada viva no mapa)
+        if not state.get("media_map_loaded_ok"):
+            # mapa corrompido/nao carregado: os .bin podem pertencer a
+            # entradas validas — NAO deletar nada (muse M7). So o .tmp
+            # orfao (lixo de write interrompido) sai.
+            cache = _media_cache_dir()
+            if cache.exists():
+                for f in cache.glob("*.tmp"):
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+            if dead:
+                print(f"[media] cleanup: {len(dead)} entrada(s) "
+                      f"expirada(s) (cache preservado)", flush=True)
+            return
+        shas = set()
+        for info in m.values():
+            if isinstance(info, dict) and info.get("sha"):
+                shas.add(str(info["sha"]))
         cache = _media_cache_dir()
         if cache.exists():
-            shas = set()
-            for info in m.values():
-                if isinstance(info, dict) and info.get("sha"):
-                    shas.add(str(info["sha"]))
             for f in cache.glob("*.bin"):
                 if f.stem not in shas:
                     try:
                         f.unlink()
                     except OSError:
                         pass
+            for f in cache.glob("*.tmp"):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
         if dead:
             print(f"[media] cleanup: {len(dead)} entrada(s) expirada(s)",
                   flush=True)
@@ -2235,21 +2487,31 @@ def _resources_markdown(ev: dict, seen: set | None = None,
         if not isinstance(r, dict):
             continue
         meta = r.get("metadata")
-        url = ""
+        mv: dict = {}
         if isinstance(meta, str) and meta.strip():
             try:
-                mv = json.loads(meta)
-                if isinstance(mv, dict):
-                    variants = mv.get("variants")
-                    url = ((variants.get("original")
-                            if isinstance(variants, dict) else None) or "")
+                parsed = json.loads(meta)
+                if isinstance(parsed, dict):
+                    mv = parsed
             except json.JSONDecodeError:
-                url = ""
+                mv = {}
         elif isinstance(meta, dict):
-            variants = meta.get("variants")
-            url = ((variants.get("original")
-                    if isinstance(variants, dict) else None) or "")
+            mv = meta
+        variants = mv.get("variants")
+        url = ((variants.get("original")
+                if isinstance(variants, dict) else None) or "")
         if not isinstance(url, str) or not url:
+            continue
+        # muse (baixa, validacao fase 2): fallback e pra ANEXO de media —
+        # resource de arquivo/codigo nao e imagem no chat e marcaria o
+        # turno com media=True (suprimiria nudge sem entregavel)
+        kind = str(r.get("kind") or mv.get("kind") or "")
+        mime_hint = str(_item_mime(r, mv))
+        if kind and kind not in ("image", "video"):
+            continue
+        if not kind and mime_hint \
+                and not (mime_hint.startswith("image/")
+                         or mime_hint.startswith("video/")):
             continue
         if seen is not None:
             if url in seen:
@@ -2258,7 +2520,9 @@ def _resources_markdown(ev: dict, seen: set | None = None,
         url_out = url
         if url_rewrite is not None:
             try:
-                url_out = url_rewrite(url, r)
+                # item normalizado: rewriter acha mime/size (muse M3 +
+                # A3) no topo E no metadata
+                url_out = url_rewrite(url, {**r, **mv})
             except Exception:
                 url_out = url
         if any(ch in url_out for ch in " ()<>\n\r\t"):
@@ -3076,33 +3340,29 @@ async def media_proxy(token: str):
             not isinstance(info.get("url"), str) or not info["url"]:
         return _oa_err(404, "media desconhecida ou expirada",
                        "invalid_request_error")
-    sha = str(info.get("sha") or _media_sha(info["url"]))
-    mime = str(info.get("mime") or "application/octet-stream")
-    cache = _media_cache_path(sha)
-    data = b""
+    # muse M7: token nao expirava enquanto o processo vivesse (cleanup
+    # so no boot) — TTL conferido no GET
+    ttl_s = _env_seconds("MUSE_MEDIA_TTL_S", 30 * 24 * 3600)
     try:
-        if cache.exists():
-            data = cache.read_bytes()
-    except OSError:
-        data = b""
+        age = time.time() - float(info.get("ts") or 0)
+    except (TypeError, ValueError):
+        age = float("inf")
+    if ttl_s > 0 and age > ttl_s:
+        return _oa_err(404, "media desconhecida ou expirada",
+                       "invalid_request_error")
+    mime = str(info.get("mime") or "application/octet-stream")
+    data = await _media_load(info)
     if not data:
-        # lazy: 1o GET baixa pelo tunel e materializa o cache (o lock por
-        # sha dentro de _media_fetch dedup GETs simultaneos do mesmo token)
-        data = await _media_fetch(info["url"])
-        if not data:
-            return _oa_err(502, "anexo indisponivel na VM (pode ter "
-                           "expirado — gere novamente)", "api_error")
-        try:
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cache.with_suffix(".bin.tmp")
-            tmp.write_bytes(data)
-            tmp.replace(cache)
-        except OSError as e:
-            print(f"[media] cache write falhou (nao fatal): {e!r}",
-                  flush=True)
+        return _oa_err(502, "anexo indisponivel na VM (pode ter "
+                       "expirado — gere novamente)", "api_error")
     return Response(content=data, media_type=mime,
-                    headers={"Cache-Control":
-                             "public, max-age=31536000, immutable"})
+                    headers={
+                        # muse M1: private (nao compartilhar capability em
+                        # cache de proxy) + nosniff (mime e do evento)
+                        "Cache-Control": "private, max-age=31536000, "
+                                         "immutable",
+                        "X-Content-Type-Options": "nosniff",
+                    })
 
 
 async def _media_b64(url: str) -> str:
@@ -3111,17 +3371,9 @@ async def _media_b64(url: str) -> str:
     if "/media/" in url:
         token = url.rsplit("/media/", 1)[1].split("?")[0].strip("/")
     info = _media_map().get(token) if token else None
-    data = b""
-    if isinstance(info, dict) and info.get("url"):
-        sha = str(info.get("sha") or "")
-        cache = _media_cache_path(sha) if sha else None
-        try:
-            if cache is not None and cache.exists():
-                data = cache.read_bytes()
-        except OSError:
-            data = b""
-        if not data:
-            data = await _media_fetch(info["url"])
+    if not isinstance(info, dict) or not info.get("url"):
+        return ""
+    data = await _media_load(info)  # popula o cache (gemini baixa 3)
     return base64.b64encode(data).decode("ascii") if data else ""
 
 
@@ -3140,40 +3392,77 @@ async def oa_images(request: Request):
         return _oa_err(400, "prompt (string) is required",
                        "invalid_request_error")
     prompt = body["prompt"].strip()
+    raw_n = body.get("n")
     try:
-        n = max(1, min(int(body.get("n") or 1), 10))
+        n = int(raw_n) if raw_n is not None else 1
     except (TypeError, ValueError):
         return _oa_err(400, "n must be an integer", "invalid_request_error")
+    if n < 1 or n > 10:
+        # muse (baixa, validacao fase 2): n invalido era clampado em
+        # silencio (0 virava 1, 100 virava 10) — agora erro limpo
+        return _oa_err(400, "n must be between 1 and 10",
+                       "invalid_request_error")
     fmt = body.get("response_format") or "url"
     if fmt not in ("url", "b64_json"):
         return _oa_err(400, "response_format must be url or b64_json",
                        "invalid_request_error")
-    data_out = []
-    for _ in range(n):
+    # muse M5: prompt da Images API e pedido de GERACAO — verbatim o
+    # modelo pode so descrever ("um gato" vira texto sobre gatos)
+    round_prompt = prompt if _GEN_IMG_HINT_RE.search(prompt.lower()) \
+        else f"Gere uma imagem: {prompt}"
+    data_out: list[dict] = []
+    seen_urls: set[str] = set()  # muse M5: dedup entre rounds/reemissao
+    err: MuseError | None = None
+    for i in range(n):
+        if i and await _client_gone(request):
+            # muse M5: cliente desistiu — nao queima geracao a toa
+            break
         result: dict = {}
         body_round = {"model": "muse", "stream": False, "messages": [
-            {"role": "user", "content": prompt}]}
-        if isinstance(body.get("user"), str):
-            body_round["user"] = body["user"]
+            {"role": "user", "content": round_prompt}]}
+        # muse M5: user unico por geracao — mesma conversa/sessao Muse
+        # faria o modelo responder "ja gerei" em vez de gerar de novo
+        body_round["user"] = f"images:{uuid.uuid4().hex}"
+        agen_round = run_chat_round(request, body_round, "openai", result)
         try:
-            async for _kind, _ev in run_chat_round(request, body_round,
-                                                   "openai", result):
+            async for _kind, _ev in agen_round:
                 pass  # consome o turno (media vai no result["text"])
         except MuseError as e:
-            if isinstance(e, PoolBusyError):
-                return _oa_err(429, str(e), "rate_limit_error")
-            return _oa_err(502, str(e), "api_error")
+            err = e
+            break
+        finally:
+            try:
+                await agen_round.aclose()
+            except Exception:
+                pass
+        if isinstance(result, dict) and result.get("calls"):
+            # muse M5: turno virou tool call (entry com commands de turno
+            # anterior, por exemplo) — invoke ficaria orfao sem resposta
+            return _oa_err(502, "o turno de geracao virou tool call "
+                           "inesperado", "api_error")
         text = result.get("text") if isinstance(result, dict) else ""
         for u in _MD_IMG_RE.findall(text or ""):
+            if u in seen_urls:
+                continue
             if fmt == "url":
+                seen_urls.add(u)
                 data_out.append({"url": u})
             else:
                 b64 = await _media_b64(u)
                 if b64:
+                    seen_urls.add(u)
                     data_out.append({"b64_json": b64})
     if not data_out:
+        if isinstance(err, PoolBusyError):
+            return _oa_err(429, str(err), "rate_limit_error")
+        if isinstance(err, MuseError):
+            return _oa_err(502, str(err), "api_error")
         return _oa_err(502, "a Muse nao gerou media para esse prompt",
                        "api_error")
+    if err is not None:
+        # muse M5: erro no meio do n NAO descarta o que ja foi gerado
+        print(f"[images] sucesso parcial: {len(data_out)} anexo(s) antes "
+              f"de {err!r}", flush=True)
     return {"created": int(time.time()), "data": data_out}
 
 
@@ -3832,14 +4121,30 @@ def main() -> None:
     state["media_proxy"] = (os.environ.get("MUSE_MEDIA_PROXY", "1")
                             .strip().lower() not in ("0", "off", "false"))
     n_media = _media_map_load()
+    state["media_map_loaded_ok"] = n_media is not None and n_media >= 0
     _media_cleanup(_env_seconds("MUSE_MEDIA_TTL_S", 30 * 24 * 3600))
+    # muse M8: MUSE_MEDIA_PUBLIC_BASE com host externo precisa passar
+    # pelo allowlist de Host do guard (senao a feature se anula em 403)
+    state["media_public_hosts"] = set()
+    pub_base = (os.environ.get("MUSE_MEDIA_PUBLIC_BASE") or "").strip()
+    if pub_base:
+        try:
+            ph = urlsplit(pub_base if "//" in pub_base
+                          else f"http://{pub_base}").hostname
+            if ph:
+                state["media_public_hosts"] = {ph.lower()}
+        except ValueError:
+            pass
     try:
         _media_cache_dir().mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
     print(f"[media] proxy {'ligado' if state['media_proxy'] else 'DESLIGADO'}"
-          f" — {n_media} anexo(s) mapeados, cache "
+          f" — {max(0, n_media)} anexo(s) mapeados, cache "
           f"{_media_cache_dir()}", flush=True)
+    # muse M1: access log do uvicorn nao registra o token de /media/*
+    # (capability na URL — mesmo principio do ?key= do /live, S2)
+    logging.getLogger("uvicorn.access").addFilter(_MediaAccessFilter())
 
     # API key: flag/env > arquivo persistido > gera nova (secreta, aleatoria)
     api_key = args.api_key

@@ -433,8 +433,11 @@ download.
 - `MUSE_MEDIA_PROXY=0` — serve the original VM URL instead (debug)
 - `MUSE_MEDIA_CACHE_DIR` — cache location (default
   `%LOCALAPPDATA%\muse-gateway\media`)
-- `MUSE_MEDIA_TTL_S` — map/cache retention (default 30 days, pruned at boot)
+- `MUSE_MEDIA_TTL_S` — map/cache retention (default 30 days, pruned at boot
+  and checked per request; `0` disables pruning)
 - `MUSE_MEDIA_PUBLIC_BASE` — override the base URL embedded in the markdown
+  (its hostname is added to the guard's host allowlist)
+- `MUSE_MEDIA_MAX_BYTES` — per-attachment fetch cap (default 256 MB)
 
 `POST /v1/images/generations` (OpenAI Images API) wraps a full chat turn:
 `prompt`, `n` (sequential generations, max 10), `response_format` `url`

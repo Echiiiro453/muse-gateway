@@ -1913,3 +1913,48 @@ def test_chat_evento_com_nome_nao_string_nao_derruba():
         assert "delta.message_done" in names
         assert 123 not in names
     asyncio.run(go())
+
+
+def _done_msg_resources():
+    return json.dumps({"type": "event", "event": "delta.message_done",
+                       "payload": {"status": "completed",
+                                   "resources": [{
+                                       "kind": "image", "label": "x",
+                                       "mime_type": "image/webp",
+                                       "metadata": json.dumps({
+                                           "variants": {"original":
+                                                        "https://vm/x.webp"},
+                                           "size_bytes": 10})}],
+                                   "transcript": {"messages": [
+                                       {"role": "assistant",
+                                        "content": []}]}}})
+
+
+def test_continue_turn_final_sem_texto_com_resources_fecha():
+    # muse M4 (validacao fase 2): done final SEM texto novo e SEM
+    # presentation mas COM resources[] (anexo so no done) — o fallback do
+    # server precisa VER esse done; antes a continuacao engolia e esperava
+    # o tail inteiro por nada
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn("sid-a", [],
+                                            pre_text="texto anterior"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        # done final: transcript vazio, SEM presentation, COM resources
+        await w.queue.put(_chunk(7, _done_msg_resources()))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1
+        assert c.cancel_calls == []
+    asyncio.run(go())

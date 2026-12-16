@@ -438,8 +438,10 @@ download.
 - `MUSE_MEDIA_CACHE_DIR` — onde fica o cache (default
   `%LOCALAPPDATA%\muse-gateway\media`)
 - `MUSE_MEDIA_TTL_S` — retencao do mapa/cache (default 30 dias, podado no
-  boot)
+  boot e conferido por request; `0` desliga a poda)
 - `MUSE_MEDIA_PUBLIC_BASE` — sobrescreve a base da URL embutida no markdown
+  (o hostname dele entra no allowlist de Host do guard)
+- `MUSE_MEDIA_MAX_BYTES` — teto de bytes por anexo no fetch (default 256MB)
 
 `POST /v1/images/generations` (Images API da OpenAI) encapsula um turno de
 chat inteiro: `prompt`, `n` (geracoes sequenciais, max 10),
