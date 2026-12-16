@@ -129,10 +129,13 @@ def test_bloco_tools_teto():
 def test_disciplina_regra10_e_regra9_emendada():
     d = server.AGENT_DISCIPLINE
     # regra 10: checagem introspectiva nao e fonte da verdade; tentar
-    # antes de negar (redigida independente da lista — a lista no system
-    # regrediu o caminho neutro em campo)
+    # antes de negar; mapa do mecanismo real (device.list/describe/invoke
+    # — experimento 16/12: e assim que o modelo alcaca a tool registrada,
+    # ela NAO aparece no catalogo nem apos load de namespace)
     assert "NÃO é a fonte da verdade" in d
     assert "sem antes TENTAR chamá-la" in d
+    assert "device.invoke" in d
+    assert "NÃO aparecem no catálogo nem na introspecção" in d
     # regra 9 emendada: device_commands e canal legitimo; sem exemplares
     # de nome que legitimam so o repertorio nativo
     assert "device_commands" in d and "canal legítimo" in d
