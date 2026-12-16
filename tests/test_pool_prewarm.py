@@ -799,8 +799,10 @@ def test_chat_done_comentario_sem_task_running_fecha_normal():
             _done_msg("completed", "resposta.", "commentary")))
         # nada mais chega: grace 0.3s esgota
         await asyncio.wait_for(task, timeout=5)
-        # texto entregue; done de comentario NAO (pode ser preambulo)
-        assert [e.get("event") for e in got] == ["delta.text_append"]
+        # texto entregue; done de comentario NAO (pode ser preambulo);
+        # marcador media.commentary sinaliza o round (muse A1: sem nudge)
+        assert [e.get("event") for e in got] == ["delta.text_append",
+                                                 "media.commentary"]
         assert c.send_calls.count("/chat/stream") == 1
         assert c.cancel_calls == []
     asyncio.run(go())
@@ -1005,9 +1007,10 @@ def test_chat_task_status_de_outra_sessao_nao_liga_tail():
                            "payload": {"text": "resposta."}}),
             _done_msg("completed", "resposta.", "commentary")))
         await asyncio.wait_for(task, timeout=5)
-        # texto entregue; done de comentario NAO (grace swallow);
-        # fechou rapido (grace 0.3s, nao o teto de 120s do tail cheio)
-        assert [e.get("event") for e in got] == ["delta.text_append"]
+        # texto entregue; done de comentario NAO (pode ser preambulo);
+        # marcador media.commentary sinaliza o round
+        assert [e.get("event") for e in got] == ["delta.text_append",
+                                                 "media.commentary"]
         assert c.send_calls.count("/chat/stream") == 1
         assert c.cancel_calls == []
     asyncio.run(go())
@@ -1608,4 +1611,303 @@ def test_chat_deadline_global_durante_tail_normaliza_done():
         assert "delta.message_done" not in [e.get("event") for e in got]
         assert c.cancel_calls == []  # outcome normalizado pra done
         assert c.send_calls.count("/chat/stream") == 1  # nunca reenviou
+    asyncio.run(go())
+
+
+# ---------------------------------------------------------------------
+# Fixes da 3a rodada (gemini sobre 9106fa9) + cobertura faltante.
+
+def test_continue_turn_segundo_comentario_sem_task_fica_grace():
+    # gemini media 1: `or tail_deadline is not None` promovia o 2o
+    # commentary SEM task pro teto de 120s — tem que renovar o GRACE
+    async def go():
+        c = _fake_client_chat()
+        c.MEDIA_TAIL_GRACE_S = 0.3
+        c.TAIL_QUIET_S = 0.4
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn("sid-a", []):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        # dois commentary SEGUIDOS sem task.status nenhum
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.05)
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Ainda...", "commentary")))
+        await asyncio.sleep(0.05)
+        # nada mais: fecha pelo GRACE (0.3s), nao pelo teto/quiet
+        await asyncio.wait_for(task, timeout=3)
+        names = [e.get("event") for e in got]
+        assert names.count("media.commentary") == 2  # 1 por done engolido
+        assert "delta.message_done" not in names
+        assert c.cancel_calls == []
+        # continue_turn nao envia /chat/stream — so o log prova o grace
+    asyncio.run(go())
+
+
+def test_continue_turn_reset_durante_tail_fecha_sem_reenvio():
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn("sid-a", []):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(types.SimpleNamespace(
+            kind="reset", stream_id=0, reset_reason="disconnected"))
+        await asyncio.wait_for(task, timeout=5)
+        # tail: conn caiu -> fecha SEM reconnect/reenvio/cancel
+        # (continue_turn nao envia /chat/stream — so o cancel prova)
+        assert c.cancel_calls == []
+        assert "delta.message_done" not in [e.get("event") for e in got]
+    asyncio.run(go())
+
+
+def test_chat_noise_de_protocolo_nao_estende_quiet_do_tail():
+    # gemini cobertura 4: sessions.updated/approvals/model_lock nao
+    # estendem o quiet (so task.status/agent.status/delta.*)
+    async def go():
+        c = _fake_client_chat()
+        c.TAIL_QUIET_S = 0.4
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        # noise continuo de protocolo no meio do tail
+        for _ in range(6):
+            await w.queue.put(_chunk(
+                7, json.dumps({"type": "event", "event": "sessions.updated",
+                               "payload": {"session_id": "sid-a",
+                                           "x": 1}})))
+            await asyncio.sleep(0.08)
+        # quiet 0.4s esgotou apesar do noise continuo
+        await asyncio.wait_for(task, timeout=5)
+        assert "delta.message_done" not in [e.get("event") for e in got]
+    asyncio.run(go())
+
+
+def test_orphan_unsee_respeita_marca_da_recaptura():
+    # gemini baixa 4: release tardio falhando NAO pode limpar a marca de
+    # uma recaptura posterior (ts diferente)
+    async def go():
+        c = _fake_client_chat()
+
+        async def fake_invoke_falho(inv_id, payload):
+            return {"status": 500, "body": "err"}
+
+        c.invoke_result = fake_invoke_falho
+        c._orphan_capture(7, _chunk(7, _invoke_line("i0", "read")).body)
+        ts_orig = c._orphan_seen["i0"]
+        # recaptura "nova" sobrescreve a marca (reenvio apos pop externo)
+        c._orphan_seen["i0"] = ts_orig + 999.0
+        c._orphan_unsee("i0", "teste", ts=ts_orig)
+        # marca NOVA preservada — ts nao casou
+        assert c._orphan_seen.get("i0") == ts_orig + 999.0
+        # sem ts: remove incondicional (camino abort)
+        c._orphan_unsee("i0", "teste")
+        assert "i0" not in c._orphan_seen
+        await asyncio.sleep(0.05)
+    asyncio.run(go())
+
+
+def test_orphan_stale_release_falho_tira_do_dedup():
+    # gemini cobertura 2: caminho stale do _drain_orphans
+    async def go():
+        c = _fake_client_chat()
+
+        async def fake_invoke_falho(inv_id, payload):
+            return {"status": 500, "body": "err"}
+
+        c.invoke_result = fake_invoke_falho
+        c._orphan_capture(7, _chunk(7, _invoke_line("velho", "read")).body)
+        # envelhece alem do TTL — fila E marca do seen (producao: mesma ts)
+        ts, ev = c._orphan_invokes[0]
+        aged = ts - (c.ORPHAN_TTL_S + 5.0)
+        c._orphan_invokes[0] = (aged, ev)
+        c._orphan_seen["velho"] = aged
+        await c._drain_orphans("sid-a")
+        for _ in range(40):
+            if "velho" not in c._orphan_seen:
+                break
+            await asyncio.sleep(0.01)
+        assert "velho" not in c._orphan_seen
+    asyncio.run(go())
+
+
+# ---------------------------------------------------------------------
+# _done_is_commentary (muse M1): unidade pura.
+
+def test_done_is_commentary_unitario():
+    from muse.client import _done_is_commentary
+
+    def ev(messages):
+        return {"payload": {"transcript": {"messages": messages}}}
+
+    # so a ultima mensagem conta (cumulativo)
+    assert _done_is_commentary(ev([
+        {"role": "user", "content": [{"type": "text", "text": "gere"}]},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Vou gerar.", "recipient": "commentary"}]},
+    ])) is True
+    # content nao-texto nao vota
+    assert _done_is_commentary(ev([
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1"},
+            {"type": "text", "text": "Vou gerar.", "recipient": "commentary"}]},
+    ])) is True
+    # ultima com texto de outro recipient -> False
+    assert _done_is_commentary(ev([
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Vou gerar.", "recipient": "commentary"}]},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Pronto."}]},
+    ])) is False
+    # so contents nao-texto -> False (nada votou)
+    assert _done_is_commentary(ev([
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t"}]},
+    ])) is False
+    # malformed
+    assert _done_is_commentary(ev(["nao-dict"])) is False
+    assert _done_is_commentary({"payload": {"transcript":
+                                        {"messages": "nao-lista"}}}) is False
+    assert _done_is_commentary({"payload": {}}) is False
+
+
+# ---------------------------------------------------------------------
+# 4a rodada: muse M2 (teto one-shot), A2 (pre_text repetido), B1
+# (_transcript_text / nome de evento), gemini B2.
+
+def test_chat_running_repetido_nao_renova_teto_do_tail():
+    # muse M2: running repete a cada ~7s na geracao — o upgrade do tail e
+    # ONE-SHOT (tail_full); sem a flag, renovar sempre = teto infinito
+    async def go():
+        c = _fake_client_chat()
+        c.MEDIA_TAIL_MAX_S = 0.5
+        c.TAIL_QUIET_S = 30.0  # quiet alto: so o TETO pode fechar
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "gere"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        t0 = time.monotonic()
+        for _ in range(20):
+            if task.done():
+                break
+            await w.queue.put(_chunk(7, _task_status("running")))
+            await asyncio.sleep(0.1)
+        await asyncio.wait_for(task, timeout=5)
+        dt = time.monotonic() - t0
+        # fechou pelo TETO (~0.5s), nao pelo quiet (30s) nem pelo loop
+        # de running — upgrade nao renovou o deadline
+        assert dt < 2.0
+        assert "delta.message_done" not in [e.get("event") for e in got]
+    asyncio.run(go())
+
+
+def test_continue_turn_final_repetindo_pre_text_com_presentation_nao_reemite():
+    # muse A2: final com tr_text == pre_text (repetiu o preambulo) NAO
+    # pode virar synthetic — o preambulo era deliver da rodada ANTERIOR
+    # e o markdown ja divergiu o reannouncer
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn(
+                    "sid-a", [], pre_text="Vou gerar."):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        await w.queue.put(_chunk(7, _presentation_line()))
+        # done final repetindo o pre_text (o novo e so o anexo)
+        await w.queue.put(_chunk(7, _done_msg("completed", "Vou gerar.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert names.count("delta.message_done") == 1
+        assert "delta.presentation" in names
+        texts = [e["payload"].get("text") for e in got
+                 if e.get("event") == "delta.text_append"]
+        assert "Vou gerar." not in texts
+        assert c.cancel_calls == []
+    asyncio.run(go())
+
+
+def test_transcript_text_shape_inesperado_devolve_vazio():
+    # muse B1: o vizinho do _done_is_commentary nao pode derrubar o
+    # generator (o finally cancelaria a geracao em curso)
+    from muse.client import _transcript_text
+
+    assert _transcript_text({"payload": {"transcript": ["x"]}}) == ""
+    assert _transcript_text(
+        {"payload": {"transcript": {"messages": {"a": 1}}}}) == ""
+    assert _transcript_text(
+        {"payload": {"transcript": {"messages": ["str"]}}}) == ""
+    assert _transcript_text({"payload": {
+        "transcript": {"messages": [
+            {"role": "assistant",
+             "content": [{"type": "text", "text": 7}]}]}}}) == ""
+    assert _transcript_text({"payload": {
+        "transcript": {"messages": [
+            {"role": "assistant", "content": {"a": 1}}]}}}) == ""
+    assert _transcript_text({"payload": {}}) == ""
+    assert _transcript_text({"payload": {
+        "transcript": {"messages": [
+            {"role": "assistant",
+             "content": [{"type": "text", "text": "ok"}]}]}}}) == "ok"
+
+
+def test_chat_evento_com_nome_nao_string_nao_derruba():
+    # muse B1: name.startswith("delta.") com event nao-string
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "oi"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, json.dumps(
+            {"type": "event", "event": 123, "payload": {"x": 1}})))
+        await w.queue.put(_chunk(7, _done_msg("completed", "ok")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        assert "delta.message_done" in names
+        assert 123 not in names
     asyncio.run(go())

@@ -502,3 +502,67 @@ def test_presentation_markdown_dedup_com_seen():
     assert _presentation_markdown(ev, seen=seen) == \
         "![img](https://v/x.webp)"
     assert _presentation_markdown(ev, seen=seen) == ""  # repetida: nada
+
+
+def test_chat_events_texto_comecando_com_nl_nao_recebe_injecao():
+    # gemini baixa 5: texto que ja comeca com \n — injetar \n\n daria
+    # quebra dupla/tripla
+    got = asyncio.run(_run([
+        _ta("Gerando.", mid="m1"),
+        _ta("\nPronto.", mid="m2"),
+    ]))
+    assert got == ["Gerando.", "\nPronto."]
+
+
+def test_chat_events_duas_presentations_urls_diferentes_separadas():
+    def pres(url):
+        return {"type": "event", "event": "delta.presentation",
+                "payload": {"kind": "image", "data": {"images": [{
+                    "label": "img", "variants": {"original": url}}]}}}
+    got = asyncio.run(_run([pres("https://v/1.webp"),
+                            pres("https://v/2.webp")]))
+    # primeira sem texto antes: sem prefixo; segunda com \n\n
+    assert got == ["![img](https://v/1.webp)",
+                   "\n\n![img](https://v/2.webp)"]
+
+
+def test_presentation_markdown_url_com_menor_maior():
+    # gemini baixa 5 + muse B2: < > na URL quebrariam o <...> do CommonMark
+    # — percent-encode dentro do wrap
+    ev = {"type": "event", "event": "delta.presentation",
+          "payload": {"data": {"images": [{
+              "label": "a", "variants": {"original": "https://v/<x>.webp"}}]}}}
+    assert _presentation_markdown(ev) == "![a](<https://v/%3Cx%3E.webp>)"
+
+
+def test_presentation_markdown_url_com_newline_e_label():
+    # muse B2: newline na URL quebra ate o <...> — %0A; label com newline
+    # quebra o alt-text — vira espaco
+    ev = {"type": "event", "event": "delta.presentation",
+          "payload": {"data": {"images": [{
+              "label": "a\nb", "variants": {
+                  "original": "https://v/x\ny.webp"}}]}}}
+    assert _presentation_markdown(ev) == "![a b](<https://v/x%0Ay.webp>)"
+
+
+def test_chat_events_synthetic_final_sem_mid_apos_markdown_ganha_separador():
+    # muse M5: final que so veio no transcript (synthetic text_append SEM
+    # mid, do fallback do client) colava no markdown sem o elif novo
+    got = asyncio.run(_run([
+        _pres(),
+        _ta("Pronto, gerei."),
+    ]))
+    assert got == ["![img](https://v/x.webp)", "\n\nPronto, gerei."]
+
+
+def test_chat_events_synthetic_final_consome_prev_md():
+    # muse M5: prev_md residual (synthetic sem mid nao consumia) injetaria
+    # \n\n espurio no proximo texto com mid
+    got = asyncio.run(_run([
+        _pres(),
+        _ta("Pronto."),
+        _ta("Mais texto.", mid="m1"),
+    ]))
+    assert got == ["![img](https://v/x.webp)",
+                   "\n\nPronto.",
+                   "\n\nMais texto."]

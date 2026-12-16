@@ -1650,7 +1650,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                       session_id: str | None = None,
                       invoke_results: list | None = None,
                       pre_text: str = "",
-                      items: list | None = None):
+                      items: list | None = None,
+                      media_seen: set | None = None):
     """Itera client.chat()/continue_turn() com ping enquanto a Muse 'pensa'.
 
     listen_only=True: continuação pós-invoke — envia os invoke-results (com
@@ -1699,7 +1700,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     prev_end_nl = False  # ultimo text_append terminou em newline?
     prev_md = False  # ultimo texto entregue foi markdown synthetic (muse)
     pend_sep = False  # separador pendente p/ 1o chunk nao-vazio da msg nova
-    media_seen: set = set()  # muse M4: dedup de URLs de anexos no turno
+    media_seen = set() if media_seen is None else media_seen  # muse M4:
+    # dedup de URLs de anexos; muse B3: o round passa UM set por request
     try:
         while True:
             # desconexao so aborta se nao ha evento pronto: um client.invoke
@@ -1750,8 +1752,12 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     # probe 16/12), nao injeta mais (linha dupla)
                     if prev_had_text and not prev_end_nl:
                         md = "\n\n" + md
+                    # muse A1: payload.media marca o synthetic — o round
+                    # usa pra suprimir nudge (media entregue = turno
+                    # cumprido; nudge poderia REGERAR o anexo)
                     ev = {"type": "event", "event": "delta.text_append",
-                          "payload": {"session_id": session_id, "text": md}}
+                          "payload": {"session_id": session_id,
+                                      "text": md, "media": True}}
                     # muse BAIXA: o synthetic e conteudo de verdade —
                     # alimenta o estado do separador (texto real apos o
                     # markdown com o MESMO mid sai colado sem isso; e dois
@@ -1776,14 +1782,31 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                         # sobrevive a chunks vazios e injeta no 1o nao-vazio)
                         pend_sep = bool(prev_had_text)
                         prev_msg_id = mid
-                    if txt_now and (pend_sep or prev_md) and not prev_end_nl:
+                    if txt_now and (pend_sep or prev_md) and not prev_end_nl \
+                            and not txt_now.startswith("\n"):
+                        # gemini baixa 5: texto que JA comeca com \n nao
+                        # recebe \n\n injetado (quebra dupla/tripla)
                         ev = {**ev, "payload": {**pt,
                                                 "text": "\n\n" + txt_now}}
                     if txt_now:
-                        # pendencia/prev_md so comem com texto REAL — o
-                        # synthetic do markdown (sem mid) nao pode consumir
                         pend_sep = False
                         prev_md = False
+                elif txt_now and not pt.get("media"):
+                    # muse M5: synthetic SEM mid do CLIENT (fallback de
+                    # transcript — final que nao streamou) e texto de
+                    # VERDADE: mesmo separador/consumo do texto real.
+                    # Sem isso, presentation -> markdown -> synthetic
+                    # final sairia "![..](url)Pronto..." colado, e o
+                    # prev_md residual injetaria \n\\n espurio no proximo
+                    # mid. O synthetic do PROPRIO markdown (payload.media)
+                    # ja foi separado na conversao acima e nao passa aqui
+                    # do guard.
+                    if (pend_sep or prev_md) and not prev_end_nl \
+                            and not txt_now.startswith("\n"):
+                        ev = {**ev, "payload": {**pt,
+                                                "text": "\n\n" + txt_now}}
+                    pend_sep = False
+                    prev_md = False
                 if txt_now:
                     # qualquer texto nao-vazio (real ou synthetic) alimenta
                     # o estado de fim-de-linha
@@ -1911,9 +1934,14 @@ def _presentation_markdown(ev: dict, seen: set | None = None) -> str:
         label = (it.get("label") or p.get("display_text")
                  or p.get("reply_to_text") or "media")
         # muse M4: URL com espaco/parentese quebra o markdown inline —
-        # CommonMark aceita <url> para URL com espaços/parens
-        if any(ch in url for ch in " ()"):
-            url_md = f"<{url}>"
+        # CommonMark aceita <url> para URL com espaços/parens.
+        # gemini baixa 5 + muse B2: < > e newline quebram MESMO dentro do
+        # <...> (fechariam o wrap) — percent-encode (URL continua valida)
+        if any(ch in url for ch in " ()<>\n\r\t"):
+            enc = (url.replace("<", "%3C").replace(">", "%3E")
+                   .replace("\n", "%0A").replace("\r", "%0D")
+                   .replace("\t", "%09"))
+            url_md = f"<{enc}>"
         else:
             url_md = url
         out.append(f"![{_md_escape_label(str(label))}]({url_md})")
@@ -1921,12 +1949,14 @@ def _presentation_markdown(ev: dict, seen: set | None = None) -> str:
 
 
 def _md_escape_label(label: str) -> str:
-    """Escapa [] () no alt-text do markdown."""
+    """Escapa [] () no alt-text do markdown. muse B2: newline no alt-text
+    quebra a sintaxe do image macro — vira espaco."""
     return (label.replace("\\", "\\\\")
                  .replace("[", "\\[")
                  .replace("]", "\\]")
                  .replace("(", "\\(")
-                 .replace(")", "\\)"))
+                 .replace(")", "\\)")
+                 .replace("\n", " ").replace("\r", " "))
 
 
 async def _client_gone(request: Request) -> bool:
@@ -1955,6 +1985,10 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     _purge_expired_invokes(pending)
     tool_results = extract_tool_results(body, protocol)
     calls = None
+    # muse B3: dedup de URLs de anexo por REQUEST (nao por rodada) —
+    # reemissao da mesma presentation na continuacao/nudge nao duplica o
+    # anexo (media_seen era local de cada chat_events)
+    round_media_seen: set = set()
 
     if cfg != "auto":
         pool_key = "__fixed__"
@@ -2070,6 +2104,12 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     # têm que olhar o texto VISIVEL, nao o bruto
                     reann_suprimiu = False
                     nudge_entregou = False
+                    # muse A1/M1: flags de media do round — turno que
+                    # entregou presentation (markdown sintetico) ou viu
+                    # commentary nao ganha nudge (regeneracao/concorrencia
+                    # com geracao pendente)
+                    saw_media = False
+                    saw_commentary = False
                     # supressao do re-anuncio: o modelo repete a abertura
                     # do turno do invoke na continuacao (pre_text) e o
                     # cliente via o preambulo 2x (dogfood trunc B1)
@@ -2077,7 +2117,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     async for kind, ev in chat_events(
                             request, entry.client, "", listen_only=True,
                             session_id=session_id,
-                            invoke_results=to_send, pre_text=pre_text):
+                            invoke_results=to_send, pre_text=pre_text,
+                            media_seen=round_media_seen):
                         if kind == "ping":
                             yield ("ping", None)
                             continue
@@ -2105,8 +2146,12 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             if ev.get("event") == "delta.message_done":
                                 md_status = ((ev.get("payload") or {})
                                              .get("status") or "")
+                            if ev.get("event") == "media.commentary":
+                                saw_commentary = True
                         t = extract_text(ev)
                         if t:
+                            if (ev.get("payload") or {}).get("media"):
+                                saw_media = True
                             full += t
                             vis = flt.feed(t)
                             if vis:
@@ -2129,6 +2174,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             yield ("text", sup)
                     if not calls and \
                             _deve_nudge(streamed, calls, md_status) and \
+                            not saw_media and \
+                            not (saw_commentary and not md_status) and \
                             not await _client_gone(request):
                         # turno terminou apos os tool results sem entregavel
                         # VISIVEL ao cliente (ver _deve_nudge + achado 7:
@@ -2153,7 +2200,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             nudge_full = ""
                             async for kind, ev in chat_events(
                                     request, entry.client, TURN_NUDGE,
-                                    session_id=session_id):
+                                    session_id=session_id,
+                                    media_seen=round_media_seen):
                                 if kind == "ping":
                                     yield ("ping", None)
                                     continue
@@ -2334,6 +2382,11 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         try:
             streamed = ""  # o que o cliente EFETIVAMENTE recebeu
             calls_via_nudge = False
+            # muse A1/M1: flags de media do round (ver continuacao) —
+            # turno que entregou presentation ou viu commentary nao ganha
+            # nudge (regeneracao/concorrencia com geracao pendente)
+            saw_media = False
+            saw_commentary = False
             for attempt in range(2):
                 flt = ToolCallFilter()
                 full = ""
@@ -2343,7 +2396,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 md_status = ""
                 async for kind, ev in chat_events(request, client, prompt,
                                                   session_id=session_id,
-                                                  items=items):
+                                                  items=items,
+                                                  media_seen=round_media_seen):
                     if kind == "ping":
                         yield ("ping", None)
                         continue
@@ -2369,8 +2423,13 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             ev.get("event") == "delta.message_done":
                         md_status = ((ev.get("payload") or {})
                                      .get("status") or "")
+                    if ev.get("type") == "event" and \
+                            ev.get("event") == "media.commentary":
+                        saw_commentary = True
                     t = extract_text(ev)
                     if t:
+                        if (ev.get("payload") or {}).get("media"):
+                            saw_media = True
                         full += t
                         vis = flt.feed(t)
                         if vis:
@@ -2411,8 +2470,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 if isinstance(fn, dict) else None)
                                or tc.get("name") or "")
             motivo_nudge = _deve_nudge(streamed, calls, md_status)
+            # muse A1/M1: media entregue ou commentary sem done final ->
+            # sem nudge (regeneraria o anexo / concorreria com a geracao
+            # pendente). force_call (tool_choice required) MANTIDO: o
+            # cliente exigiu chamada e o modelo desobedeceu — nudge certo.
             if tools and not calls and tc_mode != "none" and \
-                    (motivo_nudge or force_call) and \
+                    ((motivo_nudge and not saw_media
+                      and not (saw_commentary and not md_status))
+                     or force_call) and \
                     not await _client_gone(request):
                 # tc_mode "none": cliente PROIBIU chamadas — TURN_NUDGE
                 # incentiva violar (P1-2 do review); streamed e nao full:
@@ -2442,7 +2507,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     nudge_full = ""
                     async for kind, ev in chat_events(
                             request, client, nudge_prompt,
-                            session_id=session_id):
+                            session_id=session_id,
+                            media_seen=round_media_seen):
                         if kind == "ping":
                             yield ("ping", None)
                             continue
