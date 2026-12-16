@@ -119,8 +119,12 @@ def _journal_orphans(path: Path) -> list[dict]:
             key = str(ev.get("id") or "")
             if key in starts:
                 del starts[key]
-            elif order:
-                # end sem id (ou id desconhecido): fecha o mais antigo
+            elif not key and order:
+                # end SEM id (formato minimo da spec): fecha o mais
+                # antigo. End COM id desconhecido (start dele virou
+                # linha cortada, ou end duplicado) NAO pode roubar o
+                # start de outro turno — o orfao verdadeiro continua
+                # visivel pro operador.
                 for old in order:
                     if old in starts:
                         del starts[old]
@@ -2439,8 +2443,12 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             await agen.aclose()
         except Exception:
             pass
-        _journal_append({"ev": "end", "id": turn_id, "ts": time.time(),
-                         "ok": ok})
+        finally:
+            # finally interno: CancelledError herda de BaseException (nao
+            # de Exception) e atravessaria o except acima, pulando o end
+            # e virando falso orfao no boot seguinte.
+            _journal_append({"ev": "end", "id": turn_id, "ts": time.time(),
+                             "ok": ok})
 
 
 def _parse_params(params_json) -> dict:

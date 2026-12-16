@@ -21,6 +21,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 
 MAX_ENTRIES = 200
@@ -71,6 +72,10 @@ class ResponseStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.path), check_same_thread=False)
         try:
+            # busy_timeout: se um dia houver mais de um processo tocando
+            # este DB (multi-worker, script externo), espera em vez de
+            # tomar "database is locked" e degradar o atalho.
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute(
@@ -89,15 +94,21 @@ class ResponseStore:
             raise
         return conn
 
-    def _open(self) -> sqlite3.Connection:
+    def _open(self):
+        """Abre o DB; em OSError transitório degrada sem destruir nada.
+
+        Quarentena (.corrupt-<ts>) SÓ para DatabaseError — erro de
+        sqlite provável de corrupção real (queda no meio do write).
+        OSError (antivírus segurando o arquivo, permissão momentânea,
+        disco sumindo) NÃO prova corrupção e não pode mandar um DB
+        saudável pra quarentena — nesse caso degrada: conn=None faz
+        put/get devolverem False/None e o turno segue normal.
+        """
         try:
             return self._connect()
-        except (sqlite3.DatabaseError, OSError) as e:
-            # arquivo corrompido (queda no meio do write, disco cheio
-            # ontem): move pra .corrupt-<ts> e recria do zero — perder o
-            # atalho e aceitavel, nao subir o gateway nao e.
-            _log(f"responses_store.db ilegivel ({e!r}); recriando")
-            stamp = time.strftime("%Y%m%d%H%M%S")
+        except sqlite3.DatabaseError as e:
+            _log(f"responses_store.db ilegivel ({e!r}); quarentena e recriando")
+            stamp = time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
             for suffix in ("", "-wal", "-shm"):
                 f = Path(str(self.path) + suffix)
                 try:
@@ -109,6 +120,10 @@ class ResponseStore:
                     except OSError:
                         pass
             return self._connect()
+        except OSError as e:
+            _log(f"responses_store.db inacessivel ({e!r}); "
+                 "degradando sem quarentena (arquivo preservado)")
+            return None
 
     def close(self) -> None:
         with self._lock:
@@ -219,11 +234,15 @@ class ResponseStore:
 
     def __len__(self) -> int:
         with self._lock:
+            if self._conn is None:
+                return 0
             return self._conn.execute(
                 "SELECT COUNT(*) FROM responses").fetchone()[0]
 
     def total_bytes(self) -> int:
         with self._lock:
+            if self._conn is None:
+                return 0
             return self._conn.execute(
                 "SELECT COALESCE(SUM(size), 0) FROM responses"
             ).fetchone()[0]

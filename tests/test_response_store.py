@@ -155,6 +155,38 @@ def test_db_corrompido_recria(tmp_path):
     assert list(tmp_path.glob("responses_store.db.corrupt-*"))
 
 
+def test_oserror_degrada_sem_quarentena(tmp_path, monkeypatch):
+    """OSError na abertura (antivirus segurando, permissao) NAO e
+    corrupcao: o arquivo saudavel fica no lugar (sem .corrupt-*) e o
+    store degrada — put/get False/None, __len__ 0, turno segue."""
+    path = tmp_path / "responses_store.db"
+
+    real_connect = ResponseStore._connect
+    chamadas = {"n": 0}
+
+    def connect_com_oserror_uma_vez(self):
+        chamadas["n"] += 1
+        if chamadas["n"] == 1:
+            raise PermissionError(13, "simulando lock de antivirus")
+        return real_connect(self)
+
+    monkeypatch.setattr(ResponseStore, "_connect", connect_com_oserror_uma_vez)
+    s = ResponseStore(path)
+    try:
+        assert s._conn is None  # degradado
+        assert s.put("resp_1", MSGS) is False
+        assert s.get("resp_1") is None
+        assert len(s) == 0
+        assert s.total_bytes() == 0
+    finally:
+        s.close()
+    assert not list(tmp_path.glob("responses_store.db.corrupt-*"))
+
+    # arquivo nem chegou a ser criado pelo _connect que falhou antes
+    # do open; o segundo _connect (via put/get) nao acontece porque
+    # conn=None degrada. Arquivo preservado = nada em quarentena.
+
+
 def test_default_path_respeita_env(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSE_RESPONSES_DB", str(tmp_path / "x.db"))
     assert default_db_path() == tmp_path / "x.db"
@@ -245,6 +277,19 @@ def test_journal_end_sem_id_fecha_mais_antigo(tmp_path):
         {"ev": "end", "ts": 2.0}])
     orfaos = server._journal_orphans(path)
     assert [o["pck"] for o in orfaos] == ["b"]
+
+
+def test_journal_end_com_id_desconhecido_nao_rouba_orfao(tmp_path):
+    """End com id que nao casa com nenhum start (start virou linha
+    cortada na queda, ou end duplicado) nao pode fechar o start mais
+    antigo de OUTRO turno — o orfao verdadeiro segue visivel."""
+    path = tmp_path / "turns_journal.jsonl"
+    _escreve_journal(path, [
+        {"ev": "start", "id": "aaa", "ts": 1.0, "pck": "real-orfao",
+         "session": "s1"},
+        {"ev": "end", "id": "fantasma", "ts": 2.0}])
+    orfaos = server._journal_orphans(path)
+    assert [o["pck"] for o in orfaos] == ["real-orfao"]
 
 
 def test_journal_boot_loga_e_rota(tmp_path, capsys):
