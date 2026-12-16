@@ -225,7 +225,8 @@ def test_padrao_opencode_aux_e_principal_herdam(pool_n2):
         await pool_n2.prewarm()
         async with pool_n2.acquire("conv:aux") as aux:
             assert aux.client.open_calls == 1   # sem open_session novo
-            assert server.state["sessions"]["aux"]["sid"] == "sid-1"
+            sid_aux = server.state["sessions"]["aux"]["sid"]
+            assert sid_aux.startswith("sid-")   # herdou sessao de standby
         # reposicao das 2 standbys roda em background; espera completar
         for _ in range(40):
             sks = [k for k in pool_n2.entries
@@ -237,7 +238,43 @@ def test_padrao_opencode_aux_e_principal_herdam(pool_n2):
         async with pool_n2.acquire("conv:main") as main:
             assert main.client.open_calls == 1  # tambem herdou sem abrir
             sid = server.state["sessions"]["main"]["sid"]
-            assert sid.startswith("sid-") and sid != "sid-1"
+            # pareamento aux/standby especifico e detalhe de implementacao
+            # (FIFO por last_used decide); a garantia e: cada um herdou
+            # uma SESSAO DIFERENTE — nenhum nasceu frio.
+            assert sid.startswith("sid-") and sid != sid_aux
+    asyncio.run(go())
+
+
+def test_adocao_fifo_rota_entre_as_standbys(pool_n2):
+    # mineracao 16/12: adocao por ordem de indice adotava sempre
+    # __standby:0__ ('0' ordena antes de '1'); a :1__ nunca era
+    # consumida e morria evictada sem uso (119 evictions no dia, todas
+    # dela; 237 pre-aquecidas p/ 102 adotadas). FIFO por last_used
+    # (empate no mesmo tick do monotonic vai pro indice maior): as duas
+    # adocoes tem que consumir as DUAS conexoes originais, cada uma
+    # herdando a SESSAO ORIGINAL de standby (sid-1/sid-2), nao refill.
+    async def go():
+        await pool_n2.prewarm()
+        c0 = pool_n2.entries["__standby:0__"].client
+        c1 = pool_n2.entries["__standby:1__"].client
+        async with pool_n2.acquire("conv:a") as a:
+            assert a.client in (c0, c1)  # 1a adocao: qualquer uma serve
+        # reposicao dispara em background; espera as 2 standbys ficarem
+        # prontas de novo antes da 2a adocao
+        for _ in range(40):
+            sks = [k for k in pool_n2.entries
+                   if k.startswith(pool_n2.STANDBY_PREFIX)]
+            if len(sks) == 2 and all(pool_n2.entries[k].standby_sid
+                                     for k in sks):
+                break
+            await asyncio.sleep(0.05)
+        async with pool_n2.acquire("conv:b") as b:
+            # rotacao: a OUTRA conexao original foi consumida (e nao uma
+            # refill nova) — prova que nenhuma standby morre de fome
+            assert b.client in (c0, c1) and b.client is not a.client
+            assert b.client.open_calls == 1  # herdou, sem open_session
+            sid = server.state["sessions"]["b"]["sid"]
+            assert sid in ("sid-1", "sid-2")  # sessao ORIGINAL herdada
     asyncio.run(go())
 
 

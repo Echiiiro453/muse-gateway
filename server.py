@@ -701,6 +701,12 @@ class ConnPool:
         # (evita TLS + /api/session + /api/hatch/token por conexao nova)
         self.shared_token = {"lock": threading.Lock()}
         self._prewarm_lock = asyncio.Lock()
+        # fila FIFO de adocao de standbys: ordem de INSERCAO do dict
+        # (criacao/prewarm), nao last_used — time.monotonic() no Windows
+        # tem resolucao ~15.6ms (GetTickCount64) e tudo que acontece na
+        # mesma janela empata, o que quebraria qualquer desempate por
+        # relogio. Refills vao pro fim da fila.
+        self._standby_fifo: dict[str, None] = {}
         # N conexoes standby pre-aquecidas (cada uma com sessao vazia
         # materializada). O OpenCode dispara 2 requests quase juntos no
         # 1o turno (geracao de titulo SEM tools + request principal do
@@ -747,15 +753,20 @@ class ConnPool:
                         existing.last_used = time.monotonic()
                         return existing
                     st = None
-                    for k in sorted(self.entries):
-                        if not k.startswith(self.STANDBY_PREFIX):
+                    for k in list(self._standby_fifo):
+                        cand = self.entries.get(k)
+                        if cand is None:
+                            # key morta (evictada/adotada sem limpar):
+                            # limpa da fila e segue
+                            self._standby_fifo.pop(k, None)
                             continue
-                        cand = self.entries[k]
                         if (cand.in_flight == 0
                                 and not cand.pending_invoke_ids):
                             st = cand
                             break
                     if st is not None:
+                        # sai da fila: a conn vira dedicada a esta conversa
+                        self._standby_fifo.pop(st.key, None)
                         del self.entries[st.key]
                         st.key = key
                         st.in_flight = 1
@@ -822,6 +833,7 @@ class ConnPool:
                     if idle_cands:
                         victim = min(idle_cands, key=lambda c: c.last_used)
                         del self.entries[victim.key]
+                        self._standby_fifo.pop(victim.key, None)
                         slot = victim.slot
                         break
                     remaining = deadline - time.monotonic()
@@ -970,6 +982,10 @@ class ConnPool:
                     async with self._slot_cond:
                         e.in_flight = max(0, e.in_flight - 1)
                         e.last_used = time.monotonic()
+                        # entra no FIM da fila FIFO de adocao (ordem de
+                        # criacao; pop antes pra refill nao duplicar)
+                        self._standby_fifo.pop(e.key, None)
+                        self._standby_fifo[e.key] = None
                         if e.in_flight == 0 and not e.pending_invoke_ids:
                             self._slot_cond.notify_all()
                 except Exception as ex:
