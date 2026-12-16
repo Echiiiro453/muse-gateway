@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import random
+import threading
 import time
 import uuid
 import zipfile
@@ -26,8 +27,16 @@ MAX_READ_BYTES = 256 * 1024
 MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_ZIP_MEMBERS = 500
 MAX_DIR_ENTRIES = 500
+MAX_SCAN_ENTRIES = 5000  # filhos examinados por list_dir (anti dir-monstro)
+MAX_ZIP_FILE_BYTES = 512 * 1024 * 1024  # zip em disco, antes de abrir
 MAX_RATIO = 100  # compressao > 100x num membro = suspeito, rejeita o zip
 RATE_LIMIT_PER_MIN = 30
+# Dedup: teto em BYTES, nao so em contagem — 1000 respostas de 256 KB
+# em cache seriam ~256 MB parados na memoria do gateway.
+MAX_CACHE_BYTES = 8 * 1024 * 1024
+MAX_CACHE_ENTRIES = 128
+MAX_CACHE_ENTRY_BYTES = 1024 * 1024  # resultado maior nao entra no cache
+MAX_CONCURRENT_INVOKES = 4  # threads de leitura simultaneas no maximo
 INVOKE_TIMEOUT_MS = 10000  # nao o default de 300s do registro do pool
 DISPLAY_NAME = "muse-gateway-presence"  # sem #N: nao e slot do pool
 
@@ -41,8 +50,36 @@ _DENIED_NAMES = {
     ".env", "gateway-api-key.txt", "gateway-nodes.json",
     "presence-node.json", ".ssh", ".git-credentials",
     "chrome", "edge", "firefox",  # dirs de perfil de browser
+    # Chaves SSH alem do id_rsa (que ja cai no prefixo abaixo).
+    "id_ed25519", "id_ecdsa", "id_dsa", "id_ed25519_sk",
+    # Diretorios/arquivos de credencial de ferramentas comuns. Como
+    # nome de componente, o diretorio inteiro fica barrado.
+    ".aws", ".kube", ".gnupg", ".gpg", ".docker", ".git",
+    ".npmrc", ".netrc", ".envrc", ".pypirc", ".pgpass", ".my.cnf",
+    ".gitconfig",
+    "credentials.json", "credentials", "credential",
+    "secrets", "secret",
+    # Cofres de senha de browser/SO e carteira.
+    "logins.json", "key4.db", "login data", "login.keychain-db",
+    "wallet.dat",
+    # Historico de shell (comandos com segredo inline sao comuns) e
+    # hives do registro do Windows.
+    ".bash_history", ".zsh_history", ".ps1_history",
+    "consolehost_history.txt", "ntuser.dat", "sam",
+    # Fora de proposito, genericos demais p/ Downloads: "config",
+    # "config.json", "data", "system".
 }
-_DENIED_PREFIXES = ("cookies", "id_rsa", ".env.")
+_DENIED_PREFIXES = (
+    "cookies", ".env.",
+    "id_rsa", "id_ecdsa", "id_ed25519", "id_dsa",
+    "credential", "secret", "token",
+)
+# Extensoes de chave privada/cofre. ".crt" fica fora: certificado
+# publico e inofensivo e bloquear so geraria falso-positivo.
+_DENIED_SUFFIXES = (
+    ".pem", ".key", ".pfx", ".p12", ".kdbx", ".keystore",
+    ".jks", ".ppk",
+)
 
 
 class PresenceDenied(Exception):
@@ -125,8 +162,14 @@ def check_denied(path: str | Path) -> bool:
         name = _norm_part(part)
         if not name or name in (".", ".."):
             continue
-        if name in _DENIED_NAMES or name.startswith(_DENIED_PREFIXES):
-            return True
+        # ':' em membro de zip ('.env:backup') ou ADS: o nome real e
+        # o trecho antes do ':', entao ele tambem passa pelas regras.
+        # No drive do Windows ('C:') o trecho e 'c', inofensivo.
+        for candidate in {name, name.split(":", 1)[0]}:
+            if (candidate in _DENIED_NAMES
+                    or candidate.startswith(_DENIED_PREFIXES)
+                    or candidate.endswith(_DENIED_SUFFIXES)):
+                return True
     return False
 
 
@@ -162,6 +205,12 @@ def resolve_path(raw, roots: list[Path]) -> Path:
     # apontando para .env dentro da raiz tambem e recusado.
     if check_denied(target):
         raise PresenceDenied("path na denylist de segredos")
+    # ADS tambem no alvo resolvido: a checagem de ':' acima so ve o
+    # path pedido; symlink dentro da raiz apontando para
+    # 'notes.txt:segredo' so aparece aqui. target.name ja nao tem a
+    # letra do drive, entao qualquer ':' nele e stream alternativo.
+    if ":" in target.name:
+        raise PresenceDenied("path com ':' nao permitido")
     for root in roots:
         root_real = Path(os.path.realpath(root))
         if target == root_real or target.is_relative_to(root_real):
@@ -240,6 +289,16 @@ def _zip_infos(zf: zipfile.ZipFile,
 
 
 def _open_zip(path: Path) -> zipfile.ZipFile:
+    # Teto no arquivo em disco ANTES de abrir: os caps de membro/total
+    # so valem depois que o zipfile ja leu o diretorio central, e um
+    # zip de varios GB nao deve nem ser aberto por um invoke.
+    try:
+        if path.stat().st_size > MAX_ZIP_FILE_BYTES:
+            raise PresenceDenied("zip grande demais")
+    except FileNotFoundError:
+        raise PresenceError("arquivo nao encontrado")
+    except OSError as e:
+        raise PresenceError(f"zip invalido: {e}")
     try:
         return zipfile.ZipFile(path)
     except FileNotFoundError:
@@ -394,14 +453,19 @@ class PresenceExecutor:
         self.rate_limit = rate_limit
         self._clock = clock
         self._window: deque = deque()  # timestamps p/ janela deslizante
+        # execute() roda em threads (to_thread): sem lock, o
+        # check-then-append do rate-limit nao e atomico e uma rajada
+        # paralela furaria o teto.
+        self._rate_lock = threading.Lock()
 
     def _check_rate(self) -> None:
-        now = self._clock()
-        while self._window and now - self._window[0] >= 60.0:
-            self._window.popleft()
-        if len(self._window) >= self.rate_limit:
-            raise PresenceDenied("rate_limited")
-        self._window.append(now)
+        with self._rate_lock:
+            now = self._clock()
+            while self._window and now - self._window[0] >= 60.0:
+                self._window.popleft()
+            if len(self._window) >= self.rate_limit:
+                raise PresenceDenied("rate_limited")
+            self._window.append(now)
 
     def execute(self, command: str, params) -> dict:
         self.stats["presence_invokes"] += 1
@@ -458,27 +522,36 @@ class PresenceExecutor:
             raise PresenceError("diretorio nao encontrado")
         if not target.is_dir():
             raise PresenceError("path nao e um diretorio")
-        try:
-            children = sorted(target.iterdir(),
-                              key=lambda p: p.name.lower())
-        except OSError as e:
-            raise PresenceError(f"nao consegui listar: {e.strerror or e}")
         entries = []
         truncated = False
-        for child in children:
-            if check_denied(child.name):
-                continue  # nem o nome do segredo vaza na listagem
-            if len(entries) >= MAX_DIR_ENTRIES:
-                truncated = True
-                break
-            try:
-                st = child.lstat()  # lstat: nao segue symlink p/ fora
-            except OSError:
-                continue
-            entries.append({
-                "name": child.name, "type": self._entry_type(child),
-                "size": st.st_size, "mtime": st.st_mtime,
-            })
+        scanned = 0
+        try:
+            # Iteracao com teto de varredura: sorted(iterdir())
+            # materializava o diretorio inteiro antes do cap de
+            # entradas — diretorio-monstro custava memoria/tempo
+            # proporcionais ao tamanho dele, nao ao cap.
+            for child in target.iterdir():
+                scanned += 1
+                if scanned > MAX_SCAN_ENTRIES:
+                    truncated = True
+                    break
+                if check_denied(child.name):
+                    continue  # nem o nome do segredo vaza na listagem
+                if len(entries) >= MAX_DIR_ENTRIES:
+                    truncated = True
+                    break
+                try:
+                    st = child.lstat()  # lstat: nao segue symlink p/ fora
+                except OSError:
+                    continue
+                entries.append({
+                    "name": child.name, "type": self._entry_type(child),
+                    "size": st.st_size, "mtime": st.st_mtime,
+                })
+        except OSError as e:
+            raise PresenceError(f"nao consegui listar: {e.strerror or e}")
+        # Ordena so o que foi coletado (lista <= cap), nao o iterdir.
+        entries.sort(key=lambda e: e["name"].lower())
         return {"path": str(target), "entries": entries,
                 "truncated": truncated}
 
@@ -513,6 +586,64 @@ def _parse_params(params_json) -> dict:
     return {}
 
 
+# Semaforo global de concorrencia: sem teto, uma rajada de invokes
+# vira uma rajada de threads lendo disco/zip ao mesmo tempo (memoria
+# proporcional a rajada, nao ao cap de cada leitura). Recriado se o
+# event loop mudar (testes com asyncio.run repetido; em producao o
+# loop e um so, entao na pratica e um semaforo so).
+_invoke_semaphore: asyncio.Semaphore | None = None
+_invoke_semaphore_loop = None
+
+
+def _get_invoke_semaphore() -> asyncio.Semaphore:
+    global _invoke_semaphore, _invoke_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _invoke_semaphore is None or _invoke_semaphore_loop is not loop:
+        _invoke_semaphore = asyncio.Semaphore(MAX_CONCURRENT_INVOKES)
+        _invoke_semaphore_loop = loop
+    return _invoke_semaphore
+
+
+def _dedup_key(payload: dict):
+    """Chave de dedup: invoke_id + comando + params.
+
+    So o invoke_id nao basta: reenvio com o mesmo id mas comando ou
+    params diferentes e invoke NOVO — devolver o resultado antigo
+    responderia outra pergunta. invoke_id vazio = sem dedup (None),
+    comportamento de sempre: executa.
+    """
+    invoke_id = str(payload.get("invoke_id") or "")
+    if not invoke_id:
+        return None
+    command = str(payload.get("command_id") or "")
+    params = _parse_params(payload.get("params_json"))
+    return (invoke_id, command,
+            json.dumps(params, sort_keys=True, ensure_ascii=False,
+                       default=str))
+
+
+def _cache_store(cache: dict, key, result: dict) -> None:
+    """Guarda no cache de dedup respeitando teto de bytes e contagem.
+
+    Cache guarda (resultado, tamanho_json). Resultado > 1 MB nao
+    entra: dedup dele simplesmente nao cacheia e um reenvio
+    re-executa — aceitavel, e evita um item gigante expulsar todos
+    os outros. Eviccao FIFO por ordem de insercao.
+    """
+    size = len(json.dumps(result, ensure_ascii=False,
+                          default=str).encode())
+    if size > MAX_CACHE_ENTRY_BYTES:
+        return
+    cache.pop(key, None)  # reinsercao vai para o fim da fila FIFO
+    cache[key] = (result, size)
+    total = sum(item_size for _result, item_size in cache.values())
+    while cache and (len(cache) > MAX_CACHE_ENTRIES
+                     or total > MAX_CACHE_BYTES):
+        _old_key, (_old_result, old_size) = next(iter(cache.items()))
+        total -= old_size
+        cache.pop(_old_key)
+
+
 async def _run_invoke(client, executor: PresenceExecutor, payload: dict,
                       cache: dict) -> None:
     """Executa 1 invoke e responde invoke-result (mesmo shape do resto
@@ -523,11 +654,14 @@ async def _run_invoke(client, executor: PresenceExecutor, payload: dict,
     invoke_id = str(payload.get("invoke_id") or "")
     command = str(payload.get("command_id") or "")
     params = _parse_params(payload.get("params_json"))
-    result = await asyncio.to_thread(executor.execute, command, params)
+    # Semaforo em volta do trabalho pesado (thread de leitura). O
+    # rate-limit continua dentro de executor.execute: mover mudaria
+    # a semantica dos contadores; o semaforo sozinho ja impede a
+    # rajada de memoria.
+    async with _get_invoke_semaphore():
+        result = await asyncio.to_thread(executor.execute, command, params)
     if invoke_id:
-        cache[invoke_id] = result
-        while len(cache) > 1000:  # mesmo teto do _routed_invokes
-            cache.pop(next(iter(cache)))
+        _cache_store(cache, _dedup_key(payload), result)
         try:
             await client.invoke_result(invoke_id, result)
         except Exception as e:
@@ -540,13 +674,17 @@ async def dispatch_invokes(client, executor: PresenceExecutor) -> None:
 
     Cada invoke roda em task propria: o gerador continua drenando o
     waiter (frames de delta da subscription global nao acumulam na
-    fila) e invokes paralelos nao se bloqueiam. Dedup por invoke_id:
-    repetido (em voo ou ja respondido) recebe o resultado em cache,
-    sem re-executar — re-executar gastaria rate-limit e releria disco
-    por um reenvio do backend.
+    fila) e invokes paralelos nao se bloqueiam entre si alem do
+    semaforo global (MAX_CONCURRENT_INVOKES leituras simultaneas;
+    o resto espera na fila do semaforo, sem gastar thread/memoria).
+    Dedup por (invoke_id, comando, params): repetido identico (em
+    voo ou ja respondido) recebe o resultado em cache, sem
+    re-executar — re-executar gastaria rate-limit e releria disco
+    por um reenvio do backend. Mesmo invoke_id com comando/params
+    diferentes executa como invoke novo.
     """
-    cache: dict[str, dict] = {}
-    inflight: dict[str, asyncio.Task] = {}
+    cache: dict = {}
+    inflight: dict = {}
     tasks: set[asyncio.Task] = set()
 
     def _spawn(coro) -> asyncio.Task:
@@ -555,30 +693,36 @@ async def dispatch_invokes(client, executor: PresenceExecutor) -> None:
         task.add_done_callback(tasks.discard)
         return task
 
-    async def _duplicate(invoke_id: str) -> None:
-        pending = inflight.get(invoke_id)
+    async def _duplicate(key, payload: dict) -> None:
+        invoke_id = key[0]
+        pending = inflight.get(key)
         if pending is not None:
             await asyncio.wait({pending})
-        result = cache.get(invoke_id)
-        if result is not None:
-            try:
-                await client.invoke_result(invoke_id, result)
-            except Exception as e:
-                print(f"[presence] invoke_result (dedup) "
-                      f"{invoke_id[:8]} falhou: {e!r}", flush=True)
+        cached = cache.get(key)
+        if cached is None:
+            # Resultado grande demais nao entrou no cache (ou foi
+            # expulso): sem copia para responder, re-executa — o
+            # duplicado nunca fica sem invoke-result.
+            await _run_invoke(client, executor, payload, cache)
+            return
+        result = cached[0]  # cache guarda (resultado, tamanho)
+        try:
+            await client.invoke_result(invoke_id, result)
+        except Exception as e:
+            print(f"[presence] invoke_result (dedup) "
+                  f"{invoke_id[:8]} falhou: {e!r}", flush=True)
 
     try:
         async for payload in client.client_invokes():
-            invoke_id = str(payload.get("invoke_id") or "")
-            if invoke_id and (invoke_id in cache
-                              or invoke_id in inflight):
-                _spawn(_duplicate(invoke_id))
+            key = _dedup_key(payload)
+            if key is not None and (key in cache or key in inflight):
+                _spawn(_duplicate(key, payload))
                 continue
             task = _spawn(_run_invoke(client, executor, payload, cache))
-            if invoke_id:
-                inflight[invoke_id] = task
+            if key is not None:
+                inflight[key] = task
                 task.add_done_callback(
-                    lambda _t, i=invoke_id: inflight.pop(i, None))
+                    lambda _t, k=key: inflight.pop(k, None))
     except asyncio.CancelledError:
         # shutdown/desconexao: invoke-result nao tem mais para onde ir
         for task in list(tasks):

@@ -8,6 +8,8 @@ import asyncio
 import json
 import os
 import sys
+import threading
+import time
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -414,3 +416,224 @@ def test_healthz_expoe_contadores_presence(monkeypatch):
     out = asyncio.run(server.healthz())
     assert out["presence_invokes"] == 7
     assert out["presence_denied"] == 2
+
+
+# ---------- hardening (revisao adversarial 16/12/2026) ----------
+
+def test_denylist_expandida_nomes_sensiveis(root):
+    for nome in ("id_ed25519", "id_ecdsa", "id_dsa", "id_ed25519_sk",
+                 ".aws", ".kube", ".npmrc", ".netrc", ".envrc",
+                 ".gnupg", ".gpg", ".pypirc", ".docker", ".git",
+                 ".gitconfig", "credentials.json", "credentials",
+                 "credential", "logins.json", "key4.db", "login data",
+                 "login.keychain-db", "wallet.dat", "secrets",
+                 "secret", ".pgpass", ".my.cnf", ".bash_history",
+                 ".zsh_history", ".ps1_history", "ntuser.dat", "sam",
+                 "token.txt", "secret-key.txt", "credentials-backup"):
+        assert check_denied(root / nome) is True, nome
+    # Diretorio sensivel barra o conteudo inteiro, em qualquer nivel.
+    assert check_denied(root / ".aws" / "credentials") is True
+    assert check_denied(root / ".kube" / "config") is True
+    assert check_denied(root / ".git" / "config") is True
+    assert check_denied("pasta/.gnupg/chave") is True  # membro de zip
+
+
+def test_denylist_sufixos_de_chave_e_genericos_fora(root):
+    for nome in ("servidor.pem", "chave.key", "cert.pfx", "cert.p12",
+                 "cofre.kdbx", "app.keystore", "app.jks", "putty.ppk"):
+        assert check_denied(root / nome) is True, nome
+    # Genericos demais nao podem quebrar list_dir de Downloads;
+    # .crt e certificado publico, inofensivo.
+    for nome in ("config.json", "config", "data", "system",
+                 "certificado.crt", "notas.txt", "pem.txt"):
+        assert check_denied(root / nome) is False, nome
+
+
+def test_check_denied_dois_pontos_em_membro(root):
+    # '.env:backup' escapava: o nome real e o trecho antes do ':'.
+    assert check_denied(".env:backup") is True
+    assert check_denied("pasta/id_rsa:copia") is True
+    assert check_denied("servidor.pem:extra") is True
+    # Drive do Windows nao e falso-positivo.
+    assert check_denied(root / "ola.txt") is False
+
+
+def test_resolve_ads_no_alvo_resolvido_rejeitado(root, monkeypatch):
+    # Symlink dentro da raiz apontando para ADS: o path pedido nao
+    # tem ':', so o alvo resolvido tem. realpath fake simula o link
+    # (symlink de verdade no Windows pode exigir privilegio).
+    real_realpath = os.path.realpath
+
+    def fake_realpath(p):
+        if "atalho" in str(p):
+            return str(root / "ola.txt:segredo")
+        return real_realpath(p)
+
+    monkeypatch.setattr(os.path, "realpath", fake_realpath)
+    with pytest.raises(PresenceDenied):
+        resolve_path(str(root / "atalho.txt"), [root])
+
+
+def test_zip_grande_demais_em_disco_rejeitado(root, monkeypatch):
+    z = make_zip(root / "a.zip", {"a.txt": "conteudo"})
+    monkeypatch.setattr(presence, "MAX_ZIP_FILE_BYTES", 10)
+    with pytest.raises(PresenceDenied):
+        zip_list_capped(z)
+    with pytest.raises(PresenceDenied):
+        zip_read_text_capped(z, "a.txt")
+
+
+def test_zip_membro_com_dois_pontos_negado(root):
+    z = make_zip(root / "a.zip", {".env:backup": "SEGREDO=1",
+                                  "ok.txt": "ok"})
+    assert [m["name"] for m in zip_list_capped(z)["members"]] == ["ok.txt"]
+    with pytest.raises(PresenceDenied):
+        zip_read_text_capped(z, ".env:backup")
+
+
+def test_list_dir_teto_de_varredura(root, monkeypatch):
+    for i in range(20):
+        (root / f"arq{i:02d}.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(presence, "MAX_SCAN_ENTRIES", 10)
+    ex, _stats = make_executor(root)
+    out = ex.execute("list_dir", {"path": str(root)})
+    assert out["ok"] is True
+    assert out["truncated"] is True  # parou de varrer, nao listou tudo
+    assert len(out["entries"]) == 10
+    nomes = [e["name"] for e in out["entries"]]
+    assert nomes == sorted(nomes, key=str.lower)
+
+
+def test_rate_limit_concorrente_respeita_teto(root):
+    # _check_rate roda em threads: sem lock, check-then-append
+    # furaria o teto numa rajada paralela.
+    ex, _stats = make_executor(root, rate_limit=10)
+    barreira = threading.Barrier(30)
+    resultados = []
+
+    def tenta():
+        barreira.wait()
+        try:
+            ex._check_rate()
+            resultados.append("ok")
+        except PresenceDenied:
+            resultados.append("denied")
+
+    threads = [threading.Thread(target=tenta) for _ in range(30)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert resultados.count("ok") == 10
+    assert resultados.count("denied") == 20
+
+
+def test_dispatcher_dedup_mesmo_id_params_diferentes_executa(root):
+    (root / "outro.txt").write_text("outro conteudo", encoding="utf-8")
+    ex, stats = make_executor(root)
+    client = FakePresenceClient([{
+        "invoke_id": "inv-1", "command_id": "read_text",
+        "params_json": json.dumps({"path": "ola.txt"}),
+    }, {
+        # Mesmo invoke_id, params diferentes: NAO pode receber o
+        # resultado antigo, tem que executar de novo.
+        "invoke_id": "inv-1", "command_id": "read_text",
+        "params_json": json.dumps({"path": "outro.txt"}),
+    }])
+    asyncio.run(dispatch_invokes(client, ex))
+    assert stats["presence_invokes"] == 2
+    textos = sorted(r[1]["text"] for r in client.results)
+    assert textos == ["ola mundo", "outro conteudo"]
+
+
+class FakeExecutor:
+    """Executor sintetico p/ cache/semaforo, sem disco nem rate-limit."""
+
+    def __init__(self, result):
+        self.result = result
+        self.executions = 0
+
+    def execute(self, command, params):
+        self.executions += 1
+        return dict(self.result)
+
+
+def _payload(invoke_id, path="ola.txt"):
+    return {"invoke_id": invoke_id, "command_id": "read_text",
+            "params_json": json.dumps({"path": path})}
+
+
+def test_cache_resultado_grande_nao_entra_no_cache():
+    grande = "x" * (presence.MAX_CACHE_ENTRY_BYTES + 10)
+    fake = FakeExecutor({"ok": True, "text": grande})
+    client = FakePresenceClient([])
+    cache = {}
+
+    async def run():
+        await presence._run_invoke(client, fake, _payload("inv-1"), cache)
+        await presence._run_invoke(client, fake, _payload("inv-1"), cache)
+
+    asyncio.run(run())
+    assert cache == {}  # > 1 MB nao cacheia
+    assert fake.executions == 2  # reenvio re-executa
+    assert len(client.results) == 2
+
+
+def test_cache_teto_de_bytes_evicta_fifo(monkeypatch):
+    monkeypatch.setattr(presence, "MAX_CACHE_BYTES", 1200)
+    fake = FakeExecutor({"ok": True, "text": "x" * 800})
+    client = FakePresenceClient([])
+    cache = {}
+
+    async def run():
+        await presence._run_invoke(
+            client, fake, _payload("inv-1", "a.txt"), cache)
+        await presence._run_invoke(
+            client, fake, _payload("inv-2", "b.txt"), cache)
+
+    asyncio.run(run())
+    # Cada resultado ~820 bytes JSON: dois estouram 1200, o mais
+    # antigo (inv-1) sai primeiro.
+    assert len(cache) == 1
+    (chave, (_result, tamanho)), = cache.items()
+    assert chave[0] == "inv-2"
+    assert tamanho <= 1200
+
+
+def test_cache_teto_de_entradas(monkeypatch):
+    monkeypatch.setattr(presence, "MAX_CACHE_ENTRIES", 2)
+    fake = FakeExecutor({"ok": True, "text": "oi"})
+    client = FakePresenceClient([])
+    cache = {}
+
+    async def run():
+        for i in range(3):
+            await presence._run_invoke(
+                client, fake, _payload(f"inv-{i}", f"{i}.txt"), cache)
+
+    asyncio.run(run())
+    assert len(cache) == 2
+    assert {chave[0] for chave in cache} == {"inv-1", "inv-2"}
+
+
+def test_semaforo_limita_concorrencia_dos_invokes():
+    lock = threading.Lock()
+    estado = {"ativos": 0, "maximo": 0}
+
+    class ExecutorLento:
+        def execute(self, command, params):
+            with lock:
+                estado["ativos"] += 1
+                estado["maximo"] = max(estado["maximo"],
+                                        estado["ativos"])
+            time.sleep(0.05)
+            with lock:
+                estado["ativos"] -= 1
+            return {"ok": True, "text": "oi"}
+
+    client = FakePresenceClient(
+        [_payload(f"inv-{i}", f"{i}.txt") for i in range(10)])
+    asyncio.run(dispatch_invokes(client, ExecutorLento()))
+    assert len(client.results) == 10
+    assert estado["maximo"] <= presence.MAX_CONCURRENT_INVOKES
+    assert estado["maximo"] >= 2  # paralelismo existe, so e limitado
