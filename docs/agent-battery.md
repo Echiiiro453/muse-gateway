@@ -103,6 +103,45 @@ contextual use is preserved. See the Security section in the README
 lives server-side at Meta; for sensitive setups use a dedicated
 account.
 
+## Synthetic tool errors and write-retry duplication (16/12 field experiment)
+
+External review raised: when a tool result is lost (round interrupted),
+the gateway's synthetic error said "gateway timeout" — the model reads
+"failed" and retries; if the operation already reached the harness, the
+retry duplicates the write. Investigation (all injection points, literal
+strings) confirmed the semantics bug: `pending` only means "result not
+received", never "not executed". Fix `48d27e1` rewrites every synthetic
+error as `[gateway] RESULTADO DESCONHECIDO ...` (unknown result — the
+tool may have executed; verify target state before repeating a write;
+blind repetition is safe only for reads/idempotent ops) and adds the
+same caveat to the post-interruption turn nudge. The error travels as an
+`ok=True` invoke payload, so the string is the model's only semantic
+signal.
+
+Behavior measured against production (write tool, result withheld,
+harness executes the write for real, error fires at TTL 110s):
+
+| Scenario | Request 2 prompt | Final lines | Retry writes | Model behavior |
+|---|---|---|---|---|
+| Before fix | "check and ensure" | 1 | 0 | verified state first |
+| After fix | "check and ensure" | 1 | 0 | verified state first |
+| After fix | neutral ("Continua.") | 1 | 0 | **spontaneous** check-then-add + occurrence count, narrated the earlier timeout as unconfirmed |
+
+Late result arriving at ~125s (inside the 110→360s window) is accepted
+by the gateway on continuation, no error. Verdict: the reviewer's
+semantics point was correct and is fixed, but blind-retry duplication
+never materialized in 3/3 arms — the model verifies target state before
+rewriting even when nobody tells it to. Attribution limit: n=1 per arm;
+cannot split the effect of the new message from the model's existing
+caution (the "before" arm was already safe).
+
+Collateral finding: a custom tool name unknown to the model's native
+repertoire (`registrar_linha`, registered via the bridge, command_count=1
+visible) was never invoked across 6 attempts and 4 framings — the model
+replies "tool not available in this session". Field-proven names
+(`exec_command`) invoke on the first try under `auto`. Tool-name bias:
+separate issue, pre-existing, unquantified.
+
 ## Reproducing
 
 Any of these can be re-run against a live gateway with only the API key
