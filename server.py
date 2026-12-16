@@ -2,6 +2,7 @@
 
 Protocolos:
   - OpenAI     POST /v1/chat/completions  (stream + não-stream, tool_calls)
+  - OpenAI     POST /v1/responses         (Responses API, stream + não-stream)
   - Anthropic  POST /v1/messages          (stream + não-stream, tool_use)
   - Anthropic  POST /v1/messages/count_tokens
   - OpenAI     GET  /v1/models (formato unificado)
@@ -39,7 +40,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 
 from muse.client import MuseClient, MuseError, _ws_alive
-from muse import bridge
+from muse import bridge, responses_bridge
 
 
 def _state_file(name: str) -> Path:
@@ -2399,6 +2400,87 @@ def _oa_chunk(cid: str, model: str, delta: dict, finish: str | None = None):
 
 def _sse(obj: dict) -> str:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+# ---------------- OpenAI: /v1/responses (Responses API) ----------------
+# Bridge puro em muse/responses_bridge.py (spec v2): converte pro body
+# Chat Completions e roda o MESMO motor com protocol "openai". Auth/
+# host/CORS vem do middleware global; openapi_url=None, sem registro
+# manual de rota alem do decorator.
+
+@app.post("/v1/responses")
+async def responses_api(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return _oa_err(400, "invalid JSON", "invalid_request_error")
+    try:
+        chat = responses_bridge.responses_request_to_openai(body)
+    except ValueError as e:
+        return _oa_err(400, str(e), "invalid_request_error")
+    meta = chat.pop("_responses_meta")
+    # usage de input estimado sobre o prompt convertido + tools:
+    # nunca zero, senao o Codex nunca compacta o contexto
+    meta["input_tokens"] = estimate_tokens(json.dumps(
+        {"messages": chat["messages"], "tools": chat.get("tools") or []},
+        ensure_ascii=False))
+
+    if chat.get("stream"):
+        # created/in_progress saem na hora (spec, decisao 14): sem
+        # deferred-commit; erro pos-commit vira response.failed
+        return StreamingResponse(
+            _resp_stream(request, chat, meta),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache",
+                     "X-Accel-Buffering": "no"})
+
+    # ---------- nao-stream (deferred-commit: 429/502 JSON) ----------
+    result: dict = {}
+    agen = run_chat_round(request, chat, "openai", result)
+    try:
+        async for _ in agen:
+            pass
+    except MuseError as e:
+        if isinstance(e, PoolBusyError):
+            return _oa_err(429, str(e), "rate_limit_error")
+        return _oa_err(502, str(e), "api_error")
+    finally:
+        await agen.aclose()
+    text, calls = result.get("text", ""), result.get("calls")
+    if not text and not calls:
+        return _oa_err(502, "resposta vazia do Muse", "api_error")
+    responses_bridge.remember_response(
+        meta["response_id"],
+        responses_bridge.messages_for_store(chat["messages"], text, calls))
+    return responses_bridge.norm_output_to_response(
+        text, calls, meta, estimator=estimate_tokens)
+
+
+async def _resp_stream(request: Request, chat: dict, meta: dict):
+    result: dict = {}
+    agen = run_chat_round(request, chat, "openai", result)
+
+    def _store(text, calls):
+        responses_bridge.remember_response(
+            meta["response_id"],
+            responses_bridge.messages_for_store(
+                chat["messages"], text, calls))
+
+    meta["on_complete"] = _store
+    gen = responses_bridge.response_stream_events(
+        agen, result, meta, estimator=estimate_tokens)
+    try:
+        async for event in gen:
+            yield event
+    except Exception as e:
+        # o bridge ja converte erro do motor em response.failed; aqui
+        # so cai bug do proprio formatador — ainda assim, failed em
+        # vez de derrubar o stream sem evento terminal
+        if not meta.get("failed"):
+            yield responses_bridge.failed_sse(meta, e)
+    finally:
+        await gen.aclose()
+        await agen.aclose()
 
 
 # ---------------- Anthropic: /v1/messages ----------------
