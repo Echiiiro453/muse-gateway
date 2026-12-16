@@ -466,13 +466,26 @@ def responses_request_to_openai(body) -> dict:
     if instructions is not None and not isinstance(instructions, str):
         raise ValueError("instructions deve ser string")
     _raw = body.get("input")
+    if isinstance(_raw, list):
+        _types = {}
+        for _it in _raw:
+            if isinstance(_it, dict):
+                _t = _it.get("type") or (
+                    "message:" + str(_it.get("role")) if _it.get("role")
+                    else "desconhecido")
+            else:
+                _t = "nao-dict:" + type(_it).__name__
+            _types[_t] = _types.get(_t, 0) + 1
+        _input_desc = "list:%d %s" % (len(_raw), _diag(_types, 150))
+    elif isinstance(_raw, str):
+        _input_desc = "str:%d" % len(_raw)
+    else:
+        _input_desc = repr(_raw)
     _log("[diag] stream=%r model=%r user=%r pck=%r meta=%s input=%s instr=%d"
          % (body.get("stream"), model,
             body.get("user"), body.get("prompt_cache_key"),
             _diag(body.get("client_metadata")),
-            ("list:%d" % len(_raw)) if isinstance(_raw, list)
-            else (("str:%d" % len(_raw)) if isinstance(_raw, str)
-                  else repr(_raw)),
+            _input_desc,
             len(instructions) if isinstance(instructions, str) else 0))
 
     messages = []
