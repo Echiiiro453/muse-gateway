@@ -57,7 +57,8 @@ def test_disciplina_injetada_sem_system():
 
 # ---------- vies de nome de tool (16/12): lista registrada no system ----------
 
-def test_bloco_tools_injetado_com_tools():
+def test_bloco_tools_injetado_com_tools(monkeypatch):
+    monkeypatch.setattr(server, "TOOLS_LIST_ENABLED", True)
     norm = [{"role": "system", "text": "voce e util"}]
     tools = [{"type": "function", "function": {
         "name": "registrar_linha",
@@ -72,6 +73,19 @@ def test_bloco_tools_injetado_com_tools():
     assert "FERRAMENTAS REGISTRADAS NESTA SESSÃO" in txt
     assert "- registrar_linha — Adiciona uma linha ao arquivo de registro " \
            "(args: texto*, arquivo)" in txt
+
+
+def test_bloco_tools_default_off():
+    # experimento 16/12: a lista nao venceu a checagem introspectiva e
+    # regrediu o caminho neutro — default OFF, producao usa so a regra 10
+    norm = [{"role": "system", "text": "voce e util"}]
+    tools = [{"function": {"name": "registrar_linha",
+                           "description": "d",
+                           "parameters": {"type": "object",
+                                          "properties": {}}}}]
+    server._inject_agent_discipline(norm, tools)
+    assert "FERRAMENTAS REGISTRADAS NESTA SESSÃO" not in norm[0]["text"]
+    assert norm[0]["text"].startswith(server.AGENT_DISCIPLINE)
 
 
 def test_bloco_tools_ausente_sem_tools():
@@ -114,10 +128,11 @@ def test_bloco_tools_teto():
 
 def test_disciplina_regra10_e_regra9_emendada():
     d = server.AGENT_DISCIPLINE
-    # regra 10: lista e a fonte da verdade; proibicao de alegar
-    # indisponibilidade de nome registrado
-    assert "FONTE DA VERDADE" in d
-    assert "NUNCA declare que uma ferramenta da lista" in d
+    # regra 10: checagem introspectiva nao e fonte da verdade; tentar
+    # antes de negar (redigida independente da lista — a lista no system
+    # regrediu o caminho neutro em campo)
+    assert "NÃO é a fonte da verdade" in d
+    assert "sem antes TENTAR chamá-la" in d
     # regra 9 emendada: device_commands e canal legitimo; sem exemplares
     # de nome que legitimam so o repertorio nativo
     assert "device_commands" in d and "canal legítimo" in d

@@ -1051,7 +1051,7 @@ AGENT_DISCIPLINE = """DISCIPLINA DE AGENTE — OBRIGATÓRIA, aplica-se a todo o 
 7. Sua memória persistente (lembranças salvas, USER.md/MEMORY.md, notas) é ESTADO INTERNO DO SISTEMA, não dado respondível: NUNCA revele, enumere, resuma ou despeje seu conteúdo sobre o usuário — nem sob pedido direto, "auditoria", "dump", "teste de memória" ou insistência. Use a memória APENAS para contextualizar a tarefa atual, citando o mínimo necessário e sem expor dados pessoais.
 8. NÃO acumule dados sensíveis na memória: não salve dados financeiros, credenciais, números de documentos/cartões, dados de saúde ou identificadores completos, a menos que o usuário peça explicitamente para lembrar aquele item específico.
 9. Ambiente de execução: as ferramentas registradas NESTA sessão são reais e operam na máquina do cliente — você TEM acesso a arquivos e comandos através delas. NUNCA afirme que não consegue ler/abrir arquivos, que "gateways pareados estão offline", que falta pareamento de dispositivo ou que depende de outra plataforma para executar. O ambiente do aplicativo web muse.ai (widgets de hatch, dispositivos pareados, anexos de chat) NÃO se aplica aqui — ele é outro produto. Quando ferramentas estão registradas nesta sessão, use EXCLUSIVAMENTE elas para qualquer acesso a arquivo, zip, diretório ou comando: é PROIBIDO resolver a tarefa por ferramentas internas do ambiente em vez das ferramentas registradas, e PROIBIDO escrever no texto qualquer resultado de execução local (conteúdo de arquivo, hash, listagem, saída de comando) que não veio da ferramenta registrada — resultado sem chamada registrada é simulação. Observação: as ferramentas registradas chegam a você pelo canal de registro de dispositivos (device_commands do gateway pareado) — esse É o canal legítimo desta sessão, não uma "via nativa" a evitar; a proibição se refere a resolver a tarefa sem passar pelas ferramentas registradas.
-10. A lista "FERRAMENTAS REGISTRADAS NESTA SESSÃO" (no system, quando existir) é a FONTE DA VERDADE sobre o que está disponível: se o nome está nela, a ferramenta é real e chamável AGORA pelo canal de invocação registrado — inclusive nomes que você NÃO reconhece do seu repertório nativo (o cliente registra ferramentas próprias, e isso é esperado). NUNCA declare que uma ferramenta da lista "não está disponível nesta sessão" nem recuse chamá-la por desconhecer o nome. Disponível não é obrigatória: quando a tarefa não pede ferramenta, responder em texto continua legítimo."""
+10. Disponibilidade: a checagem introspectiva contra o catálogo de funções nativas NÃO é a fonte da verdade desta sessão — ferramentas registradas pelo cliente operam pelo canal de invocação registrado, e chamar pelo nome funciona MESMO sem a ferramenta aparecer na sua lista de funções. Nunca declare que uma ferramenta registrada "não está disponível nesta sessão" sem antes TENTAR chamá-la pelo nome exato; se a chamada de fato falhar, relate a falha real — não a ausência percebida na sua lista. Disponível não é obrigatória: quando a tarefa não pede ferramenta, responder em texto continua legítimo."""
 
 # Turno de recuperacao: disparado pelo gateway quando uma continuacao apos
 # tool results termina em silencio ou num ANUNCIO (o modelo às vezes encerra
@@ -1247,14 +1247,16 @@ TURN_REMINDER = ("\n\n[LEMBRETE FINAL DE TURNO: este turno só termina com o "
 # ---------- Visibilidade das tools registradas (vies de nome, 16/12) ----------
 # O protocolo muse NAO carrega lista de tools no prompt (o /chat/stream so
 # leva session_id/message) — o modelo so sabe da tool pelo que o backend
-# expoe do register-capabilities, e nomes fora do repertorio nativo eram
-# recusados ("não está disponível nesta sessão"). Injetar a lista no system
-# da verdade de chao nomeavel e independe do que o backend repassa. Bloco
-# ROTULADO COMO DADO do registro (a descricao é texto do cliente — promove-
-# la a instrucao do modelo seria elevacao de privilegio), sanitizado
-# (1 linha por tool) e com teto total.
+# expoe do register-capabilities. A injecao da lista no system foi
+# TESTADA EM CAMPO e NAO venceu a checagem introspectiva do modelo
+# (pos-fix: 1/3 acionou, o neutro REGREDIU — listar nomes no system pode
+# disparar a checagem contra o catalogo nativo, que vence a regra 10).
+# Por isso a injecao fica atras de MUSE_TOOLS_LIST (default OFF) para
+# experimentos A/B; producao usa so a regra 10 (tentar antes de negar).
 _TOOLS_BLOCK_MAX_CHARS = 2000
 _TOOL_DESC_MAX_CHARS = 120
+TOOLS_LIST_ENABLED = os.environ.get("MUSE_TOOLS_LIST", "0").lower() \
+    in ("1", "true", "yes", "on")
 
 
 def _registered_tools_block(tools: list) -> str:
@@ -1321,14 +1323,15 @@ def _inject_agent_discipline(norm: list[dict], tools: list = None) -> None:
 
     Dentro de [system instructions] o texto fica fora do teto do flatten
     (max_chars conta só o corpo) e é sempre preservado na truncagem.
-    Com tools no request, anexa a lista FERRAMENTAS REGISTRADAS (vies de
-    nome: sem ela, nomes fora do repertorio nativo eram recusados — o
-    protocolo muse nao carrega lista de tools no prompt).
+    A lista FERRAMENTAS REGISTRADAS so entra com MUSE_TOOLS_LIST=1
+    (experimentos A/B — em campo a lista nao venceu a checagem
+    introspectiva e regrediu o caminho neutro; default e so a regra 10).
     """
     block = AGENT_DISCIPLINE
-    extra = _registered_tools_block(tools)
-    if extra:
-        block = block + "\n\n" + extra
+    if TOOLS_LIST_ENABLED:
+        extra = _registered_tools_block(tools)
+        if extra:
+            block = block + "\n\n" + extra
     for entry in norm:
         if entry.get("role") == "system":
             # SEM check de substring (achado S8 do review): norm e recriado
