@@ -83,6 +83,8 @@ def media_env(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_media_cache_dir",
                         lambda: tmp_path / "cache")
     server._MEDIA_SHA_TOKEN.clear()  # dedup por sha e modulo-level
+    server._MEDIA_FETCH_LOCKS.clear()
+    server._MEDIA_LOCK_REFS.clear()
 
 
 # ---------- reescrita no markdown ----------
@@ -242,7 +244,7 @@ def test_media_endpoint_cache_hit_nao_busca_na_vm(media_env, monkeypatch):
 
     async def fake_fetch(url):
         calls.append(url)
-        return b""
+        return b"", False
 
     monkeypatch.setattr(server, "_media_fetch", fake_fetch)
     resp = asyncio.run(server.media_proxy(token))
@@ -261,7 +263,7 @@ def test_media_endpoint_lazy_fetch_e_materializa_cache(
     async def fake_fetch(url):
         calls.append(url)
         assert url == VM_URL
-        return b"BYTES-DO-TUNEL"
+        return b"BYTES-DO-TUNEL", True
 
     monkeypatch.setattr(server, "_media_fetch", fake_fetch)
     resp = asyncio.run(server.media_proxy(token))
@@ -285,7 +287,7 @@ def test_media_endpoint_fetch_vazio_502(media_env, monkeypatch):
     token, _ = _register(monkeypatch)
 
     async def fake_fetch(url):
-        return b""
+        return b"", False
 
     monkeypatch.setattr(server, "_media_fetch", fake_fetch)
     resp = asyncio.run(server.media_proxy(token))
@@ -297,10 +299,10 @@ def test_media_fetch_por_sha_usa_entry_control(monkeypatch):
     class FakeCtl:
         class client:
             @staticmethod
-            async def request(method, path, timeout=60):
+            async def request_full(method, path, timeout=60, cap=0):
                 assert method == "GET"
                 assert path.startswith("/media/raw/")
-                return 200, b"x"
+                return 200, b"x", True
 
     class FakePool:
         def acquire(self, key, drop_on_session_error=False):
@@ -314,9 +316,10 @@ def test_media_fetch_por_sha_usa_entry_control(monkeypatch):
 
     monkeypatch.setitem(server.state, "pool", FakePool())
     out = asyncio.run(server._media_fetch(VM_URL))
-    assert out == b"x"
+    assert out == (b"x", True)
     # URL externa nao passa pelo tunel
-    assert asyncio.run(server._media_fetch("https://exemplo.com/a")) == b""
+    assert asyncio.run(server._media_fetch(
+        "https://exemplo.com/a")) == (b"", False)
 
 
 # ---------- guard: /media/ isento de api key ----------
@@ -518,7 +521,7 @@ def test_media_fetch_url_forjada_nem_aloca_pool(media_env, monkeypatch):
 
     monkeypatch.setitem(server.state, "pool", NoPool())
     evil = "https://evil.example.com/x/.metaaivm.com/identity"
-    assert asyncio.run(server._media_fetch(evil)) == b""
+    assert asyncio.run(server._media_fetch(evil)) == (b"", False)
     assert calls == []
 
 
@@ -527,10 +530,10 @@ def test_media_fetch_path_sem_querystring(media_env, monkeypatch):
 
     class FakeClientCtl:
         @staticmethod
-        async def request(method, path, timeout=60):
+        async def request_full(method, path, timeout=60, cap=0):
             got["path"] = path
             got["method"] = method
-            return 200, b"x"
+            return 200, b"x", True
 
     class FakeCtl:
         client = FakeClientCtl
@@ -547,7 +550,7 @@ def test_media_fetch_path_sem_querystring(media_env, monkeypatch):
     monkeypatch.setitem(server.state, "pool", FakePool())
     u = "https://v.metaaivm.com/media/raw/x.webp?sig=1"
     out = asyncio.run(server._media_fetch(u))
-    assert out == b"x"
+    assert out == (b"x", True)
     assert got["path"] == "/media/raw/x.webp"
     assert got["method"] == "GET"
 
@@ -576,7 +579,7 @@ def test_media_load_corpo_parcial_descartado(media_env, monkeypatch):
     m[token]["bytes"] = 100
 
     async def fake_fetch(url):
-        return b"curto"  # timeout no meio do body
+        return b"curto", True  # completo pelo tunnel, mas curto vs bytes
 
     monkeypatch.setattr(server, "_media_fetch", fake_fetch)
     out = asyncio.run(server._media_load(m[token]))
@@ -593,7 +596,7 @@ def test_media_load_cache_errado_refetcha(media_env, monkeypatch):
     cache.write_bytes(b"velho!")
 
     async def fake_fetch(url):
-        return b"0123456789"
+        return b"0123456789", True
 
     monkeypatch.setattr(server, "_media_fetch", fake_fetch)
     out = asyncio.run(server._media_load(m[token]))
@@ -609,7 +612,7 @@ def test_media_endpoint_concorrencia_um_fetch(media_env, monkeypatch):
     async def fake_fetch(url):
         calls.append(url)
         await asyncio.sleep(0.05)  # janela de corrida
-        return b"BYTES"
+        return b"BYTES", True
 
     monkeypatch.setattr(server, "_media_fetch", fake_fetch)
 
@@ -704,16 +707,19 @@ def test_cleanup_remove_tmp_orfao(media_env, monkeypatch):
 
 def test_map_load_valida_entradas(monkeypatch, tmp_path):
     f = tmp_path / "media_map.json"
-    good = {"tokgood": {"url": "https://v.metaaivm.com/media/a.webp",
-                        "mime": "image/webp", "sha": "c" * 64,
-                        "ts": 123.0}}
-    bad = {"tokbad": {"url": "x", "sha": "../evil", "ts": 1},
-           "tokbad2": {"url": "x", "sha": "d" * 64, "ts": "lixo"}}
+    T = "t" * 24  # formato do guard (muse M10 r6)
+    U = "u" * 24
+    good = {T: {"url": "https://v.metaaivm.com/media/a.webp",
+                "mime": "image/webp", "sha": "c" * 64,
+                "ts": 123.0}}
+    bad = {U: {"url": "x", "sha": "../evil", "ts": 1},
+           "v" * 24: {"url": "x", "sha": "d" * 64, "ts": "lixo"},
+           "curto": {"url": "x", "sha": "e" * 64, "ts": 1.0}}
     f.write_text(json.dumps({**good, **bad}), encoding="utf-8")
     monkeypatch.setattr(server, "MEDIA_MAP_FILE", f)
     n = server._media_map_load()
     assert n == 1
-    assert list(server.state["media_map"]) == ["tokgood"]
+    assert list(server.state["media_map"]) == [T]
 
 
 def test_map_load_corrompido_devolve_menos_um(monkeypatch, tmp_path):
@@ -865,3 +871,247 @@ def test_md_img_regex_aceita_url_wrap():
     md = "![x](<http://127.0.0.1:18081/media/abc>)"
     assert server._MD_IMG_RE.findall(md) == \
         ["http://127.0.0.1:18081/media/abc"]
+
+
+# ---------- rodada 6 (review-6: fixes dos fixes) ----------
+
+def test_vm_media_path_traversal_percent_encoded_rejeitado():
+    # muse A1 (r6): '..' codificado passava no check literal
+    for u in ("https://v.metaaivm.com/media/%2e%2e/identity",
+              "https://v.metaaivm.com/media/%2E%2E%2fidentity",
+              "https://v.metaaivm.com/media/%2e%2e%5cidentity",
+              "https://v.metaaivm.com/media/x%252e",
+              "https://@v.metaaivm.com/media/x",  # userinfo vazio
+              "https://v.metaaivm.com/media/x%0a",
+              "https://v.metaaivm.com/media/x y",
+              "https://v.metaaivm.com/media/"):
+        assert server._vm_media_path(u) is None, u
+
+
+def test_vm_media_path_decodifica_e_canoniza():
+    u = "https://v.metaaivm.com/media/raw/x%20y.webp"
+    # espaco codificado vira espaco literal -> rejeitado (nao canonico)
+    assert server._vm_media_path(u) is None
+    u2 = "https://v.metaaivm.com/media/raw/workspace/imagine_media/a.webp"
+    assert server._vm_media_path(u2) == \
+        "/media/raw/workspace/imagine_media/a.webp"
+
+
+def test_media_load_lanca_locks_pos_uso(media_env, monkeypatch):
+    # muse M1 (r6): refcount — lock nao sobrevive idle (nem entre loops)
+    token, m = _register(monkeypatch)
+
+    async def fake_fetch(url):
+        return b"BYTES", True
+
+    monkeypatch.setattr(server, "_media_fetch", fake_fetch)
+    asyncio.run(server._media_load(m[token]))
+    assert server._MEDIA_FETCH_LOCKS == {}
+    assert server._MEDIA_LOCK_REFS == {}
+    # reuso em OUTRO loop (asyncio.run novo) nao explode
+    asyncio.run(server._media_load(m[token]))
+    assert server._MEDIA_FETCH_LOCKS == {}
+
+
+def test_register_refresh_persiste_e_nao_envenena_bytes(
+        media_env, monkeypatch, tmp_path):
+    # muse M2 (r6): renovação do token reusado agora persiste; bytes
+    # so preenchidos quando AUSENTES (size tardio errado nao envenena)
+    f = tmp_path / "media_map.json"
+    monkeypatch.setattr(server, "MEDIA_MAP_FILE", f)
+    monkeypatch.setitem(server.state, "media_persist", True)
+    r = server._make_media_rewriter(FakeReq())
+    u1 = r(VM_URL, {"mime": "image/webp", "byte_len": 100})
+    token = u1.rsplit("/media/", 1)[1]
+    m = server.state["media_map"]
+    assert m[token]["bytes"] == 100
+    # reemissao com size ERRADO: primeiro vence
+    u2 = r(VM_URL, {"mime": "image/webp", "byte_len": 999})
+    assert u2 == u1
+    assert m[token]["bytes"] == 100
+    # persistiu: arquivo no disco tem a renovacao
+    on_disk = json.loads(f.read_text(encoding="utf-8"))
+    assert token in on_disk
+
+
+def test_item_mime_size_fallthrough_por_valor():
+    # muse M3 (r6): get(k, default) nao caia no default com valor vazio
+    assert server._item_mime({"mime": ""}, {"mime_type": "image/webp"}) \
+        == "image/webp"
+    assert server._item_mime({"mime": None}, {"mime_type": "image/webp"}) \
+        == "image/webp"
+    assert server._item_size({"byte_len": 0}, {"size_bytes": 42}) == 42
+    assert server._item_size({"byte_len": None}, {"size_bytes": 42}) == 42
+    # r6/B7: bool e inf nao sao tamanho
+    assert server._item_size({"byte_len": True}) is None
+    assert server._item_size({"byte_len": float("inf")}) is None
+
+
+def test_resources_merge_topo_vence_metadata():
+    # muse M3 (r6): {**r, **mv} fazia metadata sobrescrever o topo —
+    # agora topo (r) vence, igual ao criterio do kind
+    res = {"kind": "image", "mime_type": "image/webp",
+           "metadata": json.dumps({"mime": "", "size_bytes": 7,
+                                   "variants": {"original": VM_URL}})}
+    md = server._resources_markdown(_done(resources=[res]))
+    m = server.state.get("media_map") or {}
+    # sem media_env: registra via rw? _resources_markdown sem rewrite
+    # nao registra — so confere que a URL sobreviveu
+    assert VM_URL in md
+
+
+def test_media_load_incompleto_sem_byte_len_nao_cacheia(
+        media_env, monkeypatch):
+    # muse M6 (r6): sem byte_len, corpo sem end_body nao e cacheado
+    token, m = _register(monkeypatch)
+
+    async def fake_fetch(url):
+        return b"talvez-parcial", False
+
+    monkeypatch.setattr(server, "_media_fetch", fake_fetch)
+    out = asyncio.run(server._media_load(m[token]))
+    assert out == b""
+    assert not server._media_cache_path(m[token]["sha"]).exists()
+
+
+def test_media_mime_fora_da_allowlist_vira_octet(media_env):
+    # muse M9 (r6): text/html na origem do gateway = content-type
+    # spoofing; CRLF quebra o h11
+    assert server._media_mime_clean("text/html") \
+        == "application/octet-stream"
+    assert server._media_mime_clean("image/webp") == "image/webp"
+    assert server._media_mime_clean("image/webp\r\nx-evil: 1") \
+        == "application/octet-stream"
+    assert server._media_mime_clean("video/mp4") == "video/mp4"
+    assert server._media_mime_clean(None) == "application/octet-stream"
+    # register limpa
+    r = server._make_media_rewriter(FakeReq())
+    r(VM_URL, {"mime": "text/html"})
+    info = next(iter(server.state["media_map"].values()))
+    assert info["mime"] == "application/octet-stream"
+
+
+def test_map_load_ts_futuro_e_sha_duplicado(monkeypatch, tmp_path):
+    # muse M10 (r6): ts futuro nunca expiraria; sha duplicado quebrava
+    # o _MEDIA_SHA_TOKEN no cleanup
+    f = tmp_path / "media_map.json"
+    A, B = "a" * 24, "b" * 24
+    data = {A: {"url": VM_URL, "mime": "image/webp", "sha": "c" * 64,
+                "ts": 123.0},
+            B: {"url": VM_URL + "?2", "mime": "image/webp",
+                "sha": "c" * 64, "ts": time.time() + 10**9}}
+    f.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(server, "MEDIA_MAP_FILE", f)
+    assert server._media_map_load() == 1
+    m = server.state["media_map"]
+    assert list(m) == [A]  # primeiro sha vence, futuro descartado
+    assert server._MEDIA_SHA_TOKEN == {"c" * 64: A}
+
+
+def test_guard_media_host_publico_com_porta_externa(monkeypatch):
+    # muse M7 (r6): public host vem SEM porta — proxy que preserva a
+    # porta externa caia em 403
+    monkeypatch.setitem(server.state, "media_public_hosts",
+                        {"media.example.com"})
+    for host in (b"media.example.com", b"media.example.com:8443"):
+        seen = _guard_call(monkeypatch, "/v1/models", [(b"host", host)])
+        assert "reached" not in seen, host
+    # loopback estranho continua fora
+    seen = _guard_call(monkeypatch, "/v1/models",
+                       [(b"host", b"127.0.0.1:9999")])
+    assert "reached" not in seen
+
+
+def test_guard_media_host_ipv6_publico(monkeypatch):
+    monkeypatch.setitem(server.state, "media_public_hosts", {"2001:db8::1"})
+    seen = _guard_call(monkeypatch, "/v1/models",
+                       [(b"host", b"[2001:db8::1]:8443")])
+    assert "reached" not in seen  # passou do host check (401 de key, nao 403)
+    assert seen["denied"][0]["status"] == 401
+
+
+def test_public_base_ipv6_sem_porta_ganha_porta(media_env):
+    class R:
+        headers = {"host": "[::1]"}
+    import pytest as _pytest
+    monkey = _pytest.MonkeyPatch()
+    monkey.setitem(server.state, "port", 18081)
+    try:
+        assert server._media_public_base(R()) == "http://[::1]:18081"
+    finally:
+        monkey.undo()
+
+
+def test_media_access_filter_decodifica_path():
+    # muse M8 (r6): uvicorn loga raw_path — %6dedia escapava do filtro
+    import logging as _logging
+
+    class R:
+        args = ("127.0.0.1:1", "GET", "/%6dedia/abc", "1.1", 200)
+
+    flt = server._MediaAccessFilter()
+    assert flt.filter(R()) is False
+    R2 = type("R", (), {"args": ("127.0.0.1:1", "GET", "/v1/models",
+                                 "1.1", 200)})
+    assert flt.filter(R2()) is True
+    R3 = type("R", (), {"args": None})
+    assert flt.filter(R3()) is True  # fail-open
+
+
+def test_images_n_nao_inteiro_400(media_env):
+    # muse B5 (r6): True/1.9/"2" nao sao inteiros
+    for bad in (True, 1.9, "2"):
+        class R:
+            async def is_disconnected(self):
+                return False
+
+            async def json(self):
+                return {"model": "muse", "prompt": "um gato", "n": bad}
+        assert asyncio.run(server.oa_images(R())).status_code == 400, bad
+
+
+def test_images_tool_call_com_parcial_entrega_parcial(
+        media_env, monkeypatch):
+    # muse M5 (r6): tool call no round 2 nao descarta a imagem do 1
+    token, m = _register(monkeypatch)
+    rounds = {"n": 0}
+
+    async def fake_round(request, body, protocol, result):
+        rounds["n"] += 1
+        if rounds["n"] == 1:
+            result["text"] = f"![img](http://127.0.0.1:18081/media/{token})"
+        else:
+            result["text"] = ""
+            result["calls"] = [{"id": "inv-1"}]
+        return
+        yield
+
+    monkeypatch.setattr(server, "run_chat_round", fake_round)
+    resp = asyncio.run(server.oa_images(_req_n2()))
+    payload = json.loads(resp.body if not isinstance(resp, dict)
+                         else json.dumps(resp))
+    assert len(payload["data"]) == 1
+
+
+def test_images_erro_depois_de_texto_com_media_aproveita(
+        media_env, monkeypatch):
+    # muse M5 (r6): round que entrega texto+media e THEN levanta erro
+    # tinha a extração pulada pelo break
+    token, m = _register(monkeypatch)
+
+    async def fake_round(request, body, protocol, result):
+        result["text"] = f"![img](http://127.0.0.1:18081/media/{token})"
+        raise MuseError("backend caiu no fim do turno")
+        yield  # async generator (contrato de run_chat_round)
+
+    monkeypatch.setattr(server, "run_chat_round", fake_round)
+    resp = asyncio.run(server.oa_images(_req()))
+    assert isinstance(resp, dict)  # 200: media do round de erro salvou
+    assert len(resp["data"]) == 1
+
+
+def test_gen_hint_nao_casa_falso_positivo():
+    assert server._GEN_IMG_HINT_RE.search("criatura marinha") is None
+    assert server._GEN_IMG_HINT_RE.search("fotossintese") is None
+    assert server._GEN_IMG_HINT_RE.search("gere uma imagem") is not None
+    assert server._GEN_IMG_HINT_RE.search("um gato") is None

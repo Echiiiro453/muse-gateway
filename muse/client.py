@@ -206,6 +206,23 @@ def _transcript_text(ev: dict) -> str:
     return "".join(parts)
 
 
+def _res_has_media(res) -> bool:
+    """True se o resources[] do done carrega ANEXO DE MEDIA (imagem/
+    video). muse M4 (r6): resource de arquivo/codigo nao e entregavel
+    de media — nao fecha a continuacao sozinho."""
+    if not isinstance(res, list):
+        return False
+    for r in res:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("kind") or "") in ("image", "video"):
+            return True
+        mt = str(r.get("mime_type") or r.get("mime") or "")
+        if mt.startswith(("image/", "video/")):
+            return True
+    return False
+
+
 def _done_is_commentary(ev: dict) -> bool:
     """True se o message_done carrega SO commentary (o preambulo do turno
     de media: "Vou gerar..." — probe 16/12). Review muse M1: olhar SO a
@@ -924,9 +941,25 @@ class MuseClient:
     async def request(self, method: str, path: str, body: bytes = b"",
                       timeout: float = 60.0, _retry: bool = True):
         """Request/response unico (usa waiter por stream_id)."""
+        status, data, _complete = await self.request_full(
+            method, path, body, timeout, _retry=_retry)
+        return status, data
+
+    async def request_full(self, method: str, path: str,
+                           body: bytes = b"", timeout: float = 60.0,
+                           cap: int = 0, _retry: bool = True
+                           ) -> tuple[int, bytes, bool]:
+        """request() + completude do corpo + teto DURANTE a recepcao.
+
+        muse M6 (r6, validacao fase 2): client.request devolvia corpo
+        PARCIAL (timeout/reset no meio do body) indistinguivel de
+        completo — status 200 com o que juntou. Devolve
+        (status, corpo, corpo_completo): complete=True so com end_body;
+        cap>0 para de acumular ao exceder (complete=False)."""
         await self._connect_restored()
         w = self._register(lambda r: True)  # antes do _send: nada se perde
         status, parts = 0, []
+        complete = False
         try:
             stream_id = await self._send(method, path, body)
             deadline = time.monotonic() + timeout
@@ -942,24 +975,29 @@ class MuseClient:
                     if resp.body:
                         parts.append(resp.body)
                     if resp.end_body:
+                        complete = True
                         break
                 elif resp.kind == "body_chunk":
                     if resp.stream_id == stream_id:
                         parts.append(resp.body)
                         if resp.end_body:
+                            complete = True
                             break
                 elif resp.kind == "reset":
                     if resp.reset_reason == "disconnected":
                         if _retry:
                             # reader ja desconectou (gen); nao matar conn nova
-                            return await self.request(method, path, body,
-                                                      timeout, _retry=False)
+                            return await self.request_full(
+                                method, path, body, timeout, cap,
+                                _retry=False)
                         break
                     if resp.stream_id == stream_id:
                         break
+                if cap and sum(len(p) for p in parts) > cap:
+                    break
         finally:
             self._unregister(w)
-        return status, b"".join(parts)
+        return status, b"".join(parts), complete
 
     # ---------- chat ----------
 
@@ -1742,7 +1780,13 @@ class MuseClient:
                         if name == "delta.message_done":
                             st = p.get("status")
                             tr_text = _transcript_text(ev)
-                            res_has = bool(p.get("resources"))
+                            # muse M4 (r6): so done COMPLETED com resource
+                            # de MEDIA conta como entregavel — done
+                            # interrupted ou resource de arquivo/codigo
+                            # nao fecham a continuacao
+                            res_has = (st == "completed"
+                                       and _res_has_media(
+                                           p.get("resources")))
                             if (st == "completed"
                                     and _done_is_commentary(ev)):
                                 # muse ALTA 2: commentary durante tail RENOVA

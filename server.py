@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -35,7 +36,7 @@ import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, JSONResponse, Response
@@ -274,9 +275,20 @@ class GatewayGuard:
         port = str(self.state.get("port", ""))
         if port and bare.endswith(":" + port):
             bare = bare[: -len(port) - 1]
-        allowed_hosts = self.ALLOWED_HOSTS | \
-            set(self.state.get("media_public_hosts") or ())
-        if bare not in allowed_hosts:
+        media_hosts = set(self.state.get("media_public_hosts") or ())
+        # muse M7 (r6): o public host vem SEM porta do MUSE_MEDIA_PUBLIC_BASE
+        # — um proxy externo que preserva a porta (media.example.com:8443)
+        # ou IPv6 literal ([2001:db8::1]) caia em 403. Normaliza SO para o
+        # conjunto de media (allowlist loopback segue estrita como sempre).
+        if media_hosts and bare not in self.ALLOWED_HOSTS:
+            norm = bare
+            if norm.startswith("[") and "]" in norm:
+                norm = norm[1:norm.index("]")]
+            elif ":" in norm:
+                norm = norm.rsplit(":", 1)[0]
+            if norm in media_hosts:
+                bare = norm  # aceito como host de media
+        if bare not in self.ALLOWED_HOSTS and bare not in media_hosts:
             await self._deny(send, 403,
                              "host nao autorizado (somente loopback)")
             return
@@ -2075,15 +2087,20 @@ _MEDIA_LOCK = threading.Lock()
 _MEDIA_FETCH_LOCKS: dict[str, asyncio.Lock] = {}
 _MEDIA_SHA_TOKEN: dict[str, str] = {}  # sha -> token (dedup de registro)
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-# guard: isencao de key SO no formato exato /media/<token urlsafe 24>
+# guard: isencao de key SO no formato exato /media/<token urlsafe 24>;
+# load do mapa valida o token no mesmo formato (muse M10 r6)
+_MEDIA_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{24}$")
 _MEDIA_TOKEN_PATH_RE = re.compile(r"/media/[A-Za-z0-9_-]{24}")
 # label escapado pode conter \] — muse M6: [^\]]* parava no escape
 _MD_IMG_RE = re.compile(r"!\[(?:\\.|[^\]])*\]\(<?(https?://[^)\s>]+?)>?\)")
 # images API: prompt que ja pede geracao vai verbatim, o resto ganha
-# o prefixo "Gere uma imagem:" (muse M5)
+# o prefixo "Gere uma imagem:" (muse M5). r6 (B4/gemini B4): \b nos
+# termos curtos — "criatura" continha "cria", "fotossintese" "foto"
 _GEN_IMG_HINT_RE = re.compile(
-    r"gera|gere|gerar|crie|cria|criar|creat|generat|desenh|ilustra"
-    r"|draw|paint|render|image|imagem|foto|picture|v[íi]deo|video",
+    r"\b(?:gera|gere|gerar|gerando|crie|cria|criar|criando|desenhe"
+    r"|desenhar|ilustr|image|imagem|imagens|foto|fotos|picture"
+    r"|v[íi]deo|v[íi]deos)\b"
+    r"|\b(?:creat|generat|desenh|draw|paint|render)",
     re.IGNORECASE)
 
 
@@ -2130,7 +2147,13 @@ def _media_map_save() -> None:
 def _media_map_load() -> int:
     """Carrega o mapa; devolve o n de entradas validas, ou -1 se o
     arquivo existe mas nao parseou (corrompido — o cleanup NAO pode
-    tratar um mapa perdido como vazio e apagar o cache inteiro)."""
+    tratar um mapa perdido como vazio e apagar o cache inteiro).
+
+    muse M10 (r6): valida TUDO — token no formato do guard (senao o
+    renderer ganharia 401), sha hex64, ts finito/nao-futuro (bool nao
+    conta; ts futuro nunca expira), bytes finito, mime na allowlist
+    (fora dela vira octet-stream), dedup de sha (primeiro vence —
+    token duplicado quebrava o _MEDIA_SHA_TOKEN no cleanup)."""
     try:
         raw = MEDIA_MAP_FILE.read_text(encoding="utf-8")
     except OSError:
@@ -2143,20 +2166,35 @@ def _media_map_load() -> int:
         return -1
     if not isinstance(data, dict):
         return -1
-    good = {}
+    good: dict = {}
+    seen_shas: set[str] = set()
+    now = time.time()
     for token, info in data.items():
-        # muse M7: entradas carregadas sao dados externos — sha vira path
-        # e ts vira aritmetica; lixo e descartado, nao confiado
-        if not isinstance(token, str) or not isinstance(info, dict):
+        if not isinstance(token, str) or _MEDIA_TOKEN_RE.fullmatch(token) \
+                is None:
+            continue
+        if not isinstance(info, dict):
             continue
         sha = info.get("sha")
-        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+        if not isinstance(sha, str) or _SHA_RE.fullmatch(sha) is None:
             continue
-        if not isinstance(info.get("ts"), (int, float)):
+        if sha in seen_shas:
             continue
-        if not isinstance(info.get("url"), str) or not info["url"]:
+        ts = info.get("ts")
+        if (not isinstance(ts, (int, float)) or isinstance(ts, bool)
+                or not math.isfinite(ts) or ts > now + 86400):
             continue
-        good[token] = info
+        url = info.get("url")
+        if not isinstance(url, str) or not url:
+            continue
+        entry = {"url": url, "mime": _media_mime_clean(info.get("mime")),
+                 "sha": sha, "ts": float(ts)}
+        b = info.get("bytes")
+        if (isinstance(b, (int, float)) and not isinstance(b, bool)
+                and math.isfinite(b) and b > 0):
+            entry["bytes"] = int(b)
+        seen_shas.add(sha)
+        good[token] = entry
     state["media_map"] = good
     _MEDIA_SHA_TOKEN.clear()
     for token, info in good.items():
@@ -2177,11 +2215,35 @@ def _media_public_base(request: Request) -> str:
     except Exception:
         host = ""
     if host:
-        if ":" not in host and not host.startswith("["):
+        if host.startswith("["):
+            # IPv6 literal: [::1] SEM porta ganhava :80 (muse M7 r6) —
+            # [::1]:port precisa da porta FORA do colchete
+            if host.endswith("]") and host.count("]") == 1:
+                return f"http://{host}:{state.get('port') or 18081}"
+            return f"http://{host}"  # [::1]:8443 — porta veio junto
+        if ":" not in host:
             port = state.get("port") or 18081
             return f"http://{host}:{port}"
         return f"http://{host}"
     return f"http://127.0.0.1:{state.get('port') or 18081}"
+
+
+# muse M9 (r6): mime servido vinha do evento/mapa sem validacao —
+# text/html numa origem que tambem serve dashboard/API e content-type
+# spoofing; CRLF no header quebra o h11. Allowlist de media, o resto
+# vira octet-stream (download, nao render).
+_MEDIA_MIME_RE = re.compile(
+    r"^(?:image|video|audio)/[a-z0-9][a-z0-9.+-]*$|^application/pdf$")
+
+
+def _media_mime_clean(m) -> str:
+    if isinstance(m, str):
+        v = m.strip().lower()
+        if ("\\r" not in v and "\\n" not in v and " " not in v
+                and "charset" not in v
+                and _MEDIA_MIME_RE.fullmatch(v)):
+            return v
+    return "application/octet-stream"
 
 
 def _media_register(url: str, mime: str, request: Request,
@@ -2191,23 +2253,34 @@ def _media_register(url: str, mime: str, request: Request,
     muse M7: mesma URL (mesma presentation reemitida entre turnos)
     reusa o MESMO token — o mapa nao cresce por reemissao. size =
     byte_len/size_bytes do evento: _media_load confere e corpo parcial
-    (timeout no meio do body) nunca vira cache imutavel."""
+    (timeout no meio do body) nunca vira cache imutavel. muse M2 (r6):
+    refresh do token reusado agora PERSISTE (renovacao sobrevivia so
+    em memoria), so preenche mime/bytes AUSENTES (size errado tardio
+    nao envenena o check de tamanho) e a renovação tem teto: token
+    reusado expira TTL apos a ULTIMA reemissao, e o primeiro registro
+    e o reuso ficam no mesmo save."""
     sha = _media_sha(url)
+    clean = _media_mime_clean(mime)
     token = _MEDIA_SHA_TOKEN.get(sha)
     if token is not None and token in _media_map():
-        _media_map()[token]["ts"] = time.time()
-        if size:
-            _media_map()[token]["bytes"] = int(size)
+        info = _media_map()[token]
+        info["ts"] = time.time()
+        if info.get("mime") in (None, "", "application/octet-stream") \
+                and clean != "application/octet-stream":
+            info["mime"] = clean
+        if "bytes" not in info and size is not None:
+            info["bytes"] = int(size)
+        _media_map_save()
         return f"{_media_public_base(request)}/media/{token}"
     token = secrets.token_urlsafe(18)  # 24 chars, 144 bits
     info = {
         "url": url,
-        "mime": (mime if isinstance(mime, str) and mime
-                 else "application/octet-stream"),
+        "mime": clean,
         "sha": sha,
         "ts": time.time(),
     }
-    if isinstance(size, (int, float)) and size and size > 0:
+    if (isinstance(size, (int, float)) and not isinstance(size, bool)
+            and math.isfinite(size) and size > 0):
         info["bytes"] = int(size)
     _media_map()[token] = info
     _MEDIA_SHA_TOKEN[sha] = token
@@ -2216,13 +2289,17 @@ def _media_register(url: str, mime: str, request: Request,
 
 
 def _vm_media_path(url: str) -> str | None:
-    """Valida a URL como anexo da VM e devolve o path pro GET no tunel.
+    """Valida a URL como anexo da VM e devolve o path CANONICO pro GET
+    no tunel.
 
     muse A2/gemini M3 (validacao fase 2): substring '.metaaivm.com/'
-    deixava URL forjada (path/query arbitrarios, '..') virar GET
-    arbitrario no daemon. Agora: scheme http/https, hostname
-    *.metaaivm.com SEM userinfo, path /media/... sem '..' e sem
-    caracteres de controle. Devolve None = nao e URL nossa.
+    deixava URL forjada virar GET arbitrario no daemon. muse A1 (r6):
+    o check de '..' no path AINDA CODIFICADO deixava %2e%2e passar —
+    agora o path e decodificado ANTES de validar e o daemon recebe o
+    path canonico decodificado. Scheme http/https, hostname
+    *.metaaivm.com SEM userinfo (vazio tambem conta), path /media/...
+    sem segmentos ./.., sem %2f/%5c relictos, sem espaco/controles/DEL,
+    com algo depois de /media/. None = nao e URL nossa.
     """
     if not isinstance(url, str) or not url:
         return None
@@ -2232,35 +2309,56 @@ def _vm_media_path(url: str) -> str | None:
         return None
     if parts.scheme not in ("http", "https"):
         return None
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None:
         return None
     host = (parts.hostname or "").lower()
     if not host.endswith(".metaaivm.com") or host == ".metaaivm.com":
         return None
     path = parts.path or ""
-    if not path.startswith("/media/") or ".." in path:
+    if not path.startswith("/media/"):
         return None
-    if any(ord(c) < 0x20 for c in path):
+    try:
+        dec = unquote(path, errors="strict")
+    except (UnicodeDecodeError, ValueError):
         return None
-    return path
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in dec):
+        return None
+    if "\\" in dec or " " in dec:
+        return None
+    if "%" in dec:
+        return None  # sequencia invalida/nao decodificada: nao confiar
+    if any(seg in (".", "..") for seg in dec.split("/")):
+        return None
+    if not dec[len("/media/"):]:
+        return None
+    return dec
 
 
 def _item_size(item: dict, meta: dict | None = None) -> int | None:
-    """byte_len (presentation) / size_bytes (resources) — 0/None ignora."""
+    """byte_len (presentation) / size_bytes (resources) — 0/None ignora.
+
+    muse M3/B7 (r6): get(k, default) so cai no default se a CHAVE falta
+    — valor vazio/None/inf na fonte anterior bloqueava a posterior;
+    agora o fallthrough e por VALOR. bool nao e tamanho; inf/NaN
+    estourariam int()."""
     for src in (item, meta or {}):
-        v = src.get("byte_len", src.get("size_bytes"))
-        if isinstance(v, (int, float)) and v > 0:
-            return int(v)
+        for key in ("byte_len", "size_bytes"):
+            v = src.get(key)
+            if (isinstance(v, (int, float)) and not isinstance(v, bool)
+                    and math.isfinite(v) and v > 0):
+                return int(v)
     return None
 
 
 def _item_mime(item: dict, meta: dict | None = None) -> str:
     # muse M3/gemini M2: resources traz mime_type (topo e metadata) —
-    # so 'mime' registrava octet-stream no caminho fallback
+    # so 'mime' registrava octet-stream no caminho fallback. r6:
+    # fallthrough por VALOR (vazio nao bloqueia a fonte seguinte)
     for src in (item, meta or {}):
-        v = src.get("mime", src.get("mime_type"))
-        if isinstance(v, str) and v.strip():
-            return v.strip()
+        for key in ("mime", "mime_type"):
+            v = src.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
     return ""
 
 
@@ -2282,93 +2380,136 @@ def _make_media_rewriter(request: Request):
     return rw
 
 
+_MEDIA_LOCK_REFS: dict[str, int] = {}  # sha -> refs ativos do lock
+
+
 def _media_lock(sha: str) -> asyncio.Lock:
-    # muse M7: locks de fetch nunca eram removidos — poda os livres
-    if len(_MEDIA_FETCH_LOCKS) > 256:
-        for k in [k for k, v in _MEDIA_FETCH_LOCKS.items()
-                  if not v.locked()]:
-            _MEDIA_FETCH_LOCKS.pop(k, None)
-    return _MEDIA_FETCH_LOCKS.setdefault(sha, asyncio.Lock())
+    """Lock por sha com refcount: o chamador DEVE chamar
+    _media_lock_release(sha) no finally.
+
+    muse M1 (r6): a poda por locked()==False tinha corrida — lock
+    recem-liberado com waiter na fila parece unlocked, era podado e um
+    segundo lock nascia pro mesmo sha (dois fetches simultaneos). Com
+    refcount incremental de forma SINCRONA (antes de qualquer await),
+    um waiter na fila segura sua referencia e o lock nunca e removido
+    em uso. Bonus: lock nao sobrevive idle, entao nunca e reusado
+    entre event loops (asyncio.run repetido no mesmo processo)."""
+    _MEDIA_LOCK_REFS[sha] = _MEDIA_LOCK_REFS.get(sha, 0) + 1
+    lock = _MEDIA_FETCH_LOCKS.get(sha)
+    if lock is None:
+        lock = _MEDIA_FETCH_LOCKS[sha] = asyncio.Lock()
+    return lock
 
 
-async def _media_fetch(url: str) -> bytes:
-    """Baixa o anexo pelo tunel (entry __control__ do pool). Vazio =
-    falha/expirado (chamador decide o status)."""
+def _media_lock_release(sha: str) -> None:
+    n = _MEDIA_LOCK_REFS.get(sha, 0) - 1
+    if n <= 0:
+        _MEDIA_FETCH_LOCKS.pop(sha, None)
+        _MEDIA_LOCK_REFS.pop(sha, None)
+    else:
+        _MEDIA_LOCK_REFS[sha] = n
+
+
+async def _media_fetch(url: str) -> tuple[bytes, bool]:
+    """Baixa o anexo pelo tunel (entry __control__ do pool). Devolve
+    (bytes, completo) — vazio = falha/expirado (chamador decide o
+    status).
+
+    muse M6 (r6): client.request devolvia corpo PARCIAL (timeout/reset
+    no meio) indistinguivel de completo — request_full propaga o
+    end_body e impoe o teto de bytes DURANTE a recepcao (default
+    256MB, MUSE_MEDIA_MAX_BYTES), nao depois da RAM ja consumida."""
     path = _vm_media_path(url)
     if path is None:
-        return b""
+        return b"", False
     pool = state.get("pool")
     if pool is None:
-        return b""
+        return b"", False
+    cap = _env_seconds("MUSE_MEDIA_MAX_BYTES", 256 * 1024 * 1024)
     t0 = time.monotonic()
     try:
         async with pool.acquire("__control__") as entry:
-            status, data = await entry.client.request("GET", path,
-                                                      timeout=120)
+            status, data, complete = await entry.client.request_full(
+                "GET", path, timeout=120, cap=int(cap) if cap else 0)
     except Exception as e:
         print(f"[media] fetch falhou: {e!r}", flush=True)
-        return b""
+        return b"", False
     dt = time.monotonic() - t0
-    # muse M9: teto de bytes por anexo (default 256MB) — sem ele um
-    # anexo gigante vira RAM por request
-    cap = _env_seconds("MUSE_MEDIA_MAX_BYTES", 256 * 1024 * 1024)
-    if cap and len(data) > cap:
-        print(f"[media] fetch excedeu teto ({len(data)}B > {cap}B)",
-              flush=True)
-        return b""
+    if not complete:
+        print(f"[media] corpo incompleto ({len(data)}B, sem end_body) "
+              f"em {dt:.1f}s — descartado", flush=True)
+        return b"", False
+    if status != 200:
+        print(f"[media] fetch {status} em {dt:.1f}s", flush=True)
+        return b"", False
     print(f"[media] fetch {status} {len(data)}B em {dt:.1f}s", flush=True)
-    return data if status == 200 else b""
+    return data, True
 
 
 async def _media_load(info: dict) -> bytes:
     """Bytes do anexo: cache -> fetch -> cache. VAZIO = indisponivel.
 
-    muse M2/gemini M1 (validacao fase 2): o lock por sha agora cobre
+    muse M2/gemini M1 (validacao fase 2): o lock por sha cobre
     cache-check + fetch + write (antes 2 GETs simultaneos no miss
     baixavam 2x e disputavam o mesmo .bin.tmp). muse A3: corpo com
-    tamanho != byte_len do evento = PARCIAL (timeout no meio do body) —
-    falha, nao cache imutavel truncado. IO de arquivo em to_thread.
-    """
+    tamanho != byte_len do evento = PARCIAL — falha, nao cache
+    imutavel truncado. muse M6 (r6): sem byte_len, so cacheia corpo
+    com end_body confirmado. IO de arquivo em to_thread. Lock por
+    refcount (muse M1 r6) — release OBRIGATORIO no finally."""
     url = info.get("url")
     sha = info.get("sha")
     if not isinstance(url, str) or not isinstance(sha, str) \
             or not _SHA_RE.fullmatch(sha):
         return b""
     expected = info.get("bytes")
-    if not isinstance(expected, int) or expected <= 0:
+    if (not isinstance(expected, int) or isinstance(expected, bool)
+            or expected <= 0):
         expected = 0
+    cap = int(_env_seconds("MUSE_MEDIA_MAX_BYTES", 256 * 1024 * 1024))
     cache = _media_cache_path(sha)
     lock = _media_lock(sha)
-    async with lock:
-        data = b""
-        try:
-            if cache.exists():
-                data = await asyncio.to_thread(cache.read_bytes)
-        except OSError:
+    try:
+        async with lock:
             data = b""
-        if data:
-            if expected and len(data) != expected:
-                print(f"[media] cache com tamanho errado "
-                      f"({len(data)}B != {expected}B) — refetch", flush=True)
+            try:
+                if cache.exists():
+                    data = await asyncio.to_thread(cache.read_bytes)
+            except OSError:
                 data = b""
-            else:
-                return data
-        data = await _media_fetch(url)
-        if not data:
-            return b""
-        if expected and len(data) != expected:
-            # corpo parcial (client.request devolve o que juntou no
-            # timeout) — NAO cachear como imutavel (muse A3)
-            print(f"[media] corpo parcial {len(data)}B != {expected}B "
-                  f"— descartado", flush=True)
-            return b""
-        try:
-            await asyncio.to_thread(
-                _media_cache_write, cache, data)
-        except Exception as e:
-            print(f"[media] cache write falhou (nao fatal): {e!r}",
-                  flush=True)
-        return data
+            if data:
+                if cap and len(data) > cap:
+                    print(f"[media] cache acima do teto — descartado",
+                          flush=True)
+                    data = b""
+                elif expected and len(data) != expected:
+                    print(f"[media] cache com tamanho errado "
+                          f"({len(data)}B != {expected}B) — refetch",
+                          flush=True)
+                    data = b""
+                else:
+                    return data
+            data, complete = await _media_fetch(url)
+            if not data:
+                return b""
+            if expected and len(data) != expected:
+                # corpo parcial (byte_len do evento e a verdade) —
+                # NAO cachear como imutavel (muse A3)
+                print(f"[media] corpo parcial {len(data)}B != {expected}B "
+                      f"— descartado", flush=True)
+                return b""
+            if not complete:
+                return b""  # sem byte_len E sem end_body: nao cachear
+            if cap and len(data) > cap:
+                return b""
+            try:
+                await asyncio.to_thread(
+                    _media_cache_write, cache, data)
+            except Exception as e:
+                print(f"[media] cache write falhou (nao fatal): {e!r}",
+                      flush=True)
+            return data
+    finally:
+        _media_lock_release(sha)
 
 
 def _media_cache_write(cache: Path, data: bytes) -> None:
@@ -2382,14 +2523,21 @@ def _media_cache_write(cache: Path, data: bytes) -> None:
 
 class _MediaAccessFilter(logging.Filter):
     """muse M1: access log do uvicorn nao registra /media/<token> — a
-    URL inteira (capability) vai pro log de stdout, que e capturado."""
+    URL inteira (capability) vai pro log de stdout, que e capturado.
+
+    muse M8 (r6): o uvicorn loga raw_path (sem decodificar) —
+    /%6dedia/<token> escapava do filtro. Decodifica antes de testar."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             args = record.args
             if args and len(args) >= 3:
                 path = str(args[2])
-                if path.startswith("/media/"):
+                try:
+                    path = unquote(path)
+                except Exception:
+                    pass
+                if "/media/" in path:
                     return False
         except Exception:
             pass
@@ -3350,7 +3498,7 @@ async def media_proxy(token: str):
     if ttl_s > 0 and age > ttl_s:
         return _oa_err(404, "media desconhecida ou expirada",
                        "invalid_request_error")
-    mime = str(info.get("mime") or "application/octet-stream")
+    mime = _media_mime_clean(info.get("mime"))
     data = await _media_load(info)
     if not data:
         return _oa_err(502, "anexo indisponivel na VM (pode ter "
@@ -3366,10 +3514,15 @@ async def media_proxy(token: str):
 
 
 async def _media_b64(url: str) -> str:
-    """b64 dos bytes de uma URL do proxy (response_format=b64_json)."""
-    token = ""
-    if "/media/" in url:
-        token = url.rsplit("/media/", 1)[1].split("?")[0].strip("/")
+    """b64 dos bytes de uma URL do proxy (response_format=b64_json).
+
+    muse B8 (r6): parse do token agora pelo formato exato (24 urlsafe)
+    — fragmento/query/sufixo estranho nao derruba mais o b64."""
+    if not isinstance(url, str):
+        return ""
+    m = _MEDIA_TOKEN_RE.search(url.rsplit("/media/", 1)[-1]) \
+        if "/media/" in url else None
+    token = m.group(0) if m else ""
     info = _media_map().get(token) if token else None
     if not isinstance(info, dict) or not info.get("url"):
         return ""
@@ -3392,11 +3545,15 @@ async def oa_images(request: Request):
         return _oa_err(400, "prompt (string) is required",
                        "invalid_request_error")
     prompt = body["prompt"].strip()
+    # muse B5 (r6): n estrito — bool/float/string ("True", 1.9, "2")
+    # nao sao inteiros de verdade numa API OpenAI-compativel
     raw_n = body.get("n")
-    try:
-        n = int(raw_n) if raw_n is not None else 1
-    except (TypeError, ValueError):
+    if raw_n is None:
+        n = 1
+    elif isinstance(raw_n, bool) or not isinstance(raw_n, int):
         return _oa_err(400, "n must be an integer", "invalid_request_error")
+    else:
+        n = raw_n
     if n < 1 or n > 10:
         # muse (baixa, validacao fase 2): n invalido era clampado em
         # silencio (0 virava 1, 100 virava 10) — agora erro limpo
@@ -3429,17 +3586,13 @@ async def oa_images(request: Request):
                 pass  # consome o turno (media vai no result["text"])
         except MuseError as e:
             err = e
-            break
         finally:
             try:
                 await agen_round.aclose()
             except Exception:
                 pass
-        if isinstance(result, dict) and result.get("calls"):
-            # muse M5: turno virou tool call (entry com commands de turno
-            # anterior, por exemplo) — invoke ficaria orfao sem resposta
-            return _oa_err(502, "o turno de geracao virou tool call "
-                           "inesperado", "api_error")
+        # muse M5 (r6): extrai a media do round MESMO em erro (o texto
+        # pode ja ter chegado antes da excecao) e so depois decide parar
         text = result.get("text") if isinstance(result, dict) else ""
         for u in _MD_IMG_RE.findall(text or ""):
             if u in seen_urls:
@@ -3452,6 +3605,18 @@ async def oa_images(request: Request):
                 if b64:
                     seen_urls.add(u)
                     data_out.append({"b64_json": b64})
+        if isinstance(result, dict) and result.get("calls"):
+            # muse M5 (r6): turno virou tool call (invoke ficaria orfao
+            # sem resposta) — com sucesso parcial entrega o parcial em
+            # vez de descartar o que o cliente ja pagou
+            if not data_out:
+                return _oa_err(502, "o turno de geracao virou tool call "
+                               "inesperado", "api_error")
+            print(f"[images] tool call inesperado apos {len(data_out)} "
+                  f"anexo(s) — entregando parcial", flush=True)
+            break
+        if err is not None:
+            break
     if not data_out:
         if isinstance(err, PoolBusyError):
             return _oa_err(429, str(err), "rate_limit_error")

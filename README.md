@@ -439,6 +439,14 @@ download.
   (its hostname is added to the guard's host allowlist)
 - `MUSE_MEDIA_MAX_BYTES` — per-attachment fetch cap (default 256 MB)
 
+Notes: the gateway assumes a **single instance per state directory**
+(both `media_map.json` and the cache are per-process); `MUSE_MEDIA_PROXY=0`
+stops URL rewriting but `/media/<token>` keeps serving already-issued
+tokens until they expire (debug-friendly); browsers may keep a fetched
+attachment in their private cache for up to a year (`immutable`) even
+after the 30-day server-side token expiry — attachments are
+content-unique per generation, so this is intentional.
+
 `POST /v1/images/generations` (OpenAI Images API) wraps a full chat turn:
 `prompt`, `n` (sequential generations, max 10), `response_format` `url`
 (default) or `b64_json`. `size` is accepted and ignored — the model picks

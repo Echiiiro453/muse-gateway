@@ -1958,3 +1958,50 @@ def test_continue_turn_final_sem_texto_com_resources_fecha():
         assert names.count("delta.message_done") == 1
         assert c.cancel_calls == []
     asyncio.run(go())
+
+
+def test_continue_turn_done_interrupted_com_resources_nao_fecha():
+    # muse M4 (r6): so done COMPLETED com resource de MEDIA fecha —
+    # interrupted com resources ficava final prematuro
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn("sid-a", [],
+                                            pre_text="texto anterior"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _task_status("running")))
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Vou gerar.", "commentary")))
+        await asyncio.sleep(0.01)
+        # done INTERRUPTED com resources: NAO e final
+        await w.queue.put(_chunk(7, _done_msg_resources_interrupted()))
+        await asyncio.sleep(0.05)
+        assert not task.done(), "continuacao fechou no done interrupted"
+        # done final de verdade (texto novo) fecha
+        await w.queue.put(_chunk(
+            7, _done_msg("completed", "Pronto, imagem gerada.")))
+        await asyncio.wait_for(task, timeout=5)
+        names = [e.get("event") for e in got]
+        # o done interrupted foi engolido (stub branch); so o final
+        # verdadeiro fecha — 1 done yieldado
+        assert names.count("delta.message_done") == 1
+    asyncio.run(go())
+
+
+def _done_msg_resources_interrupted():
+    return json.dumps({"type": "event", "event": "delta.message_done",
+                       "payload": {"status": "interrupted",
+                                   "resources": [{
+                                       "kind": "image", "label": "x",
+                                       "mime_type": "image/webp",
+                                       "metadata": json.dumps({
+                                           "variants": {"original":
+                                                        "https://vm/x.webp"},
+                                           "size_bytes": 10})}],
+                                   "transcript": {}}})

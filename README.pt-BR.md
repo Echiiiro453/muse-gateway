@@ -443,6 +443,14 @@ download.
   (o hostname dele entra no allowlist de Host do guard)
 - `MUSE_MEDIA_MAX_BYTES` — teto de bytes por anexo no fetch (default 256MB)
 
+Notas: o gateway assume **instancia unica por diretorio de state** (o
+`media_map.json` e o cache sao por processo); `MUSE_MEDIA_PROXY=0`
+para a reescrita de URL, mas `/media/<token>` continua servindo tokens
+ja emitidos ate expirar (amigavel pra debug); o navegador pode manter
+um anexo no cache privado por ate 1 ano (`immutable`) mesmo apos o
+token expirar em 30d no servidor — anexos sao unicos por geracao, entao
+isso e intencional.
+
 `POST /v1/images/generations` (Images API da OpenAI) encapsula um turno de
 chat inteiro: `prompt`, `n` (geracoes sequenciais, max 10),
 `response_format` `url` (default) ou `b64_json`. `size` e aceito e
