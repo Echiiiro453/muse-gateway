@@ -51,7 +51,8 @@ def test_classify_todos_os_ramos():
 
 def test_build_items_shape_whitelist_sem_path():
     m = "PROBE-deadbeef1234"
-    for scen in ("txt", "pdf", "unsupported", "malformed", "image"):
+    for scen in ("txt", "pdf", "docx", "xlsx", "pptx", "md", "csv",
+                 "json", "unsupported", "malformed", "image", "png2"):
         item = probe.build_item(scen, m)
         assert set(item) == {"type", "mime_type", "data_base64", "filename"}
         assert "path" not in item and "file_ref" not in item["type"]
@@ -429,6 +430,11 @@ def test_args_fronteira_valida_passa():
         timeout=600, idle_timeout=600, repeat=5, only="all")) is None
     for only in probe._SCENARIOS:
         assert probe._erro_de_args(_args(only=only)) is None
+    # TEST-03: cenários novos aceitos no --only, desconhecido segue fora
+    for only in ("docx", "xlsx", "pptx", "md", "csv", "json", "png2"):
+        assert only in probe._SCENARIOS
+        assert probe._erro_de_args(_args(only=only)) is None
+    assert probe._erro_de_args(_args(only="jpeg")) is not None
 
 
 def test_malformed_500_rejeicao_esperada_nao_aborta(monkeypatch, capsys):

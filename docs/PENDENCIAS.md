@@ -212,11 +212,18 @@ Validação por magic bytes já possui testes locais em `tests/test_file_inline.
 
 ### TEST-03 — leitura real dos demais formatos
 
-- [ ] Fixtures válidas de DOCX/XLSX/PPTX com marcador somente no conteúdo.
-- [ ] Amostras MD/CSV/JSON e demais formatos relevantes da allowlist.
-- [ ] Imagem com conteúdo visual verificável, além do controle PNG 1×1.
+- [x] Fixtures válidas de DOCX/XLSX/PPTX com marcador somente no conteúdo.
+  (OOXML mínimo só stdlib em `build_item`; marcador em document.xml /
+  sharedStrings / slide1.xml; validadas em `tests/test_format_fixtures.py`)
+- [x] Amostras MD/CSV/JSON e demais formatos relevantes da allowlist.
+  (allowlist real lida de `muse/bridge.py`; svg/zip fora — contraste testado)
+- [x] Imagem com conteúdo visual verificável, além do controle PNG 1×1.
+  (`png2`: PNG RGB 666×66 com marcador desenhado em pixels — fonte 5×7,
+  sem chunk de texto; leitura só pela visão do modelo)
 - [ ] Repetir casos inconclusivos com marcadores novos e registrar amostra,
   formato e resultado; sem inferir suporte universal a partir de um arquivo.
+  (estrutura pronta: `--only <cenario> --repeat N`, marcador novo por
+  repetição; registro real pendente da sondagem contra o backend)
 
 **Aceite:** matriz separando validação local, aceitação do request e leitura
 comprovada. Não ampliar a allowlist só porque um formato passou direto no backend.
