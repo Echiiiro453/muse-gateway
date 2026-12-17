@@ -60,7 +60,36 @@ TOKEN_TTL_S = 25 * 60
 HEARTBEAT_S = 20
 
 
+def _browser_export(path):
+    """Return the original document, its cookie list and eligible Muse rows."""
+    with open(path, encoding="utf-8-sig") as f:
+        doc = json.load(f)
+    rows = doc.get("cookies") if isinstance(doc, dict) else doc
+    if not isinstance(rows, list):
+        raise ValueError("Expected a browser cookie array or a cookies array field")
+    selected = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid browser cookie entry")
+        domain = row.get("domain")
+        if not isinstance(domain, str):
+            raise ValueError("Missing browser cookie domain")
+        if domain.lower().lstrip(".") not in ("muse.ai", "hatch.metaaivm.com"):
+            continue
+        name, value = row.get("name"), row.get("value")
+        if (not isinstance(name, str) or not name or not isinstance(value, str)
+                or any(c in name + value for c in "\r\n;\0") or "=" in name):
+            raise ValueError("Invalid browser cookie name or value")
+        selected.append(row)
+    if not selected:
+        raise ValueError("No Muse cookies in browser export")
+    return doc, rows, selected
+
+
 def load_cookies(path: str) -> dict:
+    if str(path).lower().endswith(".json"):
+        _, _, selected = _browser_export(path)
+        return {row["name"]: row["value"] for row in selected}
     cookies = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -113,7 +142,7 @@ def _response_cookies(resp) -> dict:
 
 
 def write_cookies_atomic(path: str, updates: dict) -> bool:
-    """Merge de cookies rotacionados no arquivo Netscape, atomicamente.
+    """Merge de cookies rotacionados em JSON ou Netscape, atomicamente.
 
     Preserva comentarios, ordem e os 7 campos de cada linha existente
     (so o valor, campo 7, muda). Cookie novo entra como linha muse.ai.
@@ -123,6 +152,24 @@ def write_cookies_atomic(path: str, updates: dict) -> bool:
     """
     if not updates:
         return False
+    if str(path).lower().endswith(".json"):
+        doc, rows, selected = _browser_export(path)
+        pending = dict(updates)
+        changed = False
+        for row in selected:
+            name = row["name"]
+            if name in updates:
+                pending.pop(name, None)
+                if row["value"] != updates[name]:
+                    row["value"] = updates[name]
+                    changed = True
+        for name, value in pending.items():
+            rows.append(dict(domain=".muse.ai", path="/", secure=True,
+                             name=name, value=value, session=True))
+        if not changed and not pending:
+            return False
+        return _save_cookies_atomic(path, json.dumps(doc, ensure_ascii=False,
+                                                    indent=2) + "\n")
     with open(path, encoding="utf-8") as f:
         raw = f.read()
     newline = "\r\n" if "\r\n" in raw else "\n"
@@ -149,10 +196,14 @@ def write_cookies_atomic(path: str, updates: dict) -> bool:
             changed = True
     if not changed:
         return False
+    return _save_cookies_atomic(path, newline.join(out_lines) + newline)
+
+
+def _save_cookies_atomic(path, contents):
     tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8", newline="") as f:
-            f.write(newline.join(out_lines) + newline)
+            f.write(contents)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)

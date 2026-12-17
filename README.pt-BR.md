@@ -103,6 +103,12 @@ Netscape (ex.: extensao "Get cookies.txt LOCALLY"). Mantenha apenas os
 cookies dos dominios `muse.ai` / `hatch` e salve como `cookies-muse.txt` na
 raiz do projeto.
 
+Para usar JSON, salve a exportacao como `muse.ai_cookies.json` e execute
+`python server.py --cookies muse.ai_cookies.json` (ou defina `MUSE_COOKIES`).
+Use uma lista de objetos com `domain`, `name` e `value`, opcionalmente no
+campo `cookies`. Apenas entradas de `muse.ai` e `hatch.metaaivm.com` sao
+carregadas. A renovacao preserva o formato JSON e os campos adicionais.
+
 Esse arquivo da acesso total a sua conta. Nunca compartilhe, nunca comite.
 
 ### 2. Instale e rode
@@ -285,7 +291,7 @@ schemas de funcao achatados pelo backend.
 | Flag / Env | Default | Descricao |
 |---|---|---|
 | `--session` / `MUSE_SESSION` | `auto` | `auto` (sessao + conexao isoladas por conversa), `primary` (sessao primaria da conta) ou UUID de sessao fixa |
-| `--cookies` / `MUSE_COOKIES` | `cookies-muse.txt` | Caminho do arquivo de cookies Netscape |
+| `--cookies` / `MUSE_COOKIES` | `cookies-muse.txt` | Caminho do arquivo de cookies Netscape ou JSON |
 | `--host` | `127.0.0.1` | Host de escuta (nao exponha fora do loopback) |
 | `--port` / `PORT` | `18081` | Porta HTTP |
 | `--api-key` / `MUSE_API_KEY` | gerada, persistida em `gateway-api-key.txt` | API key do gateway |

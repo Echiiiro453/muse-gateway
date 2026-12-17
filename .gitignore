@@ -1,5 +1,7 @@
 # secrets / dados de conta (NUNCA comitar)
 cookies*.txt
+*cookie*.json
+*cookie*.json.*.tmp
 gateway-api-key.txt
 gateway-tokens.json
 sessions.json

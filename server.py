@@ -4505,7 +4505,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="muse-gateway")
     ap.add_argument("--cookies", default=os.environ.get(
         "MUSE_COOKIES", "cookies-muse.txt"),
-        help="arquivo de cookies Netscape da sessao logada")
+        help="arquivo de cookies Netscape ou JSON da sessao logada")
     ap.add_argument("--session", default=os.environ.get("MUSE_SESSION", "auto"),
                     help="auto (sessao isolada por conversa), primary ou "
                          "UUID de sessao fixa")
