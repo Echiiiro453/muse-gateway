@@ -460,6 +460,227 @@ def test_openai_attachment_then_tool_result_continues_clean(
     assert pdf_b64 not in str(cont[0])
 
 
+def test_openai_text_turn_after_continuation_skips_old_attachment(
+        gateway_env, monkeypatch):
+    # TEST-01 item 3: apos turno 1 (anexo + invoke) e turno 2 (tool result
+    # via continue_turn), um turno 3 apenas textual na MESMA conversa abre
+    # rodada nova (chat) mas NAO resolve nem reenvia o anexo antigo.
+    import base64 as b64
+    pdf_b64 = b64.b64encode(b"%PDF-1.4 contrato").decode()
+
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-oa-anx-t3-1",
+        command_id="resumir",
+        params={"arquivo": "a.pdf"},
+    ))
+    gateway_env.continue_script.append(_text_events(FINAL_ANSWER))
+    gateway_env.chat_script.append(_text_events(FINAL_ANSWER))
+
+    resolve_calls: list[list] = []
+    real_resolve = server._resolve_attachment_items_with_status
+
+    async def tracking_resolve(items):
+        resolve_calls.append(list(items or []))
+        return await real_resolve(items)
+
+    monkeypatch.setattr(server, "_resolve_attachment_items_with_status",
+                        tracking_resolve)
+
+    _, client = _make_openai()
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "resumir",
+            "description": "Resume o anexo",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }]
+    user_content = [
+        {"type": "input_file", "filename": "a.pdf",
+         "file_data": f"data:application/pdf;base64,{pdf_b64}"},
+        {"type": "input_text", "text": "resuma o anexo"},
+    ]
+
+    async def run():
+        async with client:
+            turn1 = await client.chat.completions.create(
+                model="muse",
+                tools=tools,
+                messages=[{"role": "user", "content": user_content}],
+            )
+            tc = turn1.choices[0].message.tool_calls[0]
+            assert tc.id == "inv-oa-anx-t3-1"
+
+            turn2 = await client.chat.completions.create(
+                model="muse",
+                tools=tools,
+                messages=[
+                    {"role": "user", "content": user_content},
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": "resumo feito",
+                    },
+                ],
+            )
+            assert turn2.choices[0].finish_reason == "stop"
+            assert turn2.choices[0].message.content == FINAL_ANSWER
+
+            turn3 = await client.chat.completions.create(
+                model="muse",
+                tools=tools,
+                messages=[
+                    {"role": "user", "content": user_content},
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": "resumo feito",
+                    },
+                    {"role": "assistant", "content": FINAL_ANSWER},
+                    {"role": "user", "content": "agora explique o prazo"},
+                ],
+            )
+            assert turn3.choices[0].finish_reason == "stop"
+            assert turn3.choices[0].message.content == FINAL_ANSWER
+
+    asyncio.run(run())
+    # build_prompt sempre chama _resolve_attachment_items_with_status, mas no
+    # turno 3 recebe [] (short-circuit imediato, sem trabalho/rede).
+    assert len(gateway_env.recorded_continues) == 1
+    assert len(gateway_env.recorded_chats) == 2
+    nonempty_resolves = [c for c in resolve_calls if c]
+    assert len(nonempty_resolves) == 1
+    assert resolve_calls[-1] == []
+    chat3 = gateway_env.recorded_chats[1]
+    assert chat3["items"] == []
+    assert pdf_b64 not in str(chat3)
+    assert "Delivered natively" not in chat3["prompt"]
+    assert "agora explique o prazo" in chat3["prompt"]
+
+
+def test_openai_new_attachment_after_tool_result_opens_new_round(
+        gateway_env, monkeypatch):
+    # TEST-01 item 4: nova fala user com NOVO input_file apos tool result
+    # abre rodada nova (nao continue_turn), resolve o anexo novo e envia
+    # o novo mime/base64 + historico ao backend sem reenviar o anexo antigo.
+    import base64 as b64
+    pdf1_b64 = b64.b64encode(b"%PDF-1.4 contrato").decode()
+    pdf2_b64 = b64.b64encode(b"%PDF-1.4 contrato-v2").decode()
+
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-oa-anx-v2-1",
+        command_id="resumir",
+        params={"arquivo": "a.pdf"},
+    ))
+    gateway_env.chat_script.append(_text_events(FINAL_ANSWER))
+
+    calls = {"resolve": 0}
+    real_resolve = server._resolve_attachment_items_with_status
+
+    async def counting_resolve(items):
+        calls["resolve"] += 1
+        return await real_resolve(items)
+
+    monkeypatch.setattr(server, "_resolve_attachment_items_with_status",
+                        counting_resolve)
+
+    _, client = _make_openai()
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "resumir",
+            "description": "Resume o anexo",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }]
+    user_content_v1 = [
+        {"type": "input_file", "filename": "a.pdf",
+         "file_data": f"data:application/pdf;base64,{pdf1_b64}"},
+        {"type": "input_text", "text": "resuma o anexo"},
+    ]
+    user_content_v2 = [
+        {"type": "input_file", "filename": "b.pdf",
+         "file_data": f"data:application/pdf;base64,{pdf2_b64}"},
+        {"type": "input_text", "text": "compare com a v2"},
+    ]
+
+    async def run():
+        async with client:
+            turn1 = await client.chat.completions.create(
+                model="muse",
+                tools=tools,
+                messages=[{"role": "user", "content": user_content_v1}],
+            )
+            tc = turn1.choices[0].message.tool_calls[0]
+            assert tc.id == "inv-oa-anx-v2-1"
+            assert calls["resolve"] == 1
+            assert len(gateway_env.recorded_chats) == 1
+
+            turn2 = await client.chat.completions.create(
+                model="muse",
+                tools=tools,
+                messages=[
+                    {"role": "user", "content": user_content_v1},
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": "resumo feito",
+                    },
+                    {"role": "user", "content": user_content_v2},
+                ],
+            )
+            assert turn2.choices[0].finish_reason == "stop"
+            assert turn2.choices[0].message.content == FINAL_ANSWER
+
+    asyncio.run(run())
+    assert calls["resolve"] == 2
+    assert len(gateway_env.recorded_continues) == 0
+    assert len(gateway_env.recorded_chats) == 2
+    chat2 = gateway_env.recorded_chats[1]
+    items2 = chat2["items"]
+    assert len(items2) == 1
+    assert items2[0]["mime_type"] == "application/pdf"
+    assert items2[0]["filename"] == "b.pdf"
+    assert items2[0]["data_base64"] == pdf2_b64
+    assert pdf1_b64 not in str(items2)
+    assert pdf1_b64 not in str(chat2)
+    assert "Delivered natively: b.pdf (file)." in chat2["prompt"]
+    assert "compare com a v2" in chat2["prompt"]
+
+
 def test_openai_responses_tool_call_round_trip(gateway_env):
     gateway_env.chat_script.append(_invoke_events(
         invoke_id="inv-resp-1",

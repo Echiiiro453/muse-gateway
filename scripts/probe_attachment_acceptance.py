@@ -141,14 +141,23 @@ def _sanitize_excerpt(text: str, marker: str | None = None,
 
 
 def classify(error: Exception | None, events: list[str], text: str,
-             done_status: str | None, marker: str) -> tuple[str, dict]:
+             done_status: str | None, marker: str,
+             scenario: str | None = None) -> tuple[str, dict]:
     """-> (classification, extras). Função pura, testável offline.
 
-    REJECTED_HTTP     MuseError (status do fio) — 401/403 => AUTH
+    REJECTED_HTTP     MuseError (status do fio) — 401/403 => AUTH;
+                      429/5xx => INCONCLUSIVE_HTTP (transitório: o status
+                      observado vai em http_status, sem concluir nada
+                      sobre suporte ao formato), EXCETO 5xx no cenário
+                      malformed (controle negativo): ali 5xx é a rejeição
+                      esperada => REJECTED_HTTP, sem abortar os seguintes
     REJECTED_EVENT    stream 200 mas evento de erro / message_done != ok
     ACCEPTED_INGESTED 200 + done + marcador no texto (única prova real)
     ACCEPTED_IGNORED  conclusão sem marcador (leitura não comprovada)
     INCONCLUSIVE_TOOL veio client.invoke (sessão nova não deveria)
+    INCONCLUSIVE_PARTIAL texto/eventos sem message_done (queda pós-emissão:
+                      marker_found é preservado, mas turno incompleto
+                      nunca é sucesso)
     TIMEOUT           deadline/idle sem message_done
     """
     if error is not None:
@@ -159,6 +168,14 @@ def classify(error: Exception | None, events: list[str], text: str,
             # "chat: falhou apos reconexoes" / erro de transporte sem
             # status do fio — NÃO é recusa de item
             return "NETWORK", {"http_status": None}
+        if isinstance(status, int) and 500 <= status <= 599 \
+                and scenario == "malformed":
+            # Controle negativo: o backend responde 500 real ao base64
+            # malformado — é a rejeição esperada, não transitório.
+            return "REJECTED_HTTP", {"http_status": status}
+        if isinstance(status, int) and (status == 429
+                                        or 500 <= status <= 599):
+            return "INCONCLUSIVE_HTTP", {"http_status": status}
         return "REJECTED_HTTP", {"http_status": status}
     if any("error" in e for e in events):
         return "REJECTED_EVENT", {}
@@ -170,6 +187,11 @@ def classify(error: Exception | None, events: list[str], text: str,
         return ("ACCEPTED_INGESTED" if marker in text else "ACCEPTED_IGNORED"), {}
     if "delta.message_done" in events:
         return "INCONCLUSIVE", {}
+    if events or text:
+        # stream fechou sem message_done (ex.: reset pós-emissão, guard
+        # RETRY-01 fecha com o parcial): incompleto, não sucesso nem
+        # timeout — marker_found segue registrado à parte no rec
+        return "INCONCLUSIVE_PARTIAL", {}
     return "TIMEOUT", {}
 
 
@@ -248,7 +270,8 @@ async def run_scenario(client: MuseClient, scenario: str, marker: str,
         error = e
     elapsed = time.monotonic() - t0
     text = "".join(text_parts)
-    cls, extras = classify(error, events, text, done_status, marker)
+    cls, extras = classify(error, events, text, done_status, marker,
+                           scenario=scenario)
     if isinstance(error, TimeoutError):
         cls = "TIMEOUT"
     known_events = {"delta.text_append", "delta.message_done", "client.invoke",
@@ -271,7 +294,31 @@ async def run_scenario(client: MuseClient, scenario: str, marker: str,
     return rec
 
 
+def _erro_de_args(args) -> str | None:
+    """Mensagem ASCII de argumento inválido, ou None. Vale pro CLI e pra
+    chamada direta de main_async — antes de abrir arquivo ou client."""
+    if getattr(args, "only", None) not in _SCENARIOS + ("all",):
+        return ("--only deve ser um de: "
+                + ", ".join(_SCENARIOS + ("all",)))
+    repeat = getattr(args, "repeat", None)
+    if isinstance(repeat, bool) or not isinstance(repeat, int) \
+            or not 1 <= repeat <= 5:
+        return ("--repeat deve ficar entre 1 e 5 (cenarios reais na "
+                "conta - rate-limit/flag)")
+    for v in (getattr(args, "timeout", None),
+              getattr(args, "idle_timeout", None)):
+        # range primeiro: NaN/inf/huge falham na comparação sem OverflowError
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not 0 < v <= 600 or not math.isfinite(v):
+            return "timeouts devem ser finitos e ficar entre 0 e 600 segundos"
+    return None
+
+
 async def main_async(args) -> int:
+    erro = _erro_de_args(args)
+    if erro:
+        print(f"[probe] {erro}", file=sys.stderr, flush=True)
+        return 2
     cookies = args.cookies or os.environ.get("MUSE_COOKIES") or DEFAULT_COOKIES
     scenarios = ([args.only] if args.only != "all" else list(_SCENARIOS))
     out_f = None
@@ -290,6 +337,8 @@ async def main_async(args) -> int:
         out_f = open(args.json_out, "x", encoding="utf-8")
     client = MuseClient(cookies)
     blocked = False
+    exit_code = 0
+    json_close_failed = False
     try:
         for scenario in scenarios:
             for rep in range(1, args.repeat + 1):
@@ -317,20 +366,36 @@ async def main_async(args) -> int:
                 if out_f:
                     out_f.write(line + "\n")
                     out_f.flush()
-                if rec["classification"] in ("AUTH", "NETWORK", "TIMEOUT"):
+                if rec["classification"] in ("AUTH", "NETWORK", "TIMEOUT",
+                                              "INCONCLUSIVE_HTTP",
+                                              "INCONCLUSIVE_PARTIAL"):
                     print("[probe] execução inconclusiva; encerrando cenários",
                           file=sys.stderr, flush=True)
                     blocked = True
                     break
             if blocked:
                 break
-        return 2 if blocked else 0
+        exit_code = 2 if blocked else 0
     finally:
+        # Fechamento nunca derruba o probe nem vaza: só o tipo da exceção,
+        # sem mensagem/traceback (pode embutir token/texto bruto). Falha
+        # no close do --json-out pode deixar JSON incompleto => exit 2;
+        # falha no close do client não muda o exit code.
         if out_f:
-            out_f.close()
-        with open(os.devnull, "w") as sink:
-            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-                await client.close()
+            try:
+                out_f.close()
+            except Exception as e:
+                json_close_failed = True
+                print(f"[probe] falha ao fechar --json-out: "
+                      f"{type(e).__name__}", file=sys.stderr, flush=True)
+        try:
+            with open(os.devnull, "w") as sink:
+                with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                    await client.close()
+        except Exception as e:
+            print(f"[probe] falha ao fechar client: {type(e).__name__}",
+                  file=sys.stderr, flush=True)
+    return 2 if json_close_failed else exit_code
 
 
 def main() -> int:
@@ -351,12 +416,9 @@ def main() -> int:
                     help="repeticoes por cenario (ACCEPTED_IGNORED "
                          "suspeito)")
     args = ap.parse_args()
-    if args.repeat < 1 or args.repeat > 5:
-        ap.error("--repeat deve ficar entre 1 e 5 (cenarios reais na "
-                 "conta - rate-limit/flag)")
-    if not all(math.isfinite(v) and 0 < v <= 600
-               for v in (args.timeout, args.idle_timeout)):
-        ap.error("timeouts devem ser finitos e ficar entre 0 e 600 segundos")
+    erro = _erro_de_args(args)
+    if erro:
+        ap.error(erro)
     try:
         return asyncio.run(main_async(args))
     except KeyboardInterrupt:

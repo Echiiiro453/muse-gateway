@@ -5,6 +5,8 @@ import base64
 import importlib.util
 import inspect
 import json
+import math
+import os
 import sys
 import types
 from pathlib import Path
@@ -277,3 +279,251 @@ def test_json_out_nao_sobrescreve_cookie_ou_existente(tmp_path):
     assert cookie.read_text() == "sessao"
     with pytest.raises(FileExistsError):
         asyncio.run(probe.main_async(_args(json_out=str(cookie))))
+
+
+# --- TEST-04: regressões do probe -------------------------------------------
+
+def test_queda_apos_texto_parcial_preserva_marker_sem_sucesso():
+    marker = probe.new_marker()
+    # RETRY-01: reset pós-emissão fecha o turno com o parcial — o stream
+    # termina limpo, sem delta.message_done e sem exceção
+    client = _FakeClient([
+        _ev("delta.text_append", {"text": "token: " + marker}),
+    ])
+    rec = asyncio.run(probe.run_scenario(client, "txt", marker, 10, 5))
+    assert rec["marker_found"] is True
+    assert rec["classification"] == "INCONCLUSIVE_PARTIAL"
+    assert rec["classification"] not in ("ACCEPTED_INGESTED",
+                                          "ACCEPTED_IGNORED")
+    assert rec["message_done_status"] is None
+    # parcial sem marcador também não vira conclusão
+    assert probe.classify(None, ["delta.text_append"], "parci", None,
+                          marker)[0] == "INCONCLUSIVE_PARTIAL"
+
+    # queda levantando exceção depois do delta: marker fica, sucesso não
+    class CaiDepoisDoDelta(_FakeClient):
+        async def chat(self, sid, prompt, items=None, timeout=None,
+                       idle_timeout=None, _retries=2):
+            yield _ev("delta.text_append", {"text": marker})
+            raise MuseError("chat: falhou apos reconexoes")
+    rec = asyncio.run(probe.run_scenario(CaiDepoisDoDelta(), "txt", marker,
+                                         10, 5))
+    assert rec["marker_found"] is True
+    assert rec["classification"] == "NETWORK"
+
+
+def test_json_out_hardlink_do_cookie_nao_altera_bytes(
+        tmp_path, monkeypatch):
+    def explode(cookies):
+        raise AssertionError("client nao deveria ser criado")
+    monkeypatch.setattr(probe, "MuseClient", explode)
+    cookie = tmp_path / "cookies.txt"
+    original = b"sessao=valor-original\n"
+    cookie.write_bytes(original)
+
+    hardlink = tmp_path / "saida-hardlink.jsonl"
+    try:
+        os.link(cookie, hardlink)
+    except (OSError, NotImplementedError):
+        pytest.skip("sem suporte a hardlink neste FS (FAT/rede)")
+    assert asyncio.run(probe.main_async(_args(
+        cookies=str(cookie), json_out=str(hardlink)))) == 2
+    assert cookie.read_bytes() == original
+    assert hardlink.read_bytes() == original
+
+
+def test_json_out_symlink_do_cookie_nao_altera_bytes(tmp_path, monkeypatch):
+    def explode(cookies):
+        raise AssertionError("client nao deveria ser criado")
+    monkeypatch.setattr(probe, "MuseClient", explode)
+    cookie = tmp_path / "cookies.txt"
+    original = b"sessao=valor-original\n"
+    cookie.write_bytes(original)
+    symlink = tmp_path / "saida-symlink.jsonl"
+    try:
+        os.symlink(cookie, symlink)
+    except (OSError, NotImplementedError):
+        pytest.skip("sem permissao para symlink neste ambiente")
+    assert asyncio.run(probe.main_async(_args(
+        cookies=str(cookie), json_out=str(symlink)))) == 2
+    assert cookie.read_bytes() == original
+
+
+@pytest.mark.parametrize("overrides", [
+    {"timeout": math.nan}, {"timeout": math.inf}, {"timeout": -math.inf},
+    {"timeout": 0}, {"timeout": -1}, {"timeout": 601},
+    {"idle_timeout": math.nan}, {"idle_timeout": math.inf},
+    {"idle_timeout": 0}, {"idle_timeout": -0.5}, {"idle_timeout": 10**9},
+    {"repeat": 0}, {"repeat": -1}, {"repeat": 6}, {"repeat": 2.5},
+    {"repeat": math.nan}, {"only": "bogus"}, {"only": ""}, {"only": None},
+])
+def test_args_invalidos_rejeitados_sem_chamar_client(overrides, monkeypatch,
+                                                      capsys):
+    def explode(cookies):
+        raise AssertionError("client nao deveria ser criado")
+    monkeypatch.setattr(probe, "MuseClient", explode)
+    assert asyncio.run(probe.main_async(_args(**overrides))) == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "Traceback" not in output.err
+    output.err.encode("ascii")  # erro claro e ASCII
+
+
+@pytest.mark.parametrize("argv", [
+    ["probe", "--timeout", "nan"], ["probe", "--timeout", "inf"],
+    ["probe", "--idle-timeout", "0"], ["probe", "--timeout", "-1"],
+    ["probe", "--repeat", "0"], ["probe", "--repeat", "6"],
+    ["probe", "--repeat", "-2"],
+])
+def test_cli_args_invalidos_exit_sem_traceback(argv, monkeypatch, capsys):
+    async def explode(args):
+        raise AssertionError("main_async nao deveria rodar")
+    monkeypatch.setattr(probe, "main_async", explode)
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    assert exc.value.code != 0
+    output = capsys.readouterr()
+    assert "Traceback" not in output.out + output.err
+    (output.out + output.err).encode("ascii")
+
+
+def test_falha_no_fechamento_do_client_saida_limpa(monkeypatch, capsys):
+    class Fake(_FakeClient):
+        def __init__(self, cookies):
+            super().__init__([
+                _ev("delta.message_done", {"status": "completed"})])
+
+        async def close(self):
+            print("cookie=segredo-fechamento")
+            raise RuntimeError("auth_token=segredo-fechamento")
+    monkeypatch.setattr(probe, "MuseClient", Fake)
+    assert asyncio.run(probe.main_async(_args())) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["classification"] == "ACCEPTED_IGNORED"
+    assert "segredo" not in output.out + output.err
+    assert "Traceback" not in output.out + output.err
+    assert "RuntimeError" in output.err  # só o tipo, sem mensagem bruta
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
+def test_http_transitorio_status_separado_sem_concluir_suporte(status):
+    marker = probe.new_marker()
+    erro = MuseError(f"chat.stream: {status}", status=status,
+                     kind="chat_stream")
+    cls, extras = probe.classify(erro, [], "", None, marker)
+    assert cls == "INCONCLUSIVE_HTTP"
+    assert extras == {"http_status": status}
+    client = _FakeClient(error=erro)
+    rec = asyncio.run(probe.run_scenario(client, "txt", marker, 10, 5))
+    assert rec["classification"] == "INCONCLUSIVE_HTTP"
+    assert rec["http_status"] == status  # status observado, campo próprio
+    assert rec["marker_found"] is False
+    # 4xx de item continua sendo rejeição, não transitório
+    assert probe.classify(MuseError("x", status=400, kind="chat_stream"),
+                          [], "", None, marker)[0] == "REJECTED_HTTP"
+
+
+def test_args_fronteira_valida_passa():
+    assert probe._erro_de_args(_args(
+        timeout=600, idle_timeout=600, repeat=5, only="all")) is None
+    for only in probe._SCENARIOS:
+        assert probe._erro_de_args(_args(only=only)) is None
+
+
+def test_malformed_500_rejeicao_esperada_nao_aborta(monkeypatch, capsys):
+    marker = probe.new_marker()
+    erro500 = MuseError("chat.stream: 500", status=500, kind="chat_stream")
+    # classify ciente do cenário: 5xx só é rejeição esperada no malformed;
+    # 429 continua inconclusivo até nele
+    assert probe.classify(erro500, [], "", None, marker,
+                          scenario="malformed") == (
+        "REJECTED_HTTP", {"http_status": 500})
+    assert probe.classify(erro500, [], "", None, marker,
+                          scenario="txt")[0] == "INCONCLUSIVE_HTTP"
+    assert probe.classify(
+        MuseError("x", status=429, kind="chat_stream"), [], "", None,
+        marker, scenario="malformed")[0] == "INCONCLUSIVE_HTTP"
+
+    class Fake(_FakeClient):
+        def __init__(self, cookies):
+            super().__init__()
+
+        async def chat(self, sid, prompt, items=None, timeout=None,
+                       idle_timeout=None, _retries=2):
+            self.chats.append({"items": items})
+            if items[0]["filename"] == "probe_bad.pdf":
+                raise MuseError("chat.stream: 500", status=500,
+                                kind="chat_stream")
+            yield _ev("delta.message_done", {"status": "completed"})
+
+        async def close(self):
+            pass
+    monkeypatch.setattr(probe, "MuseClient", Fake)
+    assert asyncio.run(probe.main_async(_args(only="all"))) == 0
+    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["scenario"] for r in recs] == list(probe._SCENARIOS)
+    by_name = {r["scenario"]: r for r in recs}
+    assert by_name["malformed"]["classification"] == "REJECTED_HTTP"
+    assert by_name["malformed"]["http_status"] == 500
+    # cenários seguintes ao malformed rodaram
+    assert by_name["image"]["classification"] == "ACCEPTED_IGNORED"
+    assert by_name["file_ref"]["classification"] == "NOT_TESTED"
+
+
+def test_500_fora_do_malformed_inconclusivo_e_aborta(monkeypatch, capsys):
+    class Fake(_FakeClient):
+        def __init__(self, cookies):
+            super().__init__(error=MuseError(
+                "chat.stream: 500", status=500, kind="chat_stream"))
+
+        async def close(self):
+            pass
+    monkeypatch.setattr(probe, "MuseClient", Fake)
+    assert asyncio.run(probe.main_async(_args(only="all"))) == 2
+    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(recs) == 1  # abortou no primeiro cenário (txt)
+    assert recs[0]["scenario"] == "txt"
+    assert recs[0]["classification"] == "INCONCLUSIVE_HTTP"
+    assert recs[0]["http_status"] == 500
+
+
+def test_falha_no_close_do_json_out_exit_2(tmp_path, monkeypatch, capsys):
+    import builtins
+    real_open = builtins.open
+    out_path = tmp_path / "saida.jsonl"
+
+    class HostileClose:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def write(self, data):
+            return self._fh.write(data)
+
+        def flush(self):
+            return self._fh.flush()
+
+        def close(self):
+            self._fh.close()
+            raise OSError("close hostil segredo")
+
+    def fake_open(path, *a, **kw):
+        fh = real_open(path, *a, **kw)
+        return HostileClose(fh) if str(path) == str(out_path) else fh
+
+    class Fake(_FakeClient):
+        def __init__(self, cookies):
+            super().__init__([
+                _ev("delta.message_done", {"status": "completed"})])
+
+        async def close(self):
+            pass
+    monkeypatch.setattr(probe, "MuseClient", Fake)
+    monkeypatch.setattr(builtins, "open", fake_open)
+    assert asyncio.run(probe.main_async(
+        _args(json_out=str(out_path)))) == 2
+    output = capsys.readouterr()
+    assert json.loads(output.out)["classification"] == "ACCEPTED_IGNORED"
+    assert "OSError" in output.err
+    assert "segredo" not in output.out + output.err
+    assert "Traceback" not in output.err

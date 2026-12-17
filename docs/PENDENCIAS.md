@@ -37,14 +37,14 @@ READMEs e testes versionados no commit de referência.
 | TXT inline | `ACCEPTED_INGESTED` | Marcador recuperado do arquivo |
 | PDF válido de uma página | `ACCEPTED_INGESTED` | Marcador recuperado do arquivo |
 | ZIP direto pelo client de diagnóstico | `ACCEPTED_INGESTED` | Leitura pelo backend; **ZIP continua fora da allowlist do gateway** |
-| Base64 malformado | `REJECTED_HTTP`, status 500 | Recusa daquela requisição; não comprova a causa exata nem validação completa do backend |
+| Base64 malformado | `REJECTED_HTTP`, status 500 | Rejeição esperada do cenário `malformed` (controle negativo): 5xx ali é classificado `REJECTED_HTTP`, não `INCONCLUSIVE_HTTP`, e não aborta os cenários seguintes; não comprova a causa exata nem validação completa do backend |
 | PNG 1×1 | `ACCEPTED_IGNORED` | Turno concluído; imagem sem marcador não comprova interpretação visual |
 | `file_ref` | `NOT_TESTED` | Não existe fluxo de upload implementado para produzir referência válida |
 
 Artefatos locais da execução:
 
 - `%LOCALAPPDATA%\Temp\opencode\probe74-results-20261217.json` — registros JSONL.
-- `%LOCALAPPDATA%\Temp\opencode\e2e74.py` — script do smoke E2E, ainda não versionado.
+- Smoke E2E versionado em `scripts/e2e_smoke.py` (o `e2e74.py` local foi a origem).
 
 ## 2. P1 — correções e regressões prioritárias
 
@@ -181,8 +181,10 @@ sem permissão no Windows.
 - [x] Responses: equivalente com `function_call_output`, incluindo
   `previous_response_id` e histórico completo.
   (`test_openai_responses_tool_call_round_trip`)
-- [ ] Após a continuação, nova fala textual não reenvia anexo antigo.
-- [ ] Nova fala com anexo após tool result abre rodada nova e entrega o anexo.
+- [x] Após a continuação, nova fala textual não reenvia anexo antigo.
+  (`test_openai_text_turn_after_continuation_skips_old_attachment`)
+- [x] Nova fala com anexo após tool result abre rodada nova e entrega o anexo.
+  (`test_openai_new_attachment_after_tool_result_opens_new_round`)
 
 **Base:** o round trip com anexo já existe para Anthropic em
 `tests/test_sdk_contract.py::test_anthropic_attachment_then_tool_result_continues_clean`.
@@ -191,11 +193,17 @@ específico, não ausência total de cobertura desses protocolos.
 
 ### TEST-02 — tornar o E2E de rejeição de anexo conclusivo
 
-- [ ] Versionar um smoke E2E opt-in reutilizável.
-- [ ] Demonstrar que bytes inválidos não chegam aos `items` enviados ao backend,
+- [x] Versionar um smoke E2E opt-in reutilizável.
+  (`scripts/e2e_smoke.py`: opt-in via `MUSE_E2E_SMOKE=1`/`--run`, base/key por
+  env, JSON linha a linha, erros ASCII; default sai 0 sem rede)
+- [x] Demonstrar que bytes inválidos não chegam aos `items` enviados ao backend,
   usando instrumentação controlada ou integração com client fake.
-- [ ] Conferir placeholder/status de indisponibilidade e preservação do texto
+  (`tests/test_e2e_smoke.py`: app real via ASGI + resolver instrumentado —
+  anexo malformed barrado por magic bytes, `items` vazio)
+- [x] Conferir placeholder/status de indisponibilidade e preservação do texto
   do usuário, sem depender da frase escolhida pelo modelo.
+  (assert estrutural: `[file unavailable: invalid.pdf]` no prompt, texto do
+  usuário preservado)
 
 **Limite da evidência atual:** o E2E real do arquivo inválido verificou
 HTTP 200 e resposta não vazia. Isso comprova continuidade do request,
@@ -215,23 +223,29 @@ comprovada. Não ampliar a allowlist só porque um formato passou direto no back
 
 ### TEST-04 — ampliar regressões do probe
 
-- [ ] Queda depois de texto parcial: preservar `marker_found`, mas não
+- [x] Queda depois de texto parcial: preservar `marker_found`, mas não
   classificar turno incompleto como sucesso.
-- [ ] `--json-out` apontando para hardlink/symlink do cookie: nenhum byte alterado.
-- [ ] Argumentos `NaN`, infinito, zero, negativos e repetição fora do intervalo.
-- [ ] Falha no fechamento do client: saída sem traceback, tokens ou texto bruto.
-- [ ] Erros HTTP transitórios, como 429/5xx: manter separado o status observado
+  (novo status `INCONCLUSIVE_PARTIAL`; fechamento limpo sem `message_done`)
+- [x] `--json-out` apontando para hardlink/symlink do cookie: nenhum byte alterado.
+  (hardlink via `os.link` executado; symlink skip sem privilégio; proteção já
+  existia por realpath/samefile + abertura exclusiva — testes travam a regressão)
+- [x] Argumentos `NaN`, infinito, zero, negativos e repetição fora do intervalo.
+  (`_erro_de_args` valida também `main_async`, retorno 2, erro ASCII)
+- [x] Falha no fechamento do client: saída sem traceback, tokens ou texto bruto.
+  (close/json-out no `finally` com catch; só o tipo da exceção no stderr)
+- [x] Erros HTTP transitórios, como 429/5xx: manter separado o status observado
   da conclusão sobre suporte ao formato.
+  (novo status `INCONCLUSIVE_HTTP`; 400 segue `REJECTED_HTTP`; `http_status`
+  é campo próprio do registro)
 
 **Já coberto:** malformed enviado de verdade, erro/setup/auth/timeout,
 precedência de erros, PDF/xref, output sem segredo, arquivo existente preservado,
 `file_ref` offline e `_retries=0` com client real mockado.
 
-**Melhoria opcional:** registrar tentativas/reconexões e emissão anterior à
-falha. O relatório já preserva `marker_found` separadamente; portanto,
-marcador encontrado seguido de erro não exige chamar o turno de sucesso.
-Uma categoria `INCONCLUSIVE_PARTIAL` pode facilitar a leitura dessa evidência,
-mas depende de decisão de contrato, não é um bug de classificação demonstrado.
+**Feito:** `INCONCLUSIVE_PARTIAL` já está implementado (queda após emissão
+sem `message_done`, com `marker_found` preservado e sem promover o turno a
+sucesso). **Melhoria opcional restante:** registrar tentativas/reconexões e
+emissão anterior à falha.
 
 ## 4. Dependências e funcionalidades ainda não implementadas
 
