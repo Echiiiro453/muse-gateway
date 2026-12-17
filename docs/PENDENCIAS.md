@@ -1,0 +1,323 @@
+# Pendências de correção e validação
+
+**Referência:** `35facba` — commit 74, 17/12/2026.
+
+Conferido no código atual e cruzado com auditoria somente leitura do muse.
+
+Este documento consolida o que ainda falta depois do FILE-INLINE-77 e
+CONTINUE-TURN-78/PROBE-78. As prioridades abaixo são uma ordem de trabalho,
+não uma classificação de vulnerabilidades. Itens identificados por leitura
+estática precisam de reprodução em teste antes de alterar o comportamento.
+
+## 1. Base já concluída
+
+Os resultados abaixo são os registrados no fechamento do commit 74;
+não representam uma nova execução feita para escrever este documento.
+
+| Verificação | Resultado |
+|---|---|
+| Suíte Python 3.12 | **497 passed, 1 skipped** |
+| Suíte Python 3.11 | **482 passed, 16 skipped** |
+| CI Run 74 | **Success** |
+| Deploy e `/healthz` autenticado | **HTTP 200** |
+| PDF pela API do gateway | **HTTP 200 e marcador recuperado** |
+| Anexo inválido pela API | **HTTP 200 e resposta não vazia**; ver lacuna E2E abaixo |
+| `POST /fs/upload` autenticado | **404**, conforme contrato atual |
+| `/metrics` | **HTTP 200** |
+| Revisão final muse | **Aprovada, sem bloqueadores** |
+| Revisão final gemini | **Não realizada: AGX auth 1061** |
+
+Evidência: [CI Run 74](https://github.com/Echiiiro453/muse-gateway/actions/runs/50099631504),
+READMEs e testes versionados no commit de referência.
+
+### Probe real do backend
+
+| Cenário | Resultado | O que comprova |
+|---|---|---|
+| TXT inline | `ACCEPTED_INGESTED` | Marcador recuperado do arquivo |
+| PDF válido de uma página | `ACCEPTED_INGESTED` | Marcador recuperado do arquivo |
+| ZIP direto pelo client de diagnóstico | `ACCEPTED_INGESTED` | Leitura pelo backend; **ZIP continua fora da allowlist do gateway** |
+| Base64 malformado | `REJECTED_HTTP`, status 500 | Recusa daquela requisição; não comprova a causa exata nem validação completa do backend |
+| PNG 1×1 | `ACCEPTED_IGNORED` | Turno concluído; imagem sem marcador não comprova interpretação visual |
+| `file_ref` | `NOT_TESTED` | Não existe fluxo de upload implementado para produzir referência válida |
+
+Artefatos locais da execução:
+
+- `%LOCALAPPDATA%\Temp\opencode\probe74-results-20261217.json` — registros JSONL.
+- `%LOCALAPPDATA%\Temp\opencode\e2e74.py` — script do smoke E2E, ainda não versionado.
+
+## 2. P1 — correções e regressões prioritárias
+
+### COOKIE-01 — validar cookies antes de gravar
+
+- [x] Introduzir validação compartilhada de nome, valor e tipo antes de
+  qualquer alteração em disco ou atualização do estado usado pelo keepalive.
+  (`_motivo_cookie_invalido` / `_filtrar_cookies_validos`, com `_nome_seguro`
+  protegendo o log de `repr` hostil)
+- [x] Rejeitar separadores de linha/campo e controles incompatíveis com
+  Netscape/HTTP, preservando valores válidos, inclusive vazios quando permitidos.
+- [x] Cobrir cookies existentes e cookies novos, garantindo arquivo
+  byte-idêntico em caso de entrada inválida.
+- [x] Aplicar a validação também ao jar HTTP real: Set-Cookie inválido/expirado
+  mergeado pelo `requests` durante o GET é purgado de todas as variantes
+  domínio/path (`_purgar_do_jar`, expiração detectada no header cru via
+  `_parse_set_cookies`).
+
+**Base:** `muse/client.py`, `write_cookies_atomic` e `renew_session_cookies`.
+Hoje o writer interpola valores sem validar; `\n` pode introduzir linha e
+`\t` pode quebrar os sete campos. É um problema pré-existente, não introduzido
+pelo commit 74. O parser HTTP do backend limita os gatilhos normais:
+não tratar a hipótese como exploração remota já demonstrada.
+
+**Testes:** estender `tests/test_keepalive.py` com `\r`, `\n`, `\t`, NUL,
+nome inválido, tipos não string e preservação do arquivo após rejeição.
+
+### COOKIE-02 — proteger a escrita temporária e a substituição
+
+- [x] Criar temporário exclusivo no mesmo diretório, sem seguir arquivo
+  previamente criado no caminho. (`path.pid.thread.uuid.tmp` + `O_CREAT|O_EXCL`)
+- [x] Definir/preservar permissões restritas no POSIX (`0o600` no `os.open`).
+- [x] Verificar o comportamento de ACL no Windows e estabelecer contrato explícito.
+  (Windows herda a ACL do diretório — documentado na seção LIMITACOES)
+- [x] Manter `fsync`, substituição atômica e limpeza em falha (cleanup em
+  `finally` só do tmp criado por esta chamada).
+- [ ] Reproduzir atualização concorrente antes de escolher lock ou outro
+  mecanismo contra perda de updates.
+  **Deferido:** single-process; last-writer-wins registrado em LIMITACOES.
+
+**Base:** `muse/client.py::write_cookies_atomic`: usa `open(tmp, "w")`
+e `os.replace`; atomicidade da substituição não garante permissões nem
+serialização do ciclo leitura–merge–escrita.
+
+**Aceite:** modo/ACL conforme contrato, arquivo original intacto em falha,
+temporário removido e teste determinístico de duas atualizações concorrentes.
+O caso concorrente é investigação preventiva; perda em produção não foi medida.
+
+### COOKIE-03 — domínio, duplicatas e formato Netscape
+
+- [x] Definir escopo por domínio/path/origem para carga e rotação.
+  (`_dominio_corresponde` com domain-match RFC 6265; campo vazio = host-only;
+  IP só igualdade exata; `_dominio_seguro` rejeita injeção de campo)
+- [x] Reproduzir nomes iguais em domínios distintos e impedir que a rotação
+  de uma origem sobrescreva linhas de outra.
+- [x] Corrigir/travar o tratamento de `#HttpOnly_`: o loader atual pula
+  todas as linhas iniciadas em `#`, enquanto o writer reconhece esse prefixo.
+  (parseado no load e preservado na regravação, idempotente)
+
+**Base:** `muse/client.py::load_cookies` retorna um dicionário apenas por nome;
+`write_cookies_atomic` também seleciona linhas apenas pelo nome.
+
+**Testes:** nomes iguais em `muse.ai` e outro domínio, paths diferentes,
+export com `#HttpOnly_`, comentários normais e domínio com sufixo enganoso.
+Escolher uma política explícita para ambiguidades antes da implementação.
+
+### COOKIE-04 — remover do jar os cookies removidos do arquivo
+
+- [x] Reproduzir hot-reload em que o arquivo novo omite um cookie antigo.
+- [x] Sincronizar o jar HTTP com a fonte em disco sem manter entradas removidas.
+  (`_ensure_http` troca a referência do jar de uma vez com `_jar_canonico`
+  (domínio/path reais, sem variante `''`); `renew_session_cookies` sincroniza
+  remoção — inclusive valor vazio e rotacionado sumido — no arquivo)
+
+**Base:** `muse/client.py::_ensure_http` troca `self._cookies`, mas usa
+`self._http.cookies.update(...)`, que não remove chaves antigas.
+
+**Aceite:** após mudança de mtime, uma requisição não envia o cookie removido;
+cookies válidos remanescentes continuam disponíveis.
+
+### RETRY-01 — queda de transporte após emissão parcial
+
+- [x] Adicionar teste com texto já emitido seguido de reset `disconnected`.
+- [x] Medir número de POSTs, duplicação de texto e possível repetição do turno.
+- [x] Definir política para esse estado: recuperar o turno ou encerrar como
+  resultado incompleto, evitando reenvio cego após efeitos observáveis.
+  **Implementado:** turno que já emitiu saída nunca é reenviado — no ramo
+  reset/disconnected, `if emitted: outcome = "done"; break` (fecha com o
+  parcial, sem `_cancel_chat`, mesmo rationale do media tail). Sem emissão,
+  reconecta e reenvia como antes.
+- [x] Cobrir também falha antes de qualquer emissão.
+
+**Feito (RETRY-01):** guard em `muse/client.py::chat` + docstring do
+`_retries` atualizado; testes `test_chat_reset_disconnected_apos_texto_nao_reenvia_turno`,
+`test_chat_reset_disconnected_sem_emissao_reenvia_turno` e
+`test_chat_reset_disconnected_apos_texto_com_retries_zero_nao_reenvia` em
+`tests/test_pool_prewarm.py`.
+
+**Base:** `muse/client.py::chat`, ramo de reset/reconexão.
+`_retries=0` bloqueia retry de rejeição HTTP, **não** todos os retries de
+transporte. O probe já documenta isso e tem deadline total externo.
+
+**Cobertura atual:** `tests/test_pool_prewarm.py` já testa ausência de reenvio
+durante grace de invoke e media tail; falta travar o caso de texto parcial
+comum. `tests/test_probe_attachment_acceptance.py` já comprova envio HTTP
+único com `_retries=0`.
+
+### CI-01 — garantir execução dos contratos SDK
+
+- [x] Criar job ou ambiente de teste que instale OpenAI SDK, Anthropic SDK
+  e transporte HTTP compatível, com versões definidas.
+- [x] Garantir que os contratos SDK não sejam silenciosamente pulados nesse job.
+- [x] Publicar motivos de skips com `pytest -ra`/`-rs`.
+
+**Feito (CI-01):** job `sdk-contract` no `.github/workflows/ci.yml`
+(ubuntu + py3.13, instala `openai anthropic`, roda `tests/test_sdk_contract.py`
+com `-ra`); job principal `test` também usa `-ra` pra expor skips.
+
+**Base:** `.github/workflows/ci.yml` instala `requirements.txt` e `pytest`.
+Os SDKs não constam desse arquivo; `tests/test_sdk_contract.py` usa
+`importorskip`. CI verde sozinho não garante execução dos contratos SDK.
+
+**Aceite:** logs comprovam os testes de round trip rodando em ao menos um
+ambiente dedicado. Manter skips de plataforma justificados, como symlink
+sem permissão no Windows.
+
+## 3. P2 — ampliar testes e evidência
+
+### TEST-01 — round trip com anexos nos três protocolos
+
+- [x] OpenAI Chat Completions: anexo → tool call → resultado textual →
+  continuação na mesma sessão, sem novo `chat` e sem segunda resolução de anexos.
+  (`test_openai_attachment_then_tool_result_continues_clean`)
+- [x] Responses: equivalente com `function_call_output`, incluindo
+  `previous_response_id` e histórico completo.
+  (`test_openai_responses_tool_call_round_trip`)
+- [ ] Após a continuação, nova fala textual não reenvia anexo antigo.
+- [ ] Nova fala com anexo após tool result abre rodada nova e entrega o anexo.
+
+**Base:** o round trip com anexo já existe para Anthropic em
+`tests/test_sdk_contract.py::test_anthropic_attachment_then_tool_result_continues_clean`.
+Há testes de bridge/seleção e de Responses; a pendência é o cenário integrado
+específico, não ausência total de cobertura desses protocolos.
+
+### TEST-02 — tornar o E2E de rejeição de anexo conclusivo
+
+- [ ] Versionar um smoke E2E opt-in reutilizável.
+- [ ] Demonstrar que bytes inválidos não chegam aos `items` enviados ao backend,
+  usando instrumentação controlada ou integração com client fake.
+- [ ] Conferir placeholder/status de indisponibilidade e preservação do texto
+  do usuário, sem depender da frase escolhida pelo modelo.
+
+**Limite da evidência atual:** o E2E real do arquivo inválido verificou
+HTTP 200 e resposta não vazia. Isso comprova continuidade do request,
+não comprova sozinho que o backend deixou de receber o arquivo.
+Validação por magic bytes já possui testes locais em `tests/test_file_inline.py`.
+
+### TEST-03 — leitura real dos demais formatos
+
+- [ ] Fixtures válidas de DOCX/XLSX/PPTX com marcador somente no conteúdo.
+- [ ] Amostras MD/CSV/JSON e demais formatos relevantes da allowlist.
+- [ ] Imagem com conteúdo visual verificável, além do controle PNG 1×1.
+- [ ] Repetir casos inconclusivos com marcadores novos e registrar amostra,
+  formato e resultado; sem inferir suporte universal a partir de um arquivo.
+
+**Aceite:** matriz separando validação local, aceitação do request e leitura
+comprovada. Não ampliar a allowlist só porque um formato passou direto no backend.
+
+### TEST-04 — ampliar regressões do probe
+
+- [ ] Queda depois de texto parcial: preservar `marker_found`, mas não
+  classificar turno incompleto como sucesso.
+- [ ] `--json-out` apontando para hardlink/symlink do cookie: nenhum byte alterado.
+- [ ] Argumentos `NaN`, infinito, zero, negativos e repetição fora do intervalo.
+- [ ] Falha no fechamento do client: saída sem traceback, tokens ou texto bruto.
+- [ ] Erros HTTP transitórios, como 429/5xx: manter separado o status observado
+  da conclusão sobre suporte ao formato.
+
+**Já coberto:** malformed enviado de verdade, erro/setup/auth/timeout,
+precedência de erros, PDF/xref, output sem segredo, arquivo existente preservado,
+`file_ref` offline e `_retries=0` com client real mockado.
+
+**Melhoria opcional:** registrar tentativas/reconexões e emissão anterior à
+falha. O relatório já preserva `marker_found` separadamente; portanto,
+marcador encontrado seguido de erro não exige chamar o turno de sucesso.
+Uma categoria `INCONCLUSIVE_PARTIAL` pode facilitar a leitura dessa evidência,
+mas depende de decisão de contrato, não é um bug de classificação demonstrado.
+
+## 4. Dependências e funcionalidades ainda não implementadas
+
+### UPLOAD-01 — investigar upload e `file_ref`
+
+- [ ] Obter o contrato real de upload usando arquivo sintético da própria conta.
+- [ ] Identificar namespace da referência, vínculo com conta/VM/sessão,
+  expiração, limites, autorização e comportamento após reconexão.
+- [ ] Implementar o client somente após conhecer esse contrato.
+- [ ] Rodar probe com referência autêntica ao arquivo enviado e marcador oculto.
+- [ ] Decidir separadamente se o gateway deve oferecer endpoint público.
+
+**Estado atual correto:** `/fs/upload` não existe; `file_ref` não é resolvido;
+`file_id` de outro provedor também não é resolvido.
+Isso está documentado e não é regressão a corrigir com uma rota fictícia.
+Não sondar caminhos arbitrários da VM como substituto de um upload real.
+
+### COOKIE-JSON — eventual retomada do PR #4
+
+O PR #4 foi fechado **sem merge**. Suporte a JSON de browser não está instalado.
+Se a funcionalidade voltar ao escopo:
+
+- [ ] Validar leitura e escrita com as mesmas regras.
+- [ ] Resolver domínio/path/nomes duplicados e preservar metadados adequados.
+- [ ] Cobrir export malformado, formato wrapped/unwrapped, BOM e extensões.
+- [ ] Ajustar ignores para nomes/extensões aceitos.
+- [ ] Aplicar COOKIE-01/02/03 antes de expandir o writer.
+- [ ] Executar CI e revisão independente da nova versão.
+
+Os bugs exclusivos do código daquele PR não devem ser apresentados como bugs
+do `main`. Os itens COOKIE-01 a COOKIE-04 acima foram conferidos no código atual.
+
+### REVIEW-01 — recuperar revisão gemini
+
+- [ ] Renovar autenticação do AGX com `agx login`.
+- [ ] Confirmar uma chamada efetiva do agente; aceitar a tarefa não comprova login.
+- [ ] Reexecutar revisão de compatibilidade nos arquivos atuais.
+
+Muse aprovou a versão final. Não há aprovação gemini do commit 74:
+as tentativas terminaram com erro de autenticação 1061.
+
+### LIMITACOES — trade-offs aceitos no commit 75 (não são bugs novos)
+
+Registradas pelo review muse do conjunto RETRY-01 + COOKIE-01..04.
+Deliberadamente NÃO corrigidas neste ciclo; revisitare apenas se algum
+gatilho real aparecer em produção:
+
+- **Reenvio sem emissão duplica turno no backend.** Reset/ConnectionClosed
+  no `_send` sem emissão reenvia o POST; o backend pode já ter recebido
+  frames parciais, então `emitted` não é predicado de exactly-once.
+  At-least-once é inerente a reconnect de transporte; o guard RETRY-01
+  protege apenas o que já foi observado pelo consumidor.
+- **Parcial fechado como `done` vira conclusão silenciosa.** Consumidor
+  não pendura (o gateway sintetiza finish/`[DONE]`), mas truncamento é
+  tratado como resposta completa e a geração órfã pode continuar no
+  backend por um tempo. Mesmo trade-off já aceito em grace/media tail.
+- **`write_cookies_atomic` não tem lock cross-process.** Dois escritores
+  concorrentes fazem last-writer-wins; remoção pode ser ressuscitada por
+  escritor com snapshot stale. O gateway roda single-process; risco real
+  só se o operador editar o arquivo durante um renew.
+- **Windows ignora `0o600`.** O `os.replace` troca a ACL do arquivo pela
+  herdada do diretório; diretório com ACL frouxa pode alargar acesso ao
+  segredo. Manter o diretório de cookies com ACL restrita.
+
+## 5. Ordem sugerida e verificação
+
+1. RETRY-01, começando pela reprodução de reset após emissão parcial.
+2. COOKIE-01 a COOKIE-04 e CI-01, com regressões determinísticas.
+3. TEST-01 a TEST-04.
+4. UPLOAD-01 e COOKIE-JSON, se essas funcionalidades forem priorizadas.
+
+Na raiz do repositório, usando o ambiente de teste adequado:
+
+```powershell
+python -m pytest tests/test_keepalive.py tests/test_pool_prewarm.py -q -ra
+python -m pytest tests/test_file_inline.py tests/test_probe_attachment_acceptance.py tests/test_sdk_contract.py tests/test_responses_bridge.py -q -ra
+python -m pytest tests/ -q -ra
+```
+
+Probe manual, fora da suíte offline:
+
+```powershell
+python scripts/probe_attachment_acceptance.py --only txt
+python scripts/probe_attachment_acceptance.py --only pdf --json-out probe-pdf-novo.json
+```
+
+O probe cria sessões reais; o arquivo de saída precisa ser novo. Para cada
+item fechado, registrar commit, teste de regressão, ambientes executados e
+evidência observável. Atualizar os totais da suíte após mudanças.

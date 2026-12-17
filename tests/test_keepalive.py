@@ -5,9 +5,13 @@ Tudo com mocks — nenhuma rede real.
 """
 
 import asyncio
+import http.client
+import io
 import json
+import os
 import sys
 import time
+import types
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -16,7 +20,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import server  # noqa: E402
-from muse.client import MuseClient, MuseError, load_cookies  # noqa: E402
+from muse import client as client_mod  # noqa: E402
+from muse.client import (  # noqa: E402
+    MuseClient, MuseError, load_cookies, write_cookies_atomic)
 from muse.transport import Response  # noqa: E402
 from server import ConnPool, PoolBusyError, PoolEntry  # noqa: E402
 
@@ -76,6 +82,34 @@ def write_cookie_file(path):
         ".muse.ai\tTRUE\t/\tTRUE\t0\tsess\tOLD\n"
         ".muse.ai\tTRUE\t/\tTRUE\t0\tother\tKEEP\n",
         encoding="utf-8")
+
+
+def montar_transporte(client, set_cookies):
+    """Mock SO do transporte: sessao/jar requests de verdade, adapter
+    devolve Set-Cookie crus — o merge no jar e o do requests real
+    (extract_cookies_to_jar), sem rede."""
+    from requests.adapters import HTTPAdapter
+    from urllib3.response import HTTPResponse
+
+    class Adapter(HTTPAdapter):
+        def send(self, request, **kwargs):
+            raw = HTTPResponse(
+                body=io.BytesIO(b"{}"),
+                headers={"Content-Type": "application/json"},
+                status=200, preload_content=False,
+                request_method="GET", request_url=request.url)
+            for cookie in set_cookies:
+                raw.headers.add("Set-Cookie", cookie)
+            cabecalho = "".join(
+                f"Set-Cookie: {c}\r\n" for c in set_cookies)
+            cabecalho += "Content-Type: application/json\r\n\r\n"
+            raw._original_response = types.SimpleNamespace(
+                msg=http.client.parse_headers(
+                    io.BytesIO(cabecalho.encode())),
+                isclosed=lambda: False)
+            return self.build_response(request, raw)
+
+    client._http.mount("https://", Adapter())
 
 
 # ---------- A. keepalive de cookies ----------
@@ -450,3 +484,291 @@ def test_sse_keepalive_durante_tail_de_media(monkeypatch):
     # ping ANTES do 1o output (thinking) E DURANTE o tail mudo
     assert "ping" in kinds[:first_event]
     assert "ping" in kinds[first_event:]
+
+
+# ---------- F. COOKIE-01..04 ----------
+
+@pytest.mark.parametrize("updates", [
+    {"sess": "NEW\tX"}, {"sess": "NEW\rX"}, {"sess": "NEW\nX"},
+    {"sess": "NEW\x00X"}, {"se\tss": "NEW"}, {"se\nss": "NEW"},
+    {"": "NEW"}, {"se ss": "NEW"}, {"se;ss": "NEW"},
+    {"sess": 123}, {"sess": None}, {123: "NEW"},
+])
+def test_cookie_invalido_rejeitado_arquivo_byte_identico(
+        tmp_path, capsys, updates):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    before = f.read_bytes()
+    assert write_cookies_atomic(str(f), updates) is False
+    assert f.read_bytes() == before
+    assert "[cookies] cookie rejeitado" in capsys.readouterr().out
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_cookie_invalido_pulado_valido_aplicado_no_renew(tmp_path, capsys):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    client = MuseClient(str(f))
+    client._http = FakeHTTP(FakeResp(
+        200, {"sess": "NEW\nINJETADO", "fresh": "X", "tipado": 7}))
+    assert client.renew_session_cookies() == (200, True)
+    cookies = load_cookies(str(f))
+    assert cookies["sess"] == "OLD"  # invalido nao mutou jar/arquivo
+    assert client._cookies["sess"] == "OLD"
+    assert cookies["fresh"] == "X"
+    assert "tipado" not in cookies
+    # jar real: invalido nao ficou, OLD restaurado canonico, sem dup
+    assert client._http.cookies.get_dict() == {
+        "sess": "OLD", "other": "KEEP", "fresh": "X"}
+    assert [(c.name, c.domain, c.path) for c in client._http.cookies
+            if c.name == "sess"] == [("sess", "muse.ai", "/")]
+    assert "INJETADO" not in f.read_text(encoding="utf-8")
+    assert "[cookies] cookie rejeitado" in capsys.readouterr().out
+
+
+def test_write_cookies_idempotente_byte_identico(tmp_path):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    before = f.read_bytes()
+    assert write_cookies_atomic(str(f), {"sess": "OLD"}) is False
+    assert f.read_bytes() == before
+    assert write_cookies_atomic(str(f), {"sess": "NEW"}) is True
+    gravado = f.read_bytes()
+    assert write_cookies_atomic(str(f), {"sess": "NEW"}) is False
+    assert f.read_bytes() == gravado
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_httponly_parseado_e_regravado_com_prefixo(tmp_path):
+    f = tmp_path / "cookies.txt"
+    f.write_text(
+        "# comentario normal\n"
+        "#HttpOnly_.muse.ai\tTRUE\t/\tTRUE\t0\tsess\tOLD\n",
+        encoding="utf-8")
+    assert load_cookies(str(f)) == {"sess": "OLD"}
+    assert write_cookies_atomic(str(f), {"sess": "NEW"}) is True
+    assert f.read_text(encoding="utf-8") == (
+        "# comentario normal\n"
+        "#HttpOnly_.muse.ai\tTRUE\t/\tTRUE\t0\tsess\tNEW\n")
+    assert load_cookies(str(f)) == {"sess": "NEW"}
+
+
+def test_dominio_estranho_nao_sobrescreve_nem_entra_no_jar(tmp_path):
+    f = tmp_path / "cookies.txt"
+    f.write_text(
+        ".outro.com\tTRUE\t/\tTRUE\t0\tsess\tESTRANGEIRO\n"
+        "muse.ai.evil.com\tTRUE\t/\tTRUE\t0\tother\tEVIL\n"
+        ".muse.ai\tTRUE\t/\tTRUE\t0\tsess\tOLD\n"
+        ".outro.com\tTRUE\t/\tTRUE\t0\tso_fora\tFORA\n",
+        encoding="utf-8")
+    assert load_cookies(str(f)) == {"sess": "OLD"}
+    assert write_cookies_atomic(
+        str(f), {"sess": "NEW", "so_fora": "DENTRO"}) is True
+    linhas = f.read_text(encoding="utf-8").splitlines()
+    assert linhas[0].endswith("\tsess\tESTRANGEIRO")  # intocada
+    assert linhas[1].endswith("\tother\tEVIL")
+    assert linhas[2].endswith("\tsess\tNEW")
+    assert linhas[3].endswith("\tso_fora\tFORA")  # intocada
+    assert linhas[4] == ".muse.ai\tTRUE\t/\tTRUE\t0\tso_fora\tDENTRO"
+    assert load_cookies(str(f)) == {"sess": "NEW", "so_fora": "DENTRO"}
+
+
+def test_remocao_no_jar_remove_linha_do_arquivo(tmp_path):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    assert write_cookies_atomic(str(f), {}, removals=["other"]) is True
+    assert load_cookies(str(f)) == {"sess": "OLD"}
+    assert "other" not in f.read_text(encoding="utf-8")
+    gravado = f.read_bytes()
+    assert write_cookies_atomic(str(f), {}, removals=["other"]) is False
+    assert f.read_bytes() == gravado  # remocao idempotente
+
+
+def test_renew_cookie_removido_no_backend_sai_do_arquivo(tmp_path):
+    # Jar requests DE VERDADE + mock so do transporte: a expiracao
+    # Domain=muse.ai nao remove sozinha a entrada canonica (o
+    # cookiejar normaliza p/ .muse.ai) e nao aparece em resp.cookies
+    # — a purga tem que tirar TODAS as variantes dominio/path do jar.
+    from requests.cookies import RequestsCookieJar, create_cookie
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    client = MuseClient(str(f))  # sessao requests real
+    client._ensure_http()
+    assert isinstance(client._http.cookies, RequestsCookieJar)
+    # variantes que o merge de Set-Cookies antigos pode ter deixado
+    client._http.cookies.set_cookie(create_cookie(
+        "sess", "OLD", domain=".muse.ai", path="/api"))
+    client._http.cookies.set_cookie(create_cookie(
+        "sess", "OLD", domain="www.muse.ai", path="/"))
+    client._http.cookies.update({"sess": "OLD"})  # variante ''
+    montar_transporte(client, [
+        "sess=; Domain=muse.ai; Path=/; "
+        "Expires=Thu, 01 Jan 1970 00:00:00 GMT"])
+    assert client.renew_session_cookies() == (200, True)
+    assert "sess" not in client._cookies
+    assert load_cookies(str(f)) == {"other": "KEEP"}
+    assert client._http.cookies.get_dict() == {"other": "KEEP"}
+    assert [c for c in client._http.cookies if c.name == "sess"] == []
+
+
+def test_hot_reload_cookie_removido_sai_do_jar_http(tmp_path):
+    from requests.cookies import RequestsCookieJar
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    client = MuseClient(str(f))  # sessao/jar requests reais
+    client._ensure_http()
+    jar_antes = client._http.cookies
+    assert isinstance(jar_antes, RequestsCookieJar)
+    assert jar_antes.get_dict() == {"sess": "OLD", "other": "KEEP"}
+    # dominio/path reais, nunca a variante '' do update(dict)
+    assert {(c.domain, c.path) for c in jar_antes} == {("muse.ai", "/")}
+    f.write_text(".muse.ai\tTRUE\t/\tTRUE\t0\tsess\tOLD\n",
+                 encoding="utf-8")
+    ns = f.stat().st_mtime_ns + 1_000_000
+    os.utime(f, ns=(ns, ns))
+    client._ensure_http()
+    assert client._cookies == {"sess": "OLD"}
+    assert client._http.cookies.get_dict() == {"sess": "OLD"}
+    assert [c.name for c in client._http.cookies] == ["sess"]
+    # swap atomico: referencia nova, jar antigo intacto p/ quem ja lia
+    assert client._http.cookies is not jar_antes
+    assert jar_antes.get_dict() == {"sess": "OLD", "other": "KEEP"}
+
+
+def test_write_falha_no_replace_limpa_tmp_e_preserva_original(
+        tmp_path, monkeypatch):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    before = f.read_bytes()
+
+    def replace_que_falha(src, dst):
+        raise OSError("falha simulada")
+
+    monkeypatch.setattr(client_mod.os, "replace", replace_que_falha)
+    with pytest.raises(OSError, match="falha simulada"):
+        write_cookies_atomic(str(f), {"sess": "NEW"})
+    assert f.read_bytes() == before
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="ACL do Windows, sem modo POSIX")
+def test_write_cookies_permissao_restrita_posix(tmp_path):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    assert write_cookies_atomic(str(f), {"sess": "NEW"}) is True
+    assert f.stat().st_mode & 0o777 == 0o600
+
+
+def test_valores_legitimos_aceitos(tmp_path):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    valores = {
+        "igual": "a=b=c", "barra": "a/b+c:d",
+        "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.assinatura",
+        "b64": "aGVsbG8rd29ybGQ=", "vazio": "",
+    }
+    assert write_cookies_atomic(str(f), valores) is True
+    cookies = load_cookies(str(f))
+    for name, value in valores.items():
+        assert cookies[name] == value
+    for linha in f.read_text(encoding="utf-8").splitlines():
+        if linha and not linha.startswith("#"):
+            assert len(linha.split("\t")) == 7
+
+
+def test_update_vence_removal_mesmo_nome(tmp_path):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    assert write_cookies_atomic(
+        str(f), {"sess": "NEW"}, removals=["sess", "other"]) is True
+    assert load_cookies(str(f)) == {"sess": "NEW"}
+
+
+def test_domain_match_rfc6265_pai_ip_e_host_only(tmp_path):
+    f = tmp_path / "cookies.txt"
+    f.write_text(
+        ".muse.ai\tTRUE\t/\tTRUE\t0\tpai\tPAI\n"
+        "www.muse.ai\tFALSE\t/\tTRUE\t0\tsub\tSUB\n"
+        "\tFALSE\t/\tTRUE\t0\thostonly\tHOST\n"
+        "evil-muse.ai\tTRUE\t/\tTRUE\t0\tevil\tEVIL\n",
+        encoding="utf-8")
+    # host www: linha do pai (.muse.ai) nao e dropada, sub e host-only
+    assert load_cookies(str(f), "www.muse.ai") == {
+        "pai": "PAI", "sub": "SUB", "hostonly": "HOST"}
+    # host pai: cookie so-do-sub nao desce
+    assert load_cookies(str(f), "muse.ai") == {
+        "pai": "PAI", "hostonly": "HOST"}
+    f.write_text(
+        "127.0.0.1\tFALSE\t/\tFALSE\t0\tip\tIP\n"
+        "0.0.1\tTRUE\t/\tFALSE\t0\tsufixo\tSUFIXO\n",
+        encoding="utf-8")
+    assert load_cookies(str(f), "127.0.0.1") == {"ip": "IP"}
+    # linha nova p/ origem IP: sem ponto inicial invalido
+    assert write_cookies_atomic(
+        str(f), {"novo": "X"}, domain="127.0.0.1") is True
+    assert "127.0.0.1\tTRUE\t/\tTRUE\t0\tnovo\tX" in \
+        f.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("domain", [
+    "muse.ai\tTRUE\t/\tTRUE\t0\tevil\tY", "muse.ai\n.evil.com",
+    "muse .ai", "muse.ai/evil", "", "..muse..ai",
+])
+def test_dominio_invalido_nao_injeta_linha_nova(tmp_path, domain):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    before = f.read_bytes()
+    assert write_cookies_atomic(
+        str(f), {"fresh": "X"}, domain=domain) is False
+    assert f.read_bytes() == before
+    assert "evil" not in f.read_text(encoding="utf-8")
+
+
+def test_nome_hostil_repr_nao_quebra_writer(tmp_path, capsys):
+    class Hostil:
+        def __repr__(self):
+            raise RuntimeError("repr hostil")
+
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    assert write_cookies_atomic(
+        str(f), {Hostil(): "X", "sess": "NEW"},
+        removals=[Hostil()]) is True
+    assert load_cookies(str(f))["sess"] == "NEW"
+    assert "<repr-falhou>" in capsys.readouterr().out
+
+
+def test_renew_rotacionado_vazio_remove_existente(tmp_path):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    client = MuseClient(str(f))
+    client._http = FakeHTTP(FakeResp(200, {"sess": ""}))
+    assert client.renew_session_cookies() == (200, True)
+    assert "sess" not in client._cookies
+    assert load_cookies(str(f)) == {"other": "KEEP"}
+    assert client._http.cookies.get_dict() == {"other": "KEEP"}
+
+
+def test_renew_invalido_mergeado_sai_do_jar_real(tmp_path):
+    # requests ja mergeou o Set-Cookie invalido no jar durante o get();
+    # a purga tira a variante invalida e restaura o OLD canonico.
+    from requests.cookies import create_cookie
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+
+    class HTTPQueMergeia(FakeHTTP):
+        def get(self, url, timeout=None):
+            self.cookies.set_cookie(create_cookie(
+                "sess", "NEW\nINJETADO", domain=".muse.ai",
+                path="/api"))
+            return super().get(url, timeout=timeout)
+
+    client = MuseClient(str(f))
+    client._http = HTTPQueMergeia(FakeResp(
+        200, {"sess": "NEW\nINJETADO", "fresh": "X"}))
+    assert client.renew_session_cookies() == (200, True)
+    assert client._http.cookies.get_dict() == {
+        "sess": "OLD", "other": "KEEP", "fresh": "X"}
+    assert all("INJETADO" not in (c.value or "")
+               for c in client._http.cookies)
+    assert load_cookies(str(f))["sess"] == "OLD"

@@ -177,9 +177,10 @@ async def run_scenario(client: MuseClient, scenario: str, marker: str,
                        timeout: float, idle_timeout: float) -> dict:
     """Uma sessão nova por cenário; _retries=0 pra rejeição HTTP do item
     levantar na hora (retry E do client é pra rede, não pra recusa de
-    item). Reconnects de TRANSPORTE (ConnectionClosed/reset) seguem
-    podendo reenviar até 3 tentativas em qualquer _retries — resiliência
-    de rede, não recusa. O timeout externo limita o cenário inteiro."""
+    item). Reconnects de TRANSPORTE (ConnectionClosed/reset) só reenviam
+    quando NADA foi emitido no turno; após qualquer emissão o turno fecha
+    com o parcial, em qualquer _retries (RETRY-01). O timeout externo
+    limita o cenário inteiro."""
     item = build_item(scenario, marker)
     raw = (item or {}).get("data_base64")
     if raw:

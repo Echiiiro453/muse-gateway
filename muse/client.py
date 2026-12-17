@@ -7,13 +7,15 @@ sem roubo de eventos; reconexao automatica; heartbeat.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
+import re
 import threading
 import time
 import uuid
 from collections import deque
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import requests
 import websockets
@@ -60,15 +62,130 @@ TOKEN_TTL_S = 25 * 60
 HEARTBEAT_S = 20
 
 
-def load_cookies(path: str) -> dict:
+# COOKIE-01..04 (docs/PENDENCIAS.md): o jar e do dominio muse.ai;
+# linhas de outro dominio nunca entram nele nem sao sobrescritas pela
+# rotacao, e #HttpOnly_ e cookie (nao comentario).
+_COOKIE_DOMAIN = "muse.ai"
+_HTTPONLY_PREFIX = "#HttpOnly_"
+_COOKIE_NAME_SEPS = set('()<>@,;:\"/[]?={}')
+
+
+def _motivo_cookie_invalido(name, value) -> str | None:
+    """COOKIE-01: validador compartilhado (load/write/renew).
+
+    Nome: string nao-vazia sem controles nem separadores de cookie
+    (RFC 6265 token). Valor: string (vazio permitido) sem controles
+    — \\t quebraria os 7 campos Netscape, \\r/\\n/NUL injetariam
+    linha/campo. Tipos nao-string sao rejeitados, nao coagidos.
+    """
+    if not isinstance(name, str) or not name:
+        return "nome vazio ou nao-string"
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F or c in _COOKIE_NAME_SEPS
+           for c in name):
+        return "nome com separador/controle"
+    if not isinstance(value, str):
+        return "valor nao-string"
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return "valor com controle"
+    return None
+
+
+def _nome_seguro(name) -> str:
+    """repr truncado p/ log sem quebrar: objeto hostil com __repr__
+    que levanta nao pode derrubar o writer (que promete nunca
+    quebrar por cookie invalido)."""
+    try:
+        return repr(name)[:64]
+    except Exception:
+        return "<repr-falhou>"
+
+
+def _filtrar_cookies_validos(cookies, origem: str) -> dict:
+    """Loga e pula o item invalido; nunca quebra o writer inteiro
+    nem expoe o valor (segredo) no log."""
+    validos = {}
+    for name, value in (cookies or {}).items():
+        motivo = _motivo_cookie_invalido(name, value)
+        if motivo:
+            print(f"[cookies] cookie rejeitado ({origem}): "
+                  f"nome={_nome_seguro(name)} motivo={motivo}",
+                  flush=True)
+        else:
+            validos[name] = value
+    return validos
+
+
+_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$")
+
+
+def _dominio_seguro(domain) -> str | None:
+    """Dominio normalizado p/ interpolar na linha Netscape, ou None.
+
+    Rejeita tab/newline/espaco e qualquer caractere fora de hostname
+    (injecao de campo/linha); IP e hostname de um rotulo valem."""
+    if not isinstance(domain, str):
+        return None
+    alvo = domain.strip().lower().lstrip(".")
+    if not alvo or len(alvo) > 253:
+        return None
+    try:
+        return str(ipaddress.ip_address(alvo))
+    except ValueError:
+        pass
+    return alvo if _HOST_RE.match(alvo) else None
+
+
+def _eh_ip(valor: str) -> bool:
+    try:
+        ipaddress.ip_address(valor)
+        return True
+    except ValueError:
+        return False
+
+
+def _dominio_corresponde(campo: str, domain: str | None) -> bool:
+    """COOKIE-03: domain-match RFC 6265 entre o campo da linha (com
+    #HttpOnly_ opcional) e o host de origem: campo == host OU host
+    termina em '.' + campo (linha .muse.ai vale p/ www.muse.ai;
+    evil-muse.ai e muse.ai.evil.com nao). Campo vazio = host-only
+    (vale p/ o host). Origem/campo IP: so igualdade exata, sem
+    sufixo (127.0.0.1 nao casa campo 0.0.1)."""
+    if campo.startswith(_HTTPONLY_PREFIX):
+        campo = campo[len(_HTTPONLY_PREFIX):]
+    campo = campo.strip().lower().lstrip(".")
+    if not campo:
+        return True  # host-only: a linha e do proprio host
+    host = (domain or _COOKIE_DOMAIN).strip().lower().lstrip(".")
+    if campo == host:
+        return True
+    if _eh_ip(campo) or _eh_ip(host):
+        return False  # IP envolvido e nao igual: sem domain-match
+    return host.endswith("." + campo)
+
+
+def load_cookies(path: str, domain: str | None = None) -> dict:
     cookies = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
-            if line.startswith("#") or not line.strip():
+            if not line.strip():
                 continue
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) == 7:
-                cookies[parts[5]] = parts[6]
+            if line.startswith("#") and not line.startswith(
+                    _HTTPONLY_PREFIX):
+                continue  # comentario de verdade
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) != 7:
+                continue
+            if not _dominio_corresponde(parts[0], domain):
+                continue  # outro dominio nao entra nem sobrescreve
+            motivo = _motivo_cookie_invalido(parts[5], parts[6])
+            if motivo:
+                print(f"[cookies] cookie rejeitado (load): "
+                      f"nome={_nome_seguro(parts[5])} motivo={motivo}",
+                      flush=True)
+                continue
+            cookies[parts[5]] = parts[6]
     return cookies
 
 
@@ -87,41 +204,182 @@ class MuseError(Exception):
         self.kind = kind
 
 
-def _response_cookies(resp) -> dict:
-    """Cookies Set-Cookie de uma resposta requests (ou fake de teste)."""
-    jar = getattr(resp, "cookies", None)
+def _jar_para_dict(jar) -> dict:
+    """Jar (requests/dict/fake) -> dict SEM coagir tipos: quem
+    valida e _filtrar_cookies_validos (COOKIE-01); str() aqui
+    mascararia valor nao-string como valido."""
     if jar is None:
         return {}
     get_dict = getattr(jar, "get_dict", None)
     if callable(get_dict):
         try:
-            return {str(k): str(v) for k, v in get_dict().items()}
+            return dict(get_dict())
         except Exception:
             pass
     if isinstance(jar, dict):
-        return {str(k): str(v) for k, v in jar.items()}
+        return dict(jar)
     out = {}
     try:
         for c in jar:
             name = getattr(c, "name", None)
-            value = getattr(c, "value", None)
-            if name is not None and value is not None:
-                out[str(name)] = str(value)
+            if name is not None:
+                out[name] = getattr(c, "value", None)
     except TypeError:
         pass
     return out
 
 
-def write_cookies_atomic(path: str, updates: dict) -> bool:
+def _response_cookies(resp) -> dict:
+    """Cookies Set-Cookie de uma resposta requests (ou fake de teste)."""
+    return _jar_para_dict(getattr(resp, "cookies", None))
+
+
+def _jar_canonico(cookies: dict, domain: str, secure: bool = True):
+    """RequestsCookieJar novo com dominio/path reais (nunca o '' do
+    update(dict), que expiracao com Domain= nao alcanca). Dominio =
+    host de origem: casa o host e subdominios, nao dominios vizinhos."""
+    from requests.cookies import RequestsCookieJar, create_cookie
+    jar = RequestsCookieJar()
+    alvo = _dominio_seguro(domain) or _COOKIE_DOMAIN
+    for name, value in cookies.items():
+        jar.set_cookie(create_cookie(name, value, domain=alvo,
+                                     path="/", secure=secure))
+    return jar
+
+
+def _purgar_do_jar(jar, nomes) -> None:
+    """Remove `nomes` do jar real em TODAS as variantes dominio/path
+    (muse.ai, .muse.ai, www.muse.ai, '', /api, ...). O requests
+    ja mergeou o Set-Cookie no jar durante o get(); sem purga,
+    cookie invalido/expirado seguiria sendo enviado."""
+    nomes = {n for n in nomes if isinstance(n, str) and n}
+    if not nomes or jar is None:
+        return
+    if isinstance(jar, dict):
+        for name in nomes:
+            jar.pop(name, None)
+        return
+    try:
+        entradas = list(jar)
+    except TypeError:
+        entradas = []
+    for cookie in entradas:
+        if getattr(cookie, "name", None) in nomes:
+            try:
+                jar.clear(domain=cookie.domain, path=cookie.path,
+                          name=cookie.name)
+            except Exception:
+                pass
+    # entradas sem objeto Cookie acessivel (fake parcial): tenta dict
+    restantes = _jar_para_dict(jar)
+    for name in nomes & set(restantes):
+        try:
+            del jar[name]
+        except Exception:
+            pass
+
+
+def _set_cookie_headers(resp) -> list[str]:
+    """Headers Set-Cookie crus da resposta (lista, sem combinar).
+
+    Cookie expirado NAO aparece em resp.cookies (o cookiejar nao o
+    adiciona) nem necessariamente remove a entrada do jar da sessao
+    (Domain=muse.ai normaliza p/ .muse.ai e nao casa a entrada
+    canonica) — a evidencia da expiracao so esta no header."""
+    raw = getattr(resp, "raw", None)
+    headers = getattr(raw, "headers", None)
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        try:
+            valores = getlist("Set-Cookie")
+            if valores:
+                return [v for v in valores if isinstance(v, str)]
+        except Exception:
+            pass
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        try:
+            valor = headers.get("Set-Cookie")
+        except Exception:
+            valor = None
+        if isinstance(valor, str) and valor:
+            return [valor]
+    return []
+
+
+def _parse_set_cookies(resp) -> tuple[dict, set]:
+    """(pares nome->valor, nomes expirados) dos Set-Cookie crus.
+
+    Max-Age <= 0 ou Expires no passado = expirado (remocao). Valor
+    entre aspas e desembrulhado; atributos alem do 1o ';' so servem
+    p/ expiracao. Sem header (fake de teste): ({}, set())."""
+    from email.utils import parsedate_to_datetime
+    pares: dict = {}
+    expirados: set = set()
+    for header in _set_cookie_headers(resp):
+        partes = header.split(";")
+        primeiro = partes[0].strip() if partes else ""
+        if "=" not in primeiro:
+            continue
+        name, value = primeiro.split("=", 1)
+        name, value = name.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        if not name:
+            continue
+        pares[name] = value
+        expirado = False
+        for attr in partes[1:]:
+            chave, _, attr_valor = attr.partition("=")
+            chave, attr_valor = chave.strip().lower(), attr_valor.strip()
+            if chave == "max-age":
+                try:
+                    expirado = expirado or int(attr_valor) <= 0
+                except ValueError:
+                    pass
+            elif chave == "expires" and attr_valor:
+                try:
+                    quando = parsedate_to_datetime(attr_valor)
+                except (TypeError, ValueError):
+                    quando = None
+                if quando is not None and quando.timestamp() <= time.time():
+                    expirado = True
+        # ultimo Set-Cookie do nome vence (re-set valido cancela a
+        # expiracao anterior na mesma resposta)
+        if expirado:
+            expirados.add(name)
+        else:
+            expirados.discard(name)
+    return pares, expirados
+
+
+def write_cookies_atomic(path: str, updates: dict, removals=None,
+                         domain: str | None = None) -> bool:
     """Merge de cookies rotacionados no arquivo Netscape, atomicamente.
 
     Preserva comentarios, ordem e os 7 campos de cada linha existente
-    (so o valor, campo 7, muda). Cookie novo entra como linha muse.ai.
-    Escreve tmp no mesmo diretorio + os.replace: leitor concorrente
-    (hot-reload por mtime dos outros clients) nunca ve arquivo parcial.
+    (so o valor, campo 7, muda; #HttpOnly_ e preservado). Cookie novo
+    entra como linha do dominio do jar. So linhas desse dominio sao
+    atualizadas/removidas (COOKIE-03); ``removals`` apaga a linha do
+    cookie removido do jar (COOKIE-04). Invalidos sao logados e
+    pulados ANTES de qualquer escrita (COOKIE-01): sem mudanca valida,
+    o arquivo fica byte-identico. Tmp exclusivo (pid/thread/uuid,
+    O_EXCL, 0o600 no POSIX; no Windows a ACL e a herdada do diretorio)
+    no mesmo diretorio + fsync + os.replace (COOKIE-02): leitor
+    concorrente (hot-reload por mtime) nunca ve arquivo parcial.
     Retorna True se algo mudou (e o arquivo foi regravado).
     """
-    if not updates:
+    updates = _filtrar_cookies_validos(updates, "write")
+    remover: set[str] = set()
+    for name in removals or []:
+        motivo = _motivo_cookie_invalido(name, "")
+        if motivo:
+            print(f"[cookies] remocao rejeitada (write): "
+                  f"nome={_nome_seguro(name)} motivo={motivo}",
+                  flush=True)
+        elif name not in updates:  # update presente vence remocao
+            remover.add(name)
+    if not updates and not remover:
         return False
     with open(path, encoding="utf-8") as f:
         raw = f.read()
@@ -133,8 +391,12 @@ def write_cookies_atomic(path: str, updates: dict) -> bool:
     for line in lines:
         parts = line.split("\t")
         if len(parts) == 7 and (not line.startswith("#")
-                                or line.startswith("#HttpOnly_")):
+                                or line.startswith(_HTTPONLY_PREFIX)) \
+                and _dominio_corresponde(parts[0], domain):
             name = parts[5]
+            if name in remover:
+                changed = True
+                continue  # COOKIE-04: linha some junto com o jar
             if name in updates:
                 seen.add(name)
                 if parts[6] != updates[name]:
@@ -142,26 +404,42 @@ def write_cookies_atomic(path: str, updates: dict) -> bool:
                     changed = True
                     line = "\t".join(parts)
         out_lines.append(line)
+    alvo = _dominio_seguro(_COOKIE_DOMAIN if domain is None else domain)
     for name, value in updates.items():
         if name not in seen:
+            if alvo is None:
+                # dominio com tab/newline/espaco injetaria campo/linha
+                # Netscape: nao grava a linha nova (updates em linhas
+                # existentes e removals seguem valendo).
+                print("[cookies] dominio invalido p/ linha nova: "
+                      f"{_nome_seguro(domain)}", flush=True)
+                continue
+            # IP nao leva ponto inicial (linha invalida p/ origem IP)
+            prefixo = "" if _eh_ip(alvo) else "."
             out_lines.append(
-                f".muse.ai\tTRUE\t/\tTRUE\t0\t{name}\t{value}")
+                f"{prefixo}{alvo}\tTRUE\t/\tTRUE\t0\t{name}\t{value}")
             changed = True
     if not changed:
         return False
-    tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp = (f"{path}.{os.getpid()}.{threading.get_ident()}."
+           f"{uuid.uuid4().hex}.tmp")
+    criado = substituido = False
     try:
-        with open(tmp, "w", encoding="utf-8", newline="") as f:
+        # O_EXCL: nunca segue tmp pre-criado por outro processo.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        criado = True
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(newline.join(out_lines) + newline)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+        substituido = True
+    finally:
+        if criado and not substituido:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     return True
 
 
@@ -385,9 +663,16 @@ class MuseClient:
         except OSError:
             hot = False
         if not self._cookies or hot:
-            self._cookies = load_cookies(self._cookies_file)
+            domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
+            self._cookies = load_cookies(self._cookies_file, domain)
             self._cookies_mtime = mtime
-            self._http.cookies.update(self._cookies)
+            # COOKIE-04: arquivo e a fonte — jar NOVO com dominio/path
+            # reais, trocado de uma vez (swap atomico da referencia):
+            # cookie removido no hot-reload nao segue no jar HTTP e
+            # request concorrente nunca ve jar vazio/parcial.
+            secure = urlparse(self._origin).scheme == "https"
+            self._http.cookies = _jar_canonico(self._cookies, domain,
+                                               secure=secure)
             self._http.headers.update({
                 "User-Agent": UA,
                 "Accept": "application/json, text/plain, */*",
@@ -417,17 +702,69 @@ class MuseClient:
         status = int(resp.status_code)
         if status != 200:
             return status, False
-        rotated = _response_cookies(resp)
+        # O requests JA mergeou o Set-Cookie em self._http.cookies
+        # durante o get() — validar so arquivo/_cookies nao basta:
+        # invalido/expirado tem que sair do jar real (todas as
+        # variantes dominio/path) antes de computar removals.
+        domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
+        secure = urlparse(self._origin).scheme == "https"
+        pares_header, expirados = _parse_set_cookies(resp)
+        raw_rotated = _response_cookies(resp)
+        # header cru cobre o que resp.cookies perde (expirado some do
+        # jar da resposta; invalido pode nem entrar nele)
+        for name, value in pares_header.items():
+            raw_rotated.setdefault(name, value)
+        rotated = _filtrar_cookies_validos(raw_rotated, "renew")
+        invalidos = {k for k in raw_rotated if k not in rotated}
+        # COOKIE-04: expirado (header) ou rotacionado p/ vazio com
+        # nome pre-existente = remocao, nao update p/ ''.
+        vazios = {k for k, v in rotated.items()
+                  if v == "" and k in before}
+        removidos_explicitos = (expirados | vazios) & set(before)
+        for name in expirados | removidos_explicitos:
+            rotated.pop(name, None)  # expirado nunca volta como update
         updates = {k: v for k, v in rotated.items()
                    if before.get(k) != v}
-        if not updates:
+        jar = getattr(self._http, "cookies", None)
+        # purga invalido/expirado/vazio de todas as variantes; depois
+        # restaura o valor antigo do invalido (rejeitar nao e apagar:
+        # arquivo/_cookies preservam o OLD) e canoniza os rotacionados
+        # validos (sem duplicata muse.ai + .muse.ai divergindo).
+        _purgar_do_jar(jar, invalidos | expirados | vazios
+                       | set(rotated))
+        restaurar = {k: before[k] for k in invalidos
+                     if k in before and k not in removidos_explicitos}
+        if jar is not None and (restaurar or rotated):
+            canonico = _jar_canonico({**restaurar, **rotated}, domain,
+                                     secure=secure)
+            if isinstance(jar, dict):
+                jar.update(_jar_para_dict(canonico))
+            else:
+                for cookie in canonico:
+                    try:
+                        jar.set_cookie(cookie)
+                    except Exception:
+                        pass
+        # COOKIE-04: nome que sumiu do jar (backend expirou) sai do
+        # arquivo em vez de deixar linha orfa. So com evidencia (jar
+        # populado, rotacao ou expiracao explicita), p/ jar vazio
+        # espurio nao apagar o arquivo inteiro.
+        jar_agora = _jar_para_dict(jar)
+        if jar_agora or rotated or removidos_explicitos:
+            removals = [k for k in before
+                        if k not in jar_agora and k not in rotated]
+        else:
+            removals = []
+        for name in removidos_explicitos:
+            if name not in removals:
+                removals.append(name)
+        if not updates and not removals:
             return status, False
+        for name in removals:
+            self._cookies.pop(name, None)
         self._cookies.update(updates)
-        try:
-            self._http.cookies.update(updates)
-        except Exception:
-            pass  # jar ja mergeou via requests; arquivo e a fonte
-        changed = write_cookies_atomic(self._cookies_file, updates)
+        changed = write_cookies_atomic(self._cookies_file, updates,
+                                       removals=removals, domain=domain)
         if changed:
             try:
                 self._cookies_mtime = os.stat(
@@ -1234,7 +1571,10 @@ class MuseClient:
         /chat/stream quando status != 200 sem NADA emitido. Default 2
         (producao identica); 0 levanta MuseError na primeira rejeicao --
         usado pelo probe de aceitacao pra nao mascarar rejeicao do item
-        com reenvio triplo.
+        com reenvio triplo. Reconnect de transporte (reset/disconnected)
+        com emissao previa TAMBEM nao reenvia (RETRY-01): fecha com o
+        parcial ja entregue, independente de _retries — reenviar o mesmo
+        turno duplicaria texto/invoke ja visto pelo consumidor.
         """
         timeout = CHAT_TIMEOUT_DEFAULT if timeout is None else timeout
         idle_timeout = (CHAT_IDLE_DEFAULT if idle_timeout is None
@@ -1276,6 +1616,10 @@ class MuseClient:
                               f"({len(message)} chars) session={session_id[:8]}",
                               flush=True)
                     except websockets.ConnectionClosed:
+                        # _send inicial caiu: stream_id None, nada foi
+                        # emitido nesta tentativa (emitted so vira True
+                        # apos yield, e caminho com emissao nao volta
+                        # pra ca) — reconnect+reenvio e seguro.
                         stream_id = None
                         reconnect = True
                     if stream_id is not None:
@@ -1347,6 +1691,15 @@ class MuseClient:
                                         break
                                     if tail:
                                         # idem: turno ja rodou no backend
+                                        outcome = "done"
+                                        break
+                                    if emitted:
+                                        # RETRY-01: ja saiu texto/invoke
+                                        # pro consumidor — reenviar o
+                                        # mesmo turno duplicaria a saida.
+                                        # Fecha com o parcial (sem
+                                        # _cancel_chat: outcome="done",
+                                        # mesmo rationale do tail).
                                         outcome = "done"
                                         break
                                     reconnect = True

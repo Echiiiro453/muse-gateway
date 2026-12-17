@@ -357,6 +357,167 @@ def test_openai_tool_calls(gateway_env):
     asyncio.run(run())
 
 
+def test_openai_attachment_then_tool_result_continues_clean(
+        gateway_env, monkeypatch):
+    # CONTINUE-TURN-78: turno 1 com anexo + invoke; turno 2 so tool result
+    # textual => continuacao NATIVA (invoke-result), sem rodada nova:
+    # zero chat novo, zero chamada do resolver de anexos, nenhum anexo
+    # reenviado.
+    import base64 as b64
+    pdf_b64 = b64.b64encode(b"%PDF-1.4 contrato").decode()
+
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-oa-anx-1",
+        command_id="resumir",
+        params={"arquivo": "a.pdf"},
+    ))
+    gateway_env.continue_script.append(_text_events(FINAL_ANSWER))
+
+    calls = {"resolve": 0}
+    real_resolve = server._resolve_attachment_items_with_status
+
+    async def counting_resolve(items):
+        calls["resolve"] += 1
+        return await real_resolve(items)
+
+    monkeypatch.setattr(server, "_resolve_attachment_items_with_status",
+                        counting_resolve)
+
+    _, client = _make_openai()
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "resumir",
+            "description": "Resume o anexo",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }]
+    user_content = [
+        {"type": "input_file", "filename": "a.pdf",
+         "file_data": f"data:application/pdf;base64,{pdf_b64}"},
+        {"type": "input_text", "text": "resuma o anexo"},
+    ]
+
+    async def run():
+        async with client:
+            turn1 = await client.chat.completions.create(
+                model="muse",
+                tools=tools,
+                messages=[{"role": "user", "content": user_content}],
+            )
+            choice1 = turn1.choices[0]
+            assert choice1.finish_reason == "tool_calls"
+            assert choice1.message.tool_calls is not None
+            assert len(choice1.message.tool_calls) == 1
+            tc = choice1.message.tool_calls[0]
+            assert tc.id == "inv-oa-anx-1"
+            assert tc.type == "function"
+            assert tc.function.name == "resumir"
+            assert json.loads(tc.function.arguments) == {"arquivo": "a.pdf"}
+
+            assert calls["resolve"] == 1
+            assert len(gateway_env.recorded_chats) == 1
+            items1 = gateway_env.recorded_chats[0]["items"]
+            assert items1 and items1[0]["mime_type"] == "application/pdf"
+
+            turn2 = await client.chat.completions.create(
+                model="muse",
+                tools=tools,
+                messages=[
+                    {"role": "user", "content": user_content},
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": "resumo feito",
+                    },
+                ],
+            )
+            choice2 = turn2.choices[0]
+            assert choice2.finish_reason == "stop"
+            # conteudo do turno 2 = texto do continue_script (nao so
+            # finish_reason; preco nao prova nada, ja esta no script)
+            assert choice2.message.content == FINAL_ANSWER
+            assert "etiqueta de devolucao pre-paga" in \
+                choice2.message.content
+
+    asyncio.run(run())
+    assert calls["resolve"] == 1
+    assert len(gateway_env.recorded_chats) == 1
+    cont = gateway_env.recorded_continues
+    assert len(cont) == 1
+    assert cont[0]["invoke_results"] == [("inv-oa-anx-1", "resumo feito")]
+    assert pdf_b64 not in str(cont[0])
+
+
+def test_openai_responses_tool_call_round_trip(gateway_env):
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-resp-1",
+        command_id="lookup_price",
+        params={"sku": "ABC-123"},
+    ))
+    gateway_env.continue_script.append(_text_events(FINAL_ANSWER))
+
+    _, client = _make_openai()
+    tools = [{
+        "type": "function",
+        "name": "lookup_price",
+        "description": "Consulta preco por SKU",
+        "parameters": {
+            "type": "object",
+            "properties": {"sku": {"type": "string"}},
+            "required": ["sku"],
+        },
+    }]
+
+    async def run():
+        async with client:
+            r1 = await client.responses.create(
+                model="muse",
+                tools=tools,
+                input="Quanto custa ABC-123?",
+            )
+            fn_calls = [o for o in r1.output if o.type == "function_call"]
+            assert len(fn_calls) == 1
+            fc = fn_calls[0]
+            assert fc.call_id == "inv-resp-1"
+            assert fc.name == "lookup_price"
+            assert json.loads(fc.arguments) == {"sku": "ABC-123"}
+
+            r2 = await client.responses.create(
+                model="muse",
+                tools=tools,
+                previous_response_id=r1.id,
+                input=[{
+                    "type": "function_call_output",
+                    "call_id": fc.call_id,
+                    "output": "R$ 49,90 (em estoque)",
+                }],
+            )
+            assert r2.status == "completed"
+            # texto especifico do continue_script — "R$ 49,90" sozinho
+            # seria coincidencia (ja esta no FINAL_ANSWER e no output)
+            assert r2.output_text == FINAL_ANSWER
+            assert "etiqueta de devolucao pre-paga" in r2.output_text
+            cont = gateway_env.recorded_continues
+            assert len(cont) == 1
+            assert cont[0]["invoke_results"] == [
+                ("inv-resp-1", "R$ 49,90 (em estoque)")]
+            assert cont[0]["session_id"].startswith("sid-contract-")
+
+    asyncio.run(run())
+
+
 # ======================================================================
 # Anthropic SDK
 # ======================================================================
@@ -476,7 +637,8 @@ def test_anthropic_tool_use_round_trip(gateway_env):
             assert turn2.role == "assistant"
             text_blocks = [b for b in turn2.content if b.type == "text"]
             assert len(text_blocks) == 1
-            assert "R$ 49,90" in text_blocks[0].text
+            assert text_blocks[0].text == FINAL_ANSWER
+            assert "etiqueta de devolucao pre-paga" in text_blocks[0].text
             # a continuacao levou o result pra MESMA conexao/sessao
             cont = gateway_env.recorded_continues
             assert len(cont) == 1

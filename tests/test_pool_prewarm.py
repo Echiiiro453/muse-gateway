@@ -358,7 +358,9 @@ def _fake_client_chat():
     c.send_calls = []
     c.cancel_calls = []
 
-    async def noop():
+    async def noop(*args, **kwargs):
+        # *args/**kwargs: _disconnect(gen=...) e
+        # connect(force_new_token=True) do caminho de reconnect
         pass
 
     async def fake_subscribe(sid):
@@ -374,8 +376,8 @@ def _fake_client_chat():
     c._connect_restored = noop
     c.subscribe = fake_subscribe
     c._send = fake_send
-    # caminho de reconexao/cancelamento mockado (nao deve rodar nos
-    # fluxos testados — os asserts de send_calls/cancel_calls provam)
+    # caminho de reconexao/cancelamento mockado (so roda no reenvio
+    # sem emissao — os asserts de send_calls/cancel_calls provam)
     c._disconnect = noop
     c.connect = noop
     c._after_reconnect = noop
@@ -1200,6 +1202,96 @@ def test_chat_reset_durante_grace_nao_reenvia_turno():
         # NAO reconectou/reenviou: /chat/stream disparado 1 unica vez
         assert c.send_calls.count("/chat/stream") == 1
         assert c.cancel_calls == []  # nao cancelou o turno
+    asyncio.run(go())
+
+
+def test_chat_reset_disconnected_apos_texto_nao_reenvia_turno():
+    # RETRY-01: reset/disconnected DEPOIS de delta.text_append ja
+    # entregue caia no reconnect generico e reenviava o MESMO turno
+    # (ate 3x) — texto duplicado pro consumidor. Agora fecha com o
+    # parcial, sem reenvio e sem _cancel_chat (turno ja rodou).
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "oi"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, json.dumps(
+            {"type": "event", "event": "delta.text_append",
+             "payload": {"text": "parcial "}})))
+        await asyncio.sleep(0.01)
+        await w.queue.put(types.SimpleNamespace(
+            kind="reset", stream_id=0, reset_reason="disconnected"))
+        await asyncio.wait_for(task, timeout=5)  # sem excecao
+        assert [e.get("event") for e in got] == ["delta.text_append"]
+        assert got[0]["payload"]["text"] == "parcial "
+        assert c.send_calls.count("/chat/stream") == 1
+        assert c.cancel_calls == []
+    asyncio.run(go())
+
+
+def test_chat_reset_disconnected_sem_emissao_reenvia_turno():
+    # RETRY-01 (outro lado): sem NADA emitido o reconnect+reenvio
+    # continua permitido (retry E seguro) — comportamento preservado.
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "oi"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(types.SimpleNamespace(
+            kind="reset", stream_id=0, reset_reason="disconnected"))
+        # espera a 2a tentativa registrar waiter e disparar o POST
+        deadline = time.monotonic() + 2.0
+        while c.send_calls.count("/chat/stream") < 2:
+            assert time.monotonic() < deadline, "nao reenviou o turno"
+            await asyncio.sleep(0.005)
+        w2 = holder["w"]
+        assert w2 is not w
+        await w2.queue.put(_chunk(7, _done_msg("completed", "ok")))
+        await asyncio.wait_for(task, timeout=5)
+        assert c.send_calls.count("/chat/stream") == 2
+        assert c.cancel_calls == []
+        assert "delta.message_done" in [e.get("event") for e in got]
+    asyncio.run(go())
+
+
+def test_chat_reset_disconnected_apos_texto_com_retries_zero_nao_reenvia():
+    # RETRY-01 com _retries=0 (probe): idem — 1 POST so, parcial
+    # entregue sem excecao, sem _cancel_chat. _retries so governa o
+    # retry de status != 200; o guard de emissao vale sempre.
+    async def go():
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat("sid-a", "oi", _retries=0):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, json.dumps(
+            {"type": "event", "event": "delta.text_append",
+             "payload": {"text": "parcial "}})))
+        await asyncio.sleep(0.01)
+        await w.queue.put(types.SimpleNamespace(
+            kind="reset", stream_id=0, reset_reason="disconnected"))
+        await asyncio.wait_for(task, timeout=5)  # sem excecao
+        assert [e.get("event") for e in got] == ["delta.text_append"]
+        assert got[0]["payload"]["text"] == "parcial "
+        assert c.send_calls.count("/chat/stream") == 1
+        assert c.cancel_calls == []
     asyncio.run(go())
 
 
