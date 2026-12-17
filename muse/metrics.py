@@ -198,16 +198,27 @@ WATCHDOG = {"probes": 0, "falhas_consecutivas": 0, "alertas": 0,
 async def _probe_once(probe, timeout: float | None = None) -> tuple[
         bool, str | None, float]:
     """Roda um probe com teto de tempo proprio (muse M4 r-obs: sem
-    wait_for externo, um pool saturado/conexao presa pendurava o loop
-    do watchdog — probes e snapshots paravam ate liberar). Probe
-    levantando (incl. TimeoutError do wait_for) e falha contada.
-    Nunca levanta (exceto CancelledError)."""
+    teto externo, um pool saturado/conexao presa pendurava o loop do
+    watchdog — probes e snapshots paravam ate liberar). Probe
+    levantando (incl. TimeoutError do teto) e falha contada.
+    Nunca levanta (exceto CancelledError).
+
+    r-obs3: asyncio.timeout (3.11+) em vez de wait_for — wait_for tem
+    race de cancelamento ate o 3.11 (GH-86296): cancelamento externo
+    durante a janela do timeout pode ser ENGOLIDO e a task do watchdog
+    volta pro while True sem nunca morrer (hang eterno do
+    `await tarefa`; travou o job windows-3.11 do CI nos runs 69/70).
+    asyncio.timeout trata cancelamento externo e timeout com o mesmo
+    mecanismo sane (o wait_for do 3.12 foi reescrito sobre ele).
+    """
     t0 = time.monotonic()
     try:
         coro = probe()
         if timeout is not None:
-            coro = asyncio.wait_for(coro, timeout=timeout)
-        ok = bool(await coro)
+            async with asyncio.timeout(timeout):
+                ok = bool(await coro)
+        else:
+            ok = bool(await coro)
         err = None if ok else "probe devolveu falso"
     except asyncio.CancelledError:
         raise
