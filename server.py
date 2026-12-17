@@ -950,7 +950,13 @@ class ConnPool:
             if victim is not None:
                 try:
                     await victim.client.close()
-                except Exception:
+                except BaseException:
+                    # muse M1 (r-obs2): cancelamento no close da vitima
+                    # (wait_for do probe, shutdown) NAO aborta a
+                    # aquisicao — o slot dela ja foi tomado (927-929);
+                    # abortar aqui vazava o slot. Segue o fluxo; um
+                    # cancelamento num ponto await posterior cai no
+                    # handler BaseException do connect abaixo.
                     pass
                 print(f"[pool] evicted {victim.key[:20]} "
                       f"(slot {victim.slot})", flush=True)
@@ -964,15 +970,20 @@ class ConnPool:
                 e.client.dedicated = True
             try:
                 await e.client.connect()
-            except Exception:
+            except BaseException:
+                # muse M1 (r-obs2): CancelledError e BaseException —
+                # except Exception deixava o wait_for do probe (e o
+                # shutdown) cancelar o connect SEM devolver o slot:
+                # 1 slot vazado por probe com backend doente (pool
+                # morto em ~12min com max_conns=6). Devolve SEMPRE.
                 async with self._slot_cond:
                     if slot is not None and slot not in self._free_slots:
                         self._free_slots.append(slot)
                     self._slot_cond.notify_all()
                 try:
                     await e.client.close()
-                except Exception:
-                    pass
+                except BaseException:
+                    pass  # o raise abaixo propaga o cancelamento real
                 raise
             async with self.lock:
                 e.in_flight = 1
@@ -3502,9 +3513,17 @@ def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
         if hist is None:
             return
         recs = [t for t in LIVE_TURNS if t.get("turn_id") == turn_id]
-        ttft = next((r.get("ttft_ms") for r in sorted(
-            recs, key=lambda r: r.get("started") or 0)
-            if isinstance(r.get("ttft_ms"), (int, float))), None)
+        # muse M3 (r-obs2): ttft de cada segmento e relativo ao INICIO
+        # DELE — turno onde o 1o segmento so fez tool-call (ttft=None)
+        # e o 2o respondeu em 800ms gravava ttft=800 p/ o usuario
+        # esperando ~41s. ttft do turno = offset do segmento desde o
+        # inicio do turno + ttft do segmento.
+        base = min((r.get("started") or 0) for r in recs) if recs else 0
+        ttft = next((round(((r.get("started") or base) - base) * 1000)
+                     + r["ttft_ms"]
+                     for r in sorted(recs, key=lambda x: x.get("started")
+                                     or 0)
+                     if isinstance(r.get("ttft_ms"), (int, float))), None)
         chunks = sum(r.get("chunks") for r in recs
                      if isinstance(r.get("chunks"), (int, float)))
         chars = sum(r.get("chars") for r in recs

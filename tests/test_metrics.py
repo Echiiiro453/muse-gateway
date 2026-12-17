@@ -549,3 +549,117 @@ def test_env_seconds_rejeita_inf_nan(monkeypatch):
     assert server._env_seconds("MUSE_TEST_ENV", 7.0) == 0.0
     monkeypatch.setenv("MUSE_TEST_ENV", "45.5")
     assert server._env_seconds("MUSE_TEST_ENV", 7.0) == 45.5
+
+
+# ---------- r-obs2 (fixes da confirmacao do muse) ----------
+
+def test_pool_acquire_cancelado_devolve_slot(monkeypatch):
+    # muse M1 (r-obs2): cancelamento no meio do connect (wait_for do
+    # probe) NAO vaza o slot — except BaseException devolve sempre
+    class ClienteCancelado:
+        def __init__(self, *a, **k):
+            pass
+
+        async def connect(self):
+            await asyncio.sleep(0.05)
+            raise asyncio.CancelledError()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(server, "MuseClient", ClienteCancelado)
+    pool = server.ConnPool("nao-existe.txt")
+    pool.nodes = ["n0", "n1"]
+    pool._free_slots = [0, 1]
+
+    async def go():
+        with pytest.raises(asyncio.CancelledError):
+            async with pool.acquire("__fixed__"):
+                pass
+
+    asyncio.run(go())
+    assert 0 in pool._free_slots, "slot vazado no cancelamento"
+    assert not pool.entries
+
+
+def test_metrics_turn_ttft_com_offset_do_segmento(monkeypatch):
+    # muse M3 (r-obs2): 1o segmento so tool-call (ttft None, 40s),
+    # 2o responde com ttft=800ms relativo a si — ttft do turno =
+    # offset (40000) + 800 = 40800, nao 800
+    regs = []
+
+    class HistFake:
+        def append(self, rec):
+            regs.append(rec)
+            return True
+
+    monkeypatch.setitem(server.state, "metrics_history", HistFake())
+    tid = "aabbccdd11223344"
+    t0 = time.time() - 50
+    rec_tool = {"turn_id": tid, "ttft_ms": None, "chunks": 0,
+                "chars": 0, "phase": "tools", "started": t0}
+    rec_final = {"turn_id": tid, "ttft_ms": 800, "chunks": 5,
+                 "chars": 200, "phase": "streaming", "started": t0 + 40}
+    server.LIVE_TURNS.appendleft(rec_final)   # mais recente primeiro
+    server.LIVE_TURNS.appendleft(rec_tool)
+    try:
+        server._metrics_turn(tid, time.monotonic() - 50, True,
+                             "openai", "sid-bbbb", None)
+    finally:
+        server.LIVE_TURNS.remove(rec_final)
+        server.LIVE_TURNS.remove(rec_tool)
+    r = regs[0]
+    assert r["ttft_ms"] == 40800
+
+
+def test_history_precarrega_do_disco(tmp_path):
+    # muse M2 (r-obs2): sem pre-carga, o 1o append apos restart
+    # sombreava todo o historico em disco
+    f = tmp_path / "m.jsonl"
+    with f.open("w", encoding="utf-8") as fh:
+        for i in range(3):
+            fh.write(json.dumps({"ev": "turn", "i": i}) + "\n")
+    hist = metrics.MetricsHistory(f)
+    assert [r["i"] for r in hist.tail(10)] == [0, 1, 2]
+    # append depois NAO perde o que veio do disco
+    hist.append({"ev": "turn", "i": 3})
+    assert [r["i"] for r in hist.tail(10)] == [0, 1, 2, 3]
+
+
+def test_tail_zero_e_negativo_vazios(tmp_path):
+    # muse B1 (r-obs2): [-0:] devolvia a lista INTEIRA
+    hist = metrics.MetricsHistory(tmp_path / "m.jsonl")
+    hist.append({"ev": "turn", "i": 1})
+    assert hist.tail(0) == []
+    assert hist.tail(-1) == []
+    assert hist._tail_disk(0) == []
+
+
+def test_watchdog_timeout_negativo_nao_falha_todo_probe(monkeypatch):
+    # muse B2 (r-obs2): MUSE_WATCHDOG_TIMEOUT_S negativo/inf nao passa —
+    # negativo antes = TimeoutError instantanea em TODO probe (alerta
+    # falso permanente)
+    async def probe_ok():
+        await asyncio.sleep(0.05)
+        return True
+
+    async def go():
+        tarefa = asyncio.create_task(metrics.watchdog_loop(
+            probe_ok, None, None, interval=0.01, max_fails=3))
+        await asyncio.sleep(0.25)
+        tarefa.cancel()
+        try:
+            await tarefa
+        except asyncio.CancelledError:
+            pass
+
+    monkeypatch.setenv("MUSE_WATCHDOG_TIMEOUT_S", "-5")
+    asyncio.run(go())
+    assert metrics.WATCHDOG["probes"] >= 2
+    assert metrics.WATCHDOG["falhas_consecutivas"] == 0
+
+    metrics.WATCHDOG.update({"probes": 0, "falhas_consecutivas": 0})
+    monkeypatch.setenv("MUSE_WATCHDOG_TIMEOUT_S", "inf")
+    asyncio.run(go())
+    assert metrics.WATCHDOG["probes"] >= 2
+    assert metrics.WATCHDOG["falhas_consecutivas"] == 0

@@ -576,8 +576,16 @@ class MuseClient:
                 hs.read_message2(raw2)
                 await ws.send(hs.write_message3(b""))
                 tx, rx = hs.split()
-            except Exception as e:
-                await ws.close()
+            except BaseException as e:
+                # muse M1 (r-obs2): cancelamento (wait_for do probe,
+                # shutdown) TAMBEM fecha o ws — except Exception deixava
+                # o socket aberto e o cliente recriado a cada probe
+                try:
+                    await ws.close()
+                except BaseException:
+                    pass
+                if not isinstance(e, Exception):
+                    raise  # CancelledError/KeyboardInterrupt propagam
                 raise MuseError(f"handshake falhou: {self._ws_err_safe(e)}")
             self.ws = ws
             self.transport = NoiseTransport(tx, rx)

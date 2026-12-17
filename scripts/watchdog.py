@@ -90,7 +90,9 @@ def _salvar(st: dict) -> None:
     try:
         LOGDIR.mkdir(parents=True, exist_ok=True)
         alvo = LOGDIR / "watchdog_state.json"
-        tmp = alvo.with_suffix(".json.tmp")
+        # muse B3 (r-obs2): tmp com pid — execucoes concorrentes
+        # (manual x Scheduled Task) nao disputam o mesmo arquivo
+        tmp = alvo.with_suffix(f".json.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(st), encoding="utf-8")
         os.replace(tmp, alvo)
     except Exception as e:

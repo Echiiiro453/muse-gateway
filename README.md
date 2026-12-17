@@ -521,13 +521,24 @@ Register-ScheduledTask -TaskName "muse-gateway-watchdog" -Action $action `
 
 Manual run: `python scripts\watchdog.py [--chat] [--verbose]`.
 
+**External watchdog environment variables** (set them on the Scheduled
+Task action if you deviate from the defaults — the task runs outside
+your shell): `MUSE_GW_BASE` (full base URL, overrides port), `MUSE_GW_PORT`
+(default `18081`), `MUSE_STATE_DIR` (where `watchdog_state.json` /
+`watchdog.jsonl` are written; default `%LOCALAPPDATA%\muse-gateway`). The
+script never uses system proxies for its loopback calls. If the Scheduled
+Task has `MultipleInstances IgnoreNew` (shown above), a manual run during
+a task run is still serialized by the OS for the task itself — manual and
+task runs may overlap, but state writes are atomic (temp file with PID +
+replace).
+
 ### `GET /metrics`
 
 Protected by the API key. Returns the last `tail` records (default `100`,
-cap `500`) — read from the in-memory window (the file only on the first
-read after restart, via `to_thread`) — plus `5min` and `1h` aggregates over
-the returned turns (`truncado: true` when the in-memory window is full and
-older records are outside the calculation):
+cap `500`) — read from the in-memory window, which is pre-loaded from disk
+at boot (via `to_thread` if the disk fallback is needed) — plus `5min` and
+`1h` aggregates over the returned turns (`truncado: true` when the
+in-memory window is full and older records are outside the calculation):
 
 ```json
 {

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 from collections import deque
@@ -114,6 +115,15 @@ class MetricsHistory:
         self.path = Path(path)
         self.max_bytes = max_bytes
         self._mem: deque = deque(maxlen=self.MEM_N)
+        # muse M2 (r-obs2): pre-carrega do disco — sem isso, o PRIMEIRO
+        # append apos restart sombreava todo o historico em disco (tail
+        # com mem nao-vazia nunca caia no fallback) e `truncado` mentia
+        # false. Leitura sincrona no boot (lifespan), nao e hot path.
+        try:
+            self._mem.extend(self._tail_disk(self.MEM_N))
+        except Exception as e:
+            print(f"[metrics] pre-carga do historico falhou: {e!r}",
+                  flush=True)
 
     def append(self, rec: dict) -> bool:
         if isinstance(rec, dict):
@@ -134,15 +144,22 @@ class MetricsHistory:
 
     def tail(self, n: int = 100) -> list[dict]:
         """Ultimos n registros (leitura resiliente: linha corrompida
-        e pulada; nao-dict e filtrado — muse M2). Se chamado pelo
-        endpoint, rodar via asyncio.to_thread quando o fallback a disco
-        pode acontecer (arquivo ate 5MB)."""
+        e pulada; nao-dict e filtrado — muse M2). muse B1 (r-obs2):
+        n <= 0 (ou nao-inteiro truncando pra 0) devolve [] — o slice
+        [-0:] devolvia a lista INTEIRA. Se chamado pelo endpoint, rodar
+        via asyncio.to_thread quando o fallback a disco pode acontecer
+        (arquivo ate 5MB)."""
+        n = max(0, int(n))
+        if not n:
+            return []
         if self._mem:
-            return list(self._mem)[-max(0, int(n)):] if n \
-                else list(self._mem)
+            return list(self._mem)[-n:]
         return self._tail_disk(n)
 
     def _tail_disk(self, n: int = 100) -> list[dict]:
+        n = max(0, int(n))
+        if not n:
+            return []
         out: list[dict] = []
         try:
             with self.path.open("r", encoding="utf-8",
@@ -162,7 +179,7 @@ class MetricsHistory:
         except Exception as e:
             print(f"[metrics] falha lendo historico: {e!r}", flush=True)
             return out
-        return out[-max(0, int(n)):] if n else out
+        return out[-n:]
 
     @property
     def mem_cheia(self) -> bool:
@@ -224,6 +241,10 @@ async def watchdog_loop(probe, history: MetricsHistory | None,
     try:
         probe_timeout = float(os.environ.get("MUSE_WATCHDOG_TIMEOUT_S",
                                              "30") or 0)
+        # muse B2 (r-obs2): negativo = todo probe falha (alerta falso
+        # permanente); inf/nan = o teto se desliga silenciosamente
+        if not (probe_timeout >= 0 and math.isfinite(probe_timeout)):
+            probe_timeout = 30.0
     except ValueError:
         probe_timeout = 30.0
     while True:
