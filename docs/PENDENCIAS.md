@@ -220,10 +220,16 @@ Validação por magic bytes já possui testes locais em `tests/test_file_inline.
 - [x] Imagem com conteúdo visual verificável, além do controle PNG 1×1.
   (`png2`: PNG RGB 666×66 com marcador desenhado em pixels — fonte 5×7,
   sem chunk de texto; leitura só pela visão do modelo)
-- [ ] Repetir casos inconclusivos com marcadores novos e registrar amostra,
+- [x] Repetir casos inconclusivos com marcadores novos e registrar amostra,
   formato e resultado; sem inferir suporte universal a partir de um arquivo.
-  (estrutura pronta: `--only <cenario> --repeat N`, marcador novo por
-  repetição; registro real pendente da sondagem contra o backend)
+  **Sondagem real (18/12/2026, cookies da conta):** docx/xlsx/pptx/md/csv/json
+  = ACCEPTED_INGESTED com marker_found (backend lê o conteúdo); png2 =
+  ACCEPTED_INGESTED com marker_found — **leitura visual provada** (marcador
+  existia só como pixels); txt/pdf seguem ingeridos; zip direto ao backend =
+  ACCEPTED_INGESTED (bloqueio de zip é do gateway, não do backend —allowlist
+  mantida); malformed = REJECTED_HTTP 500 (esperado, não aborta os demais);
+  zero casos inconclusivos. Resultados completos em
+  `%LOCALAPPDATA%\Temp\opencode\probe77-results-20261218.json` (não commitado).
 
 **Aceite:** matriz separando validação local, aceitação do request e leitura
 comprovada. Não ampliar a allowlist só porque um formato passou direto no backend.

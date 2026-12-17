@@ -442,6 +442,13 @@ ZIP remains excluded from the gateway allowlist. Malformed base64 returned
 HTTP 500. The PNG control completed without a marker; `file_ref` was not
 tested. These observations do not establish support for every allowed MIME.
 
+Backend probe (2026-12-18, stdlib-built fixtures): minimal DOCX, XLSX and
+PPTX plus Markdown, CSV and JSON files had their content-only markers
+recovered (`ACCEPTED_INGESTED`). A 666x66 PNG with the marker drawn **only
+as pixels** (no text chunk) also had the marker recovered by the model —
+visual reading proven. Malformed base64 still returns HTTP 500 and no
+longer aborts the remaining scenarios. `file_ref` remains `NOT_TESTED`.
+
 ## Media generation (images and video)
 
 When the model generates an image or a video, the daemon emits a
