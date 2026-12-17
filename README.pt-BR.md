@@ -637,6 +637,12 @@ O gateway expoe sua sessao Muse inteira, entao ele vem travado por padrao:
    documentos/cartoes, dados de saude ou identificadores completos, a menos
    que voce peca explicitamente para lembrar daquele item.
 
+Veja [docs/SECURITY.md](docs/SECURITY.md) para o modelo de ameacas do
+operador, a superficie de prompt injection, os controles existentes e
+as recomendacoes operacionais. Em resumo: a protecao de memoria acima e
+baseada em instrucao e **nao e garantia absoluta** — trate a API key
+local como credencial da sessao Muse inteira.
+
 `/docs`, `/redoc` e `/openapi.json` estao desativados.
 
 ## Estrutura do projeto

@@ -44,6 +44,7 @@ from fastapi.responses import StreamingResponse, JSONResponse, Response
 
 from muse.client import MuseClient, MuseError, _ws_alive
 from muse import bridge, presence, responses_bridge
+from muse import __version__ as MUSE_GATEWAY_VERSION
 from muse import metrics as _metrics
 
 
@@ -564,12 +565,140 @@ class ToolCallFilter:
 
 
 def estimate_tokens(text: str) -> int:
+    """Estimativa deterministica de tokens: ceil(chars / 4).
+
+    O backend Muse nao reporta usage em nenhum evento conhecido
+    (delta.text_append, delta.message_done, task.status e
+    client.invoke nao carregam contagem de entrada/saida), entao o
+    gateway estima o prompt efetivo que monta e o texto/calls que
+    emite. Texto vazio estima 0; qualquer texto nao-vazio estima >= 1.
+    """
     if not text:
         return 0
-    ws = (text.count(" ") + text.count("\n")
-          + text.count("\t") + text.count("\r"))
-    non_space = len(text) - ws
-    return max(1, (non_space + 3) // 4)
+    return (len(text) + 3) // 4
+
+
+def _estimate_json_tokens(value) -> int:
+    """estimate_tokens sobre a representacao JSON compacta do valor."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, default=str,
+                          separators=(",", ":"))
+    except Exception:
+        text = str(value)
+    return estimate_tokens(text)
+
+
+def _attachment_usage_repr(items: list | None) -> list[dict]:
+    """Representacao registrada dos anexos, sem base64 nem URL.
+
+    O prompt ja carrega placeholder/status do anexo; aqui entram so
+    tipo, nome, mime e tamanho aproximado em bytes. O conteudo binario
+    nao e tokenizado pela heuristica (documentado: usage estimado).
+    """
+    out = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        entry = {
+            "type": item.get("type") or "file",
+            "filename": item.get("filename") or "",
+            "mime_type": item.get("mime_type") or "",
+        }
+        data = item.get("data_base64")
+        if isinstance(data, str) and data:
+            entry["bytes"] = (len(data) * 3) // 4
+        out.append(entry)
+    return out
+
+
+def _input_usage_estimate(prompt: str, tools: list | None = None,
+                          items: list | None = None) -> int:
+    """Tokens estimados do prompt efetivo + tools registradas + anexos.
+
+    Tools nao vao no texto do prompt: vao registradas como
+    device_commands, entao a estimativa usa essa representacao
+    (bridge.commands_from_tools), nao o schema cru do cliente.
+    """
+    total = estimate_tokens(prompt or "")
+    if tools:
+        try:
+            registered = bridge.commands_from_tools(tools)
+        except Exception:
+            registered = tools
+        total += _estimate_json_tokens(registered)
+    attachments = _attachment_usage_repr(items)
+    if attachments:
+        total += _estimate_json_tokens(attachments)
+    return max(1, total)
+
+
+def _continuation_input_estimate(body: dict, protocol: str) -> int:
+    """Estimativa de input na continuacao nativa pos tool_result.
+
+    Nesse caminho o gateway nao remonta nem reenvia o prompt: manda so
+    os invoke-results na sessao viva. Para o usage do cliente nao
+    colapsar para o tamanho do ultimo result (e a gestao de contexto
+    continuar enxergando a conversa), estima o historico achatado do
+    request + disciplina + tools, como na rodada nova.
+    """
+    try:
+        if protocol == "openai":
+            tools = bridge.normalize_tools_openai(body.get("tools"))
+            norm = bridge.openai_messages_to_norm(body.get("messages", []))
+        else:
+            tools = bridge.normalize_tools_anthropic(body.get("tools"))
+            norm = bridge.anthropic_messages_to_norm(
+                body.get("system"), body.get("messages", []))
+        prompt = bridge.flatten(norm, bridge.build_tool_map(norm))
+        if AGENT_DISCIPLINE_ENABLED:
+            prompt = AGENT_DISCIPLINE + "\n\n" + prompt + TURN_REMINDER
+        return _input_usage_estimate(
+            prompt, tools, bridge.last_user_attachments(norm))
+    except Exception:
+        # estimativa nunca pode derrubar a continuacao: body com shape
+        # inesperado cai para a representacao JSON crua do request
+        return max(1, _estimate_json_tokens({
+            "system": body.get("system"),
+            "messages": body.get("messages") or [],
+            "tools": body.get("tools") or [],
+        }))
+
+
+def _output_usage_estimate(text: str | None, calls) -> int:
+    """Tokens estimados da saida emitida: texto + nome/args dos calls."""
+    source = text or ""
+    for call in calls or []:
+        if not isinstance(call, dict):
+            continue
+        source += str(call.get("name") or "")
+        source += json.dumps(call.get("arguments") or {},
+                             ensure_ascii=False, default=str)
+    return estimate_tokens(source)
+
+
+def _result_input_tokens(result: dict | None) -> int:
+    """Input estimado registrado pelo motor; nunca zero no usage."""
+    value = (result or {}).get("input_tokens")
+    return max(1, int(value)) if isinstance(value, int) and value else 1
+
+
+def _usage_openai(result: dict | None, text: str | None, calls) -> dict:
+    prompt_tokens = _result_input_tokens(result)
+    completion_tokens = _output_usage_estimate(text, calls)
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "estimated": True,
+    }
+
+
+def _usage_anthropic(result: dict | None, text: str | None, calls) -> dict:
+    return {
+        "input_tokens": _result_input_tokens(result),
+        "output_tokens": _output_usage_estimate(text, calls),
+        "estimated": True,
+    }
 
 
 # ---------------- sessao / client ----------------
@@ -3132,7 +3261,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     Fluxo nativo: registra tools como device_commands; a Muse chama via
     client.invoke; a rodada TERMINA no invoke (o agente cliente executa e
     reenvia com tool results, que viram invoke-result + continuacao).
-    No fim, preenche result: {'text': str, 'calls': list|None}.
+    No fim, preenche result: {'text': str, 'calls': list|None,
+    'input_tokens': int estimado do prompt efetivo}.
 
     Pool: cada conversa roda na sua conexao dedicada (mode auto); a
     continuacao volta SEMPRE pra conexao que recebeu o invoke.
@@ -3143,6 +3273,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     _purge_expired_invokes(pending)
     tool_results = extract_tool_results(body, protocol)
     calls = None
+    result["input_tokens"] = 0
     # muse B3: dedup de URLs de anexo por REQUEST (nao por rodada) —
     # reemissao da mesma presentation na continuacao/nudge nao duplica o
     # anexo (media_seen era local de cada chat_events)
@@ -3245,6 +3376,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                        for r, tr in zip(inv_recs, tool_results) if r]
             print(f"[{_now()}] [round] tool_results={[i[:8] for i, _ in to_send]} "
                   f"session={session_id[:8]} conn={r0['key'][:16]}", flush=True)
+            result["input_tokens"] = _continuation_input_estimate(
+                body, protocol)
             async with pool.acquire(r0["key"],
                                     drop_on_session_error=True) as entry:
                 for r in known:
@@ -3484,6 +3617,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
 
     # ---------- rodada nova ----------
     prompt, tools, items = await build_prompt(body, protocol)
+    result["input_tokens"] = _input_usage_estimate(prompt, tools, items)
     async with pool.acquire(pool_key,
                             drop_on_session_error=conv_key is not None) as entry:
         client = entry.client
@@ -4212,15 +4346,14 @@ async def oa_chat(request: Request):
         "created": int(time.time()), "model": model,
         "choices": [{"index": 0, "message": message,
                      "finish_reason": "tool_calls" if calls else "stop"}],
-        "usage": {"prompt_tokens": 0,
-                  "completion_tokens": estimate_tokens(text or ""),
-                  "total_tokens": estimate_tokens(text or "")},
+        "usage": _usage_openai(result, text, calls),
     }
 
 
 async def _oa_stream(request: Request, body: dict, model: str, include_usage: bool):
     cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     first = True
+    emitted_text = ""
     result: dict = {}
     agen = run_chat_round(request, body, "openai", result)
     try:
@@ -4240,6 +4373,7 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
                 first = False
                 yield _sse(_oa_chunk(cid, model, {"role": "assistant", "content": ""}))
             if kind == "text":
+                emitted_text += val
                 yield _sse(_oa_chunk(cid, model, {"content": val}))
     finally:
         await agen.aclose()
@@ -4264,9 +4398,8 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
         yield ("data: " + json.dumps({
             "id": cid, "object": "chat.completion.chunk",
             "created": int(time.time()), "model": model, "choices": [],
-            "usage": {"prompt_tokens": 0,
-                      "completion_tokens": estimate_tokens(text or ""),
-                      "total_tokens": estimate_tokens(text or "")}}) + "\n\n")
+            "usage": _usage_openai(result, emitted_text, calls)})
+            + "\n\n")
     yield "data: [DONE]\n\n"
 
 
@@ -4281,6 +4414,411 @@ def _sse(obj: dict) -> str:
 
 
 # ---------------- OpenAI: /v1/responses (Responses API) ----------------
+# Opcoes de tools do Responses: o gateway suporta function/custom via
+# device_commands. Built-in tools (web_search, file_search,
+# code_interpreter, computer_use, image_generation, shell etc.) sao
+# rejeitadas com 400 claro em vez de descartadas em silencio.
+# tool_choice=required/forcado/allowed_tools(required) usa o nudge do
+# motor e filtro de registro, mas NAO e garantia do backend: se o
+# modelo terminar sem a chamada, a resposta sai com
+# metadata.gateway_tool_choice="unsatisfied" e log de aviso.
+# tool_choice=none/allowed_tools(none) remove as tools do registro;
+# invoke residual (registro antigo na conexao) vira erro, nao sucesso.
+# parallel_tool_calls=false e max_tool_calls sao conferidos na saida:
+# violacao vira 400 no nao-stream e response.failed no stream (o 200
+# SSE ja foi commitado). strict=true e format de custom sao aceitos,
+# mas a imposicao do schema/formato nao e garantida (log de aviso).
+# include e campos de geracao sem equivalente no backend (reasoning,
+# temperature, top_p, max_output_tokens, text, truncation,
+# service_tier, safety_identifier, stream_options) sao ignorados com
+# log de aviso, nunca em silencio.
+_RESPONSES_SUPPORTED_TOOL_TYPES = {"function", "custom"}
+_RESPONSES_IGNORED_FIELDS = (
+    "reasoning", "temperature", "top_p", "max_output_tokens", "text",
+    "truncation", "service_tier", "safety_identifier", "stream_options",
+)
+
+
+def _ascii_label(value) -> str:
+    """Rotulo seguro para mensagem de erro ASCII (sem ecoar input cru)."""
+    if isinstance(value, str) and re.fullmatch(
+            r"[A-Za-z0-9_.:-]{1,80}", value):
+        return value
+    return "unknown"
+
+
+def _responses_warn(message: str) -> None:
+    print(f"[responses] AVISO {message}", flush=True)
+
+
+def _validate_responses_tool_options(body) -> str | None:
+    """Valida opcoes de tools do Responses; retorna erro ASCII ou None.
+
+    Roda ANTES da conversao do bridge: tipo de tool nao suportado e
+    schema malformado viram 400 claro em vez de descarte silencioso.
+    Opcoes aceitas mas nao impostas geram log de aviso.
+    """
+    if not isinstance(body, dict):
+        return None
+    warnings: list[str] = []
+
+    parallel = body.get("parallel_tool_calls")
+    if parallel is not None and not isinstance(parallel, bool):
+        return "parallel_tool_calls must be a boolean"
+    max_tool_calls = body.get("max_tool_calls")
+    if max_tool_calls is not None and (
+            isinstance(max_tool_calls, bool)
+            or not isinstance(max_tool_calls, int)
+            or max_tool_calls < 0):
+        return "max_tool_calls must be a non-negative integer"
+
+    include = body.get("include")
+    if include is not None:
+        if not isinstance(include, list) or not all(
+                isinstance(item, str) for item in include):
+            return "include must be an array of strings"
+        if include:
+            labels = ", ".join(_ascii_label(item) for item in include)
+            warnings.append(f"include ignorado pelo gateway: {labels}")
+
+    ignored = [field for field in _RESPONSES_IGNORED_FIELDS
+               if body.get(field) not in (None, {}, [])]
+    if ignored:
+        warnings.append("campos ignorados pelo gateway: "
+                        + ", ".join(ignored))
+
+    tools = body.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list):
+            return "tools must be an array"
+        seen_names: set[str] = set()
+        seen_command_ids: dict[str, str] = {}
+        for index, tool in enumerate(tools):
+            if not isinstance(tool, dict):
+                return f"tools[{index}] must be an object"
+            tool_type = tool.get("type")
+            if tool_type not in _RESPONSES_SUPPORTED_TOOL_TYPES:
+                return (
+                    f"unsupported tool type '{_ascii_label(tool_type)}': "
+                    "this gateway supports function and custom tools "
+                    "only; built-in tools such as web_search, "
+                    "file_search, code_interpreter and computer_use "
+                    "are not supported")
+            name = tool.get("name")
+            if not isinstance(name, str) or not name:
+                return f"tools[{index}].name must be a non-empty string"
+            if name in seen_names:
+                return "duplicate tool name in tools"
+            seen_names.add(name)
+            command_id = bridge._command_id(name)
+            if command_id in seen_command_ids:
+                return "tool names collide after command id normalization"
+            seen_command_ids[command_id] = name
+            description = tool.get("description")
+            if description is not None and not isinstance(description, str):
+                return f"tools[{index}].description must be a string"
+            if tool_type == "function":
+                params = tool.get("parameters")
+                if params is None:
+                    params = {}
+                if not isinstance(params, dict):
+                    return f"tools[{index}].parameters must be an object"
+                if params.get("type") not in (None, "object"):
+                    return (f"tools[{index}].parameters.type "
+                            "must be 'object'")
+                properties = params.get("properties")
+                if properties is None:
+                    properties = {}
+                if not isinstance(properties, dict) or not all(
+                        isinstance(spec, dict)
+                        for spec in properties.values()):
+                    return (f"tools[{index}].parameters.properties "
+                            "must be an object of schema objects")
+                required = params.get("required")
+                if required is None:
+                    required = []
+                if not isinstance(required, list) or not all(
+                        isinstance(item, str) for item in required):
+                    return (f"tools[{index}].parameters.required "
+                            "must be an array of strings")
+                if properties and any(item not in properties
+                                      for item in required):
+                    return (f"tools[{index}].parameters.required must "
+                            "name declared properties")
+                additional = params.get("additionalProperties")
+                if additional is not None and not isinstance(
+                        additional, (bool, dict)):
+                    return (f"tools[{index}].parameters."
+                            "additionalProperties must be a boolean "
+                            "or an object")
+                strict = tool.get("strict")
+                if strict is not None and not isinstance(strict, bool):
+                    return f"tools[{index}].strict must be a boolean"
+                if strict is True:
+                    warnings.append(
+                        "strict=true aceito, mas a imposicao do schema "
+                        "nao e garantida pelo gateway")
+            else:  # custom
+                fmt = tool.get("format")
+                if fmt is not None and not isinstance(fmt, dict):
+                    return f"tools[{index}].format must be an object"
+                if fmt:
+                    warnings.append(
+                        "format de tool custom aceito, mas nao imposto "
+                        "pelo gateway")
+
+    tool_choice = body.get("tool_choice")
+    if isinstance(tool_choice, dict):
+        choice_type = tool_choice.get("type")
+        if choice_type == "allowed_tools":
+            entries = tool_choice.get("tools")
+            if isinstance(entries, list):
+                for entry in entries:
+                    entry_type = (entry.get("type") or "function"
+                                  if isinstance(entry, dict)
+                                  else "function")
+                    if entry_type not in _RESPONSES_SUPPORTED_TOOL_TYPES:
+                        return (
+                            "unsupported tool type in "
+                            f"tool_choice.allowed_tools: "
+                            f"'{_ascii_label(entry_type)}'; this gateway "
+                            "supports function and custom tools only")
+        elif choice_type not in (None, "function", "custom",
+                                 "allowed_tools"):
+            return (
+                f"unsupported tool_choice type "
+                f"'{_ascii_label(choice_type)}': this gateway supports "
+                "function and custom tools only")
+
+    for warning in warnings:
+        _responses_warn(warning)
+    return None
+
+
+def _apply_responses_tool_choice(chat: dict, meta: dict) -> str | None:
+    """Aplica tool_choice ao registro de tools; erro ASCII ou None.
+
+    Forcado/allowed filtram o que sera registrado como device_commands
+    (o modelo nao recebe as demais). none remove o registro. required
+    sem tool disponivel e referencia inexistente viram 400 claro.
+    """
+    tools = chat.get("tools") or []
+    by_name = {tool["function"]["name"]: tool for tool in tools}
+    echo_types = {tool.get("name"): tool.get("type")
+                  for tool in meta.get("tools") or []}
+    echo = meta.get("tool_choice") or "auto"
+
+    if echo == "none":
+        chat.pop("tools", None)
+        _responses_warn(
+            "tool_choice=none: tools removidas do registro; invoke "
+            "residual vira erro")
+        return None
+    if echo == "required":
+        if not tools:
+            return ("tool_choice=required requires at least one "
+                    "function or custom tool")
+        _responses_warn(
+            "tool_choice=required nao e garantido pelo backend; "
+            "o gateway usa nudge e marca a resposta se nao houver "
+            "chamada")
+        return None
+    if not isinstance(echo, dict):
+        return None
+
+    choice_type = echo.get("type")
+    if choice_type in _RESPONSES_SUPPORTED_TOOL_TYPES:
+        name = echo.get("name")
+        if name not in by_name or echo_types.get(name) != choice_type:
+            return ("tool_choice references a tool that is not "
+                    "declared in tools")
+        chat["tools"] = [by_name[name]]
+        _responses_warn(
+            "tool_choice forcado nao e garantido pelo backend; "
+            "registro filtrado para a tool exigida e nudge ativo")
+        return None
+
+    if choice_type == "allowed_tools":
+        mode = echo.get("mode") or "auto"
+        allowed_names: list[str] = []
+        for entry in echo.get("tools") or []:
+            entry_name = entry.get("name") if isinstance(entry, dict) else None
+            entry_type = (entry.get("type") or "function"
+                          if isinstance(entry, dict) else "function")
+            if entry_name not in by_name or \
+                    echo_types.get(entry_name) != entry_type:
+                return ("tool_choice.allowed_tools references a tool "
+                        "that is not declared in tools")
+            allowed_names.append(entry_name)
+        if mode == "none":
+            chat.pop("tools", None)
+            _responses_warn(
+                "tool_choice.allowed_tools mode=none: tools removidas "
+                "do registro; invoke residual vira erro")
+            return None
+        allowed = set(allowed_names)
+        chat["tools"] = [tool for tool in tools
+                         if tool["function"]["name"] in allowed]
+        if mode == "required" and not chat["tools"]:
+            return ("tool_choice.allowed_tools mode=required requires "
+                    "at least one allowed tool")
+        if mode == "required":
+            _responses_warn(
+                "tool_choice.allowed_tools mode=required nao e "
+                "garantido pelo backend; registro filtrado e nudge "
+                "ativo")
+    return None
+
+
+def _responses_tool_call_violation(meta: dict, calls) -> str | None:
+    """Violacao pos-turno das opcoes de tools; mensagem ASCII ou None."""
+    if not calls:
+        return None
+    echo = meta.get("tool_choice") or "auto"
+    if echo == "none" or (isinstance(echo, dict)
+                          and echo.get("type") == "allowed_tools"
+                          and echo.get("mode") == "none"):
+        return ("tool_choice=none was requested, but the model "
+                "attempted a tool call; the call was not delivered")
+    if meta.get("parallel_tool_calls") is False and len(calls) > 1:
+        return ("parallel_tool_calls=false was requested, but the "
+                f"model attempted {len(calls)} tool calls in one "
+                "turn; the calls were not delivered")
+    max_tool_calls = meta.get("max_tool_calls")
+    if isinstance(max_tool_calls, int) and len(calls) > max_tool_calls:
+        return (f"max_tool_calls={max_tool_calls} was requested, but "
+                f"the model attempted {len(calls)} tool calls; the "
+                "calls were not delivered")
+    if isinstance(echo, dict) and echo.get("type") in \
+            _RESPONSES_SUPPORTED_TOOL_TYPES:
+        if any(call.get("name") != echo.get("name") for call in calls):
+            return ("a specific tool was forced by tool_choice, but "
+                    "the model attempted a different tool; the call "
+                    "was not delivered")
+    if isinstance(echo, dict) and echo.get("type") == "allowed_tools":
+        allowed = {entry.get("name") for entry in echo.get("tools") or []
+                   if isinstance(entry, dict)}
+        if any(call.get("name") not in allowed for call in calls):
+            return ("tool_choice.allowed_tools restricted the tools, "
+                    "but the model attempted a tool outside the "
+                    "allowed set; the call was not delivered")
+    return None
+
+
+def _responses_tool_choice_unsatisfied(meta: dict, calls) -> bool:
+    """True se required/forcado terminou sem a chamada exigida.
+
+    Na perna de tool_result o texto final e o entregavel esperado,
+    entao ausencia de nova chamada nao e insatisfacao.
+    """
+    if meta.get("tool_result_leg"):
+        return False
+    echo = meta.get("tool_choice") or "auto"
+    if echo == "required":
+        return not calls
+    if isinstance(echo, dict):
+        if echo.get("type") in _RESPONSES_SUPPORTED_TOOL_TYPES:
+            return not any(call.get("name") == echo.get("name")
+                           for call in calls or [])
+        if echo.get("type") == "allowed_tools" and \
+                echo.get("mode") == "required":
+            return not calls
+    return False
+
+
+def _mark_responses_tool_choice_unsatisfied(response: dict, meta: dict,
+                                            calls) -> None:
+    if not _responses_tool_choice_unsatisfied(meta, calls):
+        return
+    _responses_warn(
+        "tool_choice exigido terminou sem a chamada requerida; "
+        "resposta marcada com gateway_tool_choice=unsatisfied")
+    metadata = response.get("metadata")
+    metadata = dict(metadata) if isinstance(metadata, dict) else {}
+    metadata["gateway_tool_choice"] = "unsatisfied"
+    response["metadata"] = metadata
+
+
+def _finalize_responses_usage(response: dict, result: dict | None) -> None:
+    """Usage Responses estimado e consistente no response object."""
+    usage = response.get("usage")
+    if not isinstance(usage, dict):
+        return
+    input_tokens = (result or {}).get("input_tokens")
+    if not isinstance(input_tokens, int) or not input_tokens:
+        input_tokens = usage.get("input_tokens") or 1
+    output_source = ""
+    for item in response.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "message":
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and \
+                        part.get("type") == "output_text":
+                    output_source += part.get("text") or ""
+        elif item.get("type") == "function_call":
+            output_source += str(item.get("name") or "")
+            output_source += str(item.get("arguments") or "")
+        elif item.get("type") == "custom_tool_call":
+            output_source += str(item.get("name") or "")
+            output_source += str(item.get("input") or "")
+    output_tokens = estimate_tokens(output_source) or \
+        usage.get("output_tokens") or 0
+    response["usage"] = {
+        **usage,
+        "input_tokens": max(1, int(input_tokens)),
+        "output_tokens": int(output_tokens),
+        "total_tokens": max(1, int(input_tokens)) + int(output_tokens),
+        "estimated": True,
+    }
+
+
+async def _discard_responses_invokes(calls, reason: str) -> None:
+    """Descarta invokes nao entregues e destrava o backend."""
+    pending: dict = state.setdefault("pending_invokes", {})
+    for call in calls or []:
+        invoke_id = call.get("id") if isinstance(call, dict) else None
+        if not invoke_id:
+            continue
+        record = pending.pop(invoke_id, None)
+        entry = record.get("entry") if isinstance(record, dict) else None
+        if entry is None:
+            continue
+        entry.pending_invoke_ids.discard(invoke_id)
+        client = entry.client
+        if client.ws is not None and not client._closed:
+            await _send_expired_error(client, invoke_id, reason)
+
+
+def _parse_responses_sse(event: str) -> dict | None:
+    """Evento SSE do bridge -> payload dict, ou None (ping/comentario)."""
+    if not isinstance(event, str) or not event.startswith("event:"):
+        return None
+    data_lines = [line[5:].lstrip() for line in event.splitlines()
+                  if line.startswith("data:")]
+    if not data_lines:
+        return None
+    try:
+        payload = json.loads("\n".join(data_lines))
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _is_responses_call_event(payload: dict) -> bool:
+    event_type = payload.get("type")
+    if event_type in ("response.function_call_arguments.delta",
+                      "response.function_call_arguments.done",
+                      "response.custom_tool_call_input.delta",
+                      "response.custom_tool_call_input.done"):
+        return True
+    item = payload.get("item")
+    return (event_type in ("response.output_item.added",
+                           "response.output_item.done")
+            and isinstance(item, dict)
+            and item.get("type") in ("function_call",
+                                     "custom_tool_call"))
+
 # Bridge puro em muse/responses_bridge.py (spec v2): converte pro body
 # Chat Completions e roda o MESMO motor com protocol "openai". Auth/
 # host/CORS vem do middleware global; openapi_url=None, sem registro
@@ -4292,13 +4830,25 @@ async def responses_api(request: Request):
         body = await request.json()
     except Exception:
         return _oa_err(400, "invalid JSON", "invalid_request_error")
+    tool_error = _validate_responses_tool_options(body)
+    if tool_error:
+        return _oa_err(400, tool_error, "invalid_request_error")
     try:
         chat = responses_bridge.responses_request_to_openai(body)
     except ValueError as e:
         return _oa_err(400, str(e), "invalid_request_error")
     meta = chat.pop("_responses_meta")
+    meta["max_tool_calls"] = body.get("max_tool_calls") \
+        if isinstance(body, dict) else None
+    meta["tool_result_leg"] = bool(
+        extract_tool_results(chat, "openai"))
+    tool_error = _apply_responses_tool_choice(chat, meta)
+    if tool_error:
+        return _oa_err(400, tool_error, "invalid_request_error")
     # usage de input estimado sobre o prompt convertido + tools:
-    # nunca zero, senao o Codex nunca compacta o contexto
+    # nunca zero, senao o Codex nunca compacta o contexto. O motor
+    # sobrescreve com o prompt efetivo (disciplina + flatten + tools
+    # registradas + anexos) em result["input_tokens"].
     meta["input_tokens"] = estimate_tokens(json.dumps(
         {"messages": chat["messages"], "tools": chat.get("tools") or []},
         ensure_ascii=False))
@@ -4327,11 +4877,19 @@ async def responses_api(request: Request):
     text, calls = result.get("text", ""), result.get("calls")
     if not text and not calls:
         return _oa_err(502, "resposta vazia do Muse", "api_error")
+    violation = _responses_tool_call_violation(meta, calls)
+    if violation:
+        _responses_warn(violation)
+        await _discard_responses_invokes(calls, violation)
+        return _oa_err(400, violation, "invalid_request_error")
     responses_bridge.remember_response(
         meta["response_id"],
         responses_bridge.messages_for_store(chat["messages"], text, calls))
-    return responses_bridge.norm_output_to_response(
+    response = responses_bridge.norm_output_to_response(
         text, calls, meta, estimator=estimate_tokens)
+    _finalize_responses_usage(response, result)
+    _mark_responses_tool_choice_unsatisfied(response, meta, calls)
+    return response
 
 
 async def _resp_stream(request: Request, chat: dict, meta: dict):
@@ -4339,6 +4897,11 @@ async def _resp_stream(request: Request, chat: dict, meta: dict):
     agen = run_chat_round(request, chat, "openai", result)
 
     def _store(text, calls):
+        # violacao de opcao de tools nao entra no store de
+        # previous_response_id: o cliente recebe failed, nao um turno
+        # continuavel com calls que ele nao viu.
+        if _responses_tool_call_violation(meta, calls):
+            return
         responses_bridge.remember_response(
             meta["response_id"],
             responses_bridge.messages_for_store(
@@ -4347,14 +4910,58 @@ async def _resp_stream(request: Request, chat: dict, meta: dict):
     meta["on_complete"] = _store
     gen = responses_bridge.response_stream_events(
         agen, result, meta, estimator=estimate_tokens)
+    # Eventos de call ficam retidos ate o completed: so no fim da
+    # para conferir parallel_tool_calls=false/max_tool_calls/none/
+    # forcado/allowed sem ja ter entregue a chamada violadora ao
+    # cliente. Texto continua streamando normalmente.
+    buffered_calls: list[str] = []
+    buffered_seq: int | None = None
     try:
         async for event in gen:
+            payload = _parse_responses_sse(event)
+            if payload is not None and _is_responses_call_event(payload):
+                if buffered_seq is None:
+                    seq = payload.get("sequence_number")
+                    buffered_seq = seq if isinstance(seq, int) else None
+                buffered_calls.append(event)
+                continue
+            if payload is not None and \
+                    payload.get("type") == "response.completed":
+                calls = result.get("calls")
+                violation = _responses_tool_call_violation(meta, calls)
+                if violation:
+                    _responses_warn(violation)
+                    await _discard_responses_invokes(calls, violation)
+                    if buffered_seq is not None:
+                        meta["_seq"] = buffered_seq
+                    yield responses_bridge.failed_sse(
+                        meta, ValueError(violation))
+                    return
+                for buffered in buffered_calls:
+                    yield buffered
+                buffered_calls.clear()
+                response = payload.get("response")
+                if isinstance(response, dict):
+                    _finalize_responses_usage(response, result)
+                    _mark_responses_tool_choice_unsatisfied(
+                        response, meta, calls)
+                    yield ("event: response.completed\ndata: "
+                           + json.dumps(payload, ensure_ascii=False)
+                           + "\n\n")
+                else:
+                    yield event
+                continue
+            if payload is not None and \
+                    payload.get("type") == "response.failed":
+                buffered_calls.clear()
             yield event
     except Exception as e:
         # o bridge ja converte erro do motor em response.failed; aqui
-        # so cai bug do proprio formatador — ainda assim, failed em
+        # so cai bug do proprio formatador - ainda assim, failed em
         # vez de derrubar o stream sem evento terminal
         if not meta.get("failed"):
+            if buffered_seq is not None:
+                meta["_seq"] = buffered_seq
             yield responses_bridge.failed_sse(meta, e)
     finally:
         await gen.aclose()
@@ -4441,7 +5048,7 @@ async def anthropic_messages(request: Request):
     return {
         "id": mid, "type": "message", "role": "assistant", "model": model,
         "content": content, "stop_reason": stop, "stop_sequence": None,
-        "usage": {"input_tokens": 0, "output_tokens": estimate_tokens(text or "")},
+        "usage": _usage_anthropic(result, text, calls),
     }
 
 
@@ -4453,10 +5060,12 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
         return ev("message_start", {"type": "message_start", "message": {
             "id": mid, "type": "message", "role": "assistant", "model": model,
             "content": [], "stop_reason": None, "stop_sequence": None,
-            "usage": {"input_tokens": 0, "output_tokens": 1}}})
+            "usage": {"input_tokens": _result_input_tokens(result),
+                      "output_tokens": 1, "estimated": True}}})
 
     started = False
     block_open = False
+    emitted_text = ""
     result: dict = {}
     agen = run_chat_round(request, body, "anthropic", result)
     try:
@@ -4478,6 +5087,7 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
                     yield ev("content_block_start", {
                         "type": "content_block_start", "index": 0,
                         "content_block": {"type": "text", "text": ""}})
+                emitted_text += val
                 yield ev("content_block_delta", {
                     "type": "content_block_delta", "index": 0,
                     "delta": {"type": "text_delta", "text": val}})
@@ -4512,7 +5122,7 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
     yield ev("message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-        "usage": {"output_tokens": estimate_tokens(text or "")}})
+        "usage": _usage_anthropic(result, emitted_text, calls)})
     yield ev("message_stop", {"type": "message_stop"})
 
 
@@ -4578,7 +5188,7 @@ async def healthz():
             client = entry.client
             status, body = await client.request("GET", "/identity", timeout=15)
             return {"ok": status == 200, "vm_id": client._vm_id,
-                    "noise": client.ws is not None, "version": "0.5.0",
+                    "noise": client.ws is not None, "version": MUSE_GATEWAY_VERSION,
                     "pool": pool.stats(), "rescue": dict(_RESCUE),
                     "keepalive": dict(_KEEPALIVE),
                     "media": dict(_MEDIA_STATS),

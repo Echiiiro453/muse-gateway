@@ -633,6 +633,12 @@ default:
    health data or full identifiers in its memory unless you explicitly ask it
    to remember that specific item.
 
+See [docs/SECURITY.md](docs/SECURITY.md) for the operator threat model,
+the prompt-injection surface, existing controls and operational
+recommendations. In short: the memory protection above is
+instruction-based and is **not an absolute guarantee** — treat the local
+API key as a credential for the whole Muse session.
+
 `/docs`, `/redoc` and `/openapi.json` are disabled.
 
 ## Project structure

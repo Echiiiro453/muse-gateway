@@ -740,6 +740,376 @@ def test_openai_responses_tool_call_round_trip(gateway_env):
 
 
 # ======================================================================
+# OpenAI Responses: opcoes de tools (built-in, tool_choice, parallel)
+# ======================================================================
+
+def _responses_function_tool(name: str) -> dict:
+    return {
+        "type": "function",
+        "name": name,
+        "description": f"Ferramenta {name}",
+        "parameters": {
+            "type": "object",
+            "properties": {"sku": {"type": "string"}},
+            "required": ["sku"],
+        },
+    }
+
+
+@pytest.mark.parametrize("tool_type", [
+    "web_search",
+    "web_search_preview",
+    "file_search",
+    "code_interpreter",
+    "computer_use_preview",
+    "image_generation",
+])
+def test_responses_builtin_tool_rejeitada_400(gateway_env, tool_type):
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.BadRequestError) as exc_info:
+                await client.responses.create(
+                    model="muse",
+                    input="Use a ferramenta",
+                    tools=[{"type": tool_type}],
+                )
+            assert exc_info.value.status_code == 400
+            message = str(exc_info.value)
+            assert "unsupported tool type" in message
+            assert "function and custom" in message
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tool", [
+    {"type": "function", "name": "quebrada",
+     "parameters": {"type": "object",
+                    "properties": {"sku": "string"}}},
+    {"type": "function", "name": "quebrada",
+     "parameters": {"type": "object",
+                    "properties": {"sku": {"type": "string"}},
+                    "required": ["ausente"]}},
+    {"type": "function",
+     "parameters": {"type": "object", "properties": {}}},
+])
+def test_responses_schema_invalido_rejeitado_400(gateway_env, tool):
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.BadRequestError) as exc_info:
+                await client.responses.create(
+                    model="muse",
+                    input="Use a ferramenta",
+                    tools=[tool],
+                )
+            assert exc_info.value.status_code == 400
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
+
+
+def test_responses_tool_choice_required_sem_tools_400(gateway_env):
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.BadRequestError) as exc_info:
+                await client.responses.create(
+                    model="muse",
+                    input="Chame uma ferramenta",
+                    tool_choice="required",
+                )
+            assert exc_info.value.status_code == 400
+            assert "tool_choice=required" in str(exc_info.value)
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
+
+
+def test_responses_tool_choice_forcado_inexistente_400(gateway_env):
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.BadRequestError) as exc_info:
+                await client.responses.create(
+                    model="muse",
+                    input="Chame a ferramenta",
+                    tools=[_responses_function_tool("lookup_price")],
+                    tool_choice={"type": "function", "name": "ausente"},
+                )
+            assert exc_info.value.status_code == 400
+            assert "not declared" in str(exc_info.value)
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
+
+
+def test_responses_tool_choice_forcado_filtra_registro(gateway_env):
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-forced-1",
+        command_id="lookup_price",
+        params={"sku": "ABC-123"},
+    ))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await client.responses.create(
+                model="muse",
+                input="Quanto custa ABC-123?",
+                tools=[_responses_function_tool("lookup_price"),
+                       _responses_function_tool("other_tool")],
+                tool_choice={"type": "function",
+                             "name": "lookup_price"},
+            )
+            calls = [o for o in resp.output if o.type == "function_call"]
+            assert [c.name for c in calls] == ["lookup_price"]
+            registrations = gateway_env.recorded_registrations
+            assert len(registrations) == 1
+            assert sorted(registrations[0]["wanted"]) == ["lookup_price"]
+
+    asyncio.run(run())
+
+
+def test_responses_allowed_tools_filtra_registro(gateway_env):
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-allowed-1",
+        command_id="lookup_price",
+        params={"sku": "ABC-123"},
+    ))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await client.responses.create(
+                model="muse",
+                input="Quanto custa ABC-123?",
+                tools=[_responses_function_tool("lookup_price"),
+                       _responses_function_tool("other_tool")],
+                tool_choice={
+                    "type": "allowed_tools",
+                    "mode": "required",
+                    "tools": [{"type": "function",
+                               "name": "lookup_price"}],
+                },
+            )
+            calls = [o for o in resp.output if o.type == "function_call"]
+            assert [c.name for c in calls] == ["lookup_price"]
+            registrations = gateway_env.recorded_registrations
+            assert sorted(registrations[0]["wanted"]) == ["lookup_price"]
+
+    asyncio.run(run())
+
+
+def test_responses_custom_forcado_continua_suportado(gateway_env):
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-custom-1",
+        command_id="apply_patch",
+        params={"input": "*** Begin Patch"},
+    ))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await client.responses.create(
+                model="muse",
+                input="Aplique o patch",
+                tools=[
+                    {"type": "custom", "name": "apply_patch",
+                     "description": "Aplica patch"},
+                    _responses_function_tool("lookup_price"),
+                ],
+                tool_choice={"type": "custom", "name": "apply_patch"},
+            )
+            calls = [o for o in resp.output
+                     if o.type == "custom_tool_call"]
+            assert len(calls) == 1
+            assert calls[0].name == "apply_patch"
+            registrations = gateway_env.recorded_registrations
+            assert sorted(registrations[0]["wanted"]) == ["apply_patch"]
+
+    asyncio.run(run())
+
+
+def test_responses_required_sem_chamada_marca_unsatisfied(
+        gateway_env, capsys):
+    # turno inicial + 2 nudges do motor, todos so texto (confabulacao)
+    for _ in range(3):
+        gateway_env.chat_script.append(
+            _text_events("O preco e R$ 49,90."))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await client.responses.create(
+                model="muse",
+                input="Quanto custa ABC-123?",
+                tools=[_responses_function_tool("lookup_price")],
+                tool_choice="required",
+            )
+            assert [o for o in resp.output
+                    if o.type == "function_call"] == []
+            assert resp.metadata["gateway_tool_choice"] == "unsatisfied"
+
+    asyncio.run(run())
+    assert "gateway_tool_choice=unsatisfied" in capsys.readouterr().out
+
+
+def test_responses_tool_choice_none_remove_registro_e_rejeita_invoke(
+        gateway_env):
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-none-1",
+        command_id="lookup_price",
+        params={"sku": "ABC-123"},
+    ))
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.BadRequestError) as exc_info:
+                await client.responses.create(
+                    model="muse",
+                    input="Responda sem ferramenta",
+                    tools=[_responses_function_tool("lookup_price")],
+                    tool_choice="none",
+                )
+            assert exc_info.value.status_code == 400
+            assert "tool_choice=none" in str(exc_info.value)
+            assert gateway_env.recorded_registrations == []
+            assert server.state["pending_invokes"] == {}
+
+    asyncio.run(run())
+
+
+def _two_invoke_events():
+    return (
+        _invoke_events("inv-parallel-1", "lookup_price",
+                       {"sku": "ABC-123"})
+        + _invoke_events("inv-parallel-2", "lookup_price",
+                         {"sku": "XYZ-789"}))
+
+
+def test_responses_parallel_false_multiplos_invokes_400(gateway_env):
+    gateway_env.chat_script.append(_two_invoke_events())
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.BadRequestError) as exc_info:
+                await client.responses.create(
+                    model="muse",
+                    input="Consulte os dois precos",
+                    tools=[_responses_function_tool("lookup_price")],
+                    parallel_tool_calls=False,
+                )
+            assert exc_info.value.status_code == 400
+            assert "parallel_tool_calls=false" in str(exc_info.value)
+            assert server.state["pending_invokes"] == {}
+
+    asyncio.run(run())
+
+
+def test_responses_parallel_false_stream_vira_failed(gateway_env):
+    gateway_env.chat_script.append(_two_invoke_events())
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            stream = await client.responses.create(
+                model="muse",
+                input="Consulte os dois precos",
+                tools=[_responses_function_tool("lookup_price")],
+                parallel_tool_calls=False,
+                stream=True,
+            )
+            events = [ev async for ev in stream]
+            failed = [ev for ev in events if ev.type == "response.failed"]
+            assert len(failed) == 1
+            assert "parallel_tool_calls=false" in \
+                failed[0].response.error.message
+            delivered_calls = [
+                ev for ev in events
+                if ev.type == "response.output_item.done"
+                and ev.item.type == "function_call"]
+            assert delivered_calls == []
+            assert server.state["pending_invokes"] == {}
+
+    asyncio.run(run())
+
+
+def test_responses_parallel_true_multiplos_invokes_noop(gateway_env):
+    gateway_env.chat_script.append(_two_invoke_events())
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await client.responses.create(
+                model="muse",
+                input="Consulte os dois precos",
+                tools=[_responses_function_tool("lookup_price")],
+                parallel_tool_calls=True,
+            )
+            calls = [o for o in resp.output if o.type == "function_call"]
+            assert [c.call_id for c in calls] == [
+                "inv-parallel-1", "inv-parallel-2"]
+
+    asyncio.run(run())
+
+
+def test_responses_max_tool_calls_violado_400(gateway_env):
+    gateway_env.chat_script.append(_two_invoke_events())
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.BadRequestError) as exc_info:
+                await client.responses.create(
+                    model="muse",
+                    input="Consulte os dois precos",
+                    tools=[_responses_function_tool("lookup_price")],
+                    max_tool_calls=1,
+                )
+            assert exc_info.value.status_code == 400
+            assert "max_tool_calls=1" in str(exc_info.value)
+            assert server.state["pending_invokes"] == {}
+
+    asyncio.run(run())
+
+
+def test_responses_strict_e_include_avisam_sem_quebrar(
+        gateway_env, capsys):
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-strict-1",
+        command_id="lookup_price",
+        params={"sku": "ABC-123"},
+    ))
+    _, client = _make_openai()
+    tool = _responses_function_tool("lookup_price")
+    tool["strict"] = True
+
+    async def run():
+        async with client:
+            resp = await client.responses.create(
+                model="muse",
+                input="Quanto custa ABC-123?",
+                tools=[tool],
+                include=["reasoning.encrypted_content"],
+            )
+            calls = [o for o in resp.output if o.type == "function_call"]
+            assert len(calls) == 1
+
+    asyncio.run(run())
+    out = capsys.readouterr().out
+    assert "strict=true" in out
+    assert "include ignorado" in out
+
+
+# ======================================================================
 # Anthropic SDK
 # ======================================================================
 
