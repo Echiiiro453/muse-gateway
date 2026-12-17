@@ -408,12 +408,20 @@ O `chat/stream` aceita `items` multimodais junto com o `message`:
 {"type": "image", "mime_type": "image/png", "data_base64": "<base64>", "filename": "foto.png"}
 ```
 
-As imagens sao ingeridas na media library da VM e o modelo as ve. O gateway
-extrai imagens dos formatos OpenAI (`image_url` com data URL ou URL remota) e
-Anthropic (`image` block base64); as imagens da ultima mensagem user viram
-items nativos, as antigas viram placeholders no historico achatado (a sessao
-Muse ja lembra delas). URLs remotas sao baixadas no server; imagens inline
-tem limite de ~10 MB.
+Os anexos sao ingeridos na media library da VM e o modelo os ve. O gateway
+extrai dos formatos OpenAI (`image_url`/`input_image` com data URL ou URL
+remota, `file`/`input_file` com `file_data` em data URL ou base64 cru, ou
+`file_url` -- shapes do Chat Completions e do Responses) e Anthropic (blocks
+`image` e `document` base64/url/text); os anexos da ultima mensagem user
+viram items nativos, os antigos viram placeholders no historico achatado (a
+sessao Muse ja lembra deles). URLs remotas sao baixadas no server (so IP
+publico, portas 80/443, conectando no IP validado). Limites: ~10 MB por
+anexo, 10 anexos e 25 MB no total por turno, e allowlist de MIME
+(png/jpeg/webp/gif/bmp/heic/avif/tiff, pdf, txt/md/csv/json, docx/xlsx/pptx;
+svg/zip fora) validada por magic bytes -- o
+que ficar fora, e `file_id` de outro provedor que o gateway nao resolve,
+vira placeholder visivel `[file unavailable: ...]` em vez de sumir em
+silencio.
 
 ## Geracao de midia (imagem e video)
 

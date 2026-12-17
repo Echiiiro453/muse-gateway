@@ -14,11 +14,12 @@ invoke nativo, schema aninhado achatado, etc.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import uuid
 
-from muse.bridge import _command_id
+from muse.bridge import _command_id, _safe_filename
 from muse.response_store import MAX_BYTES, MAX_ENTRIES, TTL_S, ResponseStore
 
 # Campos conhecidos do request Responses: os ignorados sao aceitos em
@@ -151,14 +152,15 @@ def _image_url_of(part: dict) -> str:
     return url if isinstance(url, str) else ""
 
 
-def _parts_to_text_and_images(parts: list):
+def _parts_to_text_and_images(parts: list, *, for_tool: bool = False):
     """Parts Responses -> (texto concatenado, [urls de imagem], ordem).
 
-    ordem = lista de ('text', str) | ('image', url) pra montar o
-    content multimodal OpenAI na ordem original quando ha imagem.
+    ordem = ('text', str) | ('image', url) | ('file', part). Em tool
+    output (for_tool) anexo nunca vira item nativo (continue_turn nao
+    aceita): placeholder unavailable honesto, sem base64 no texto.
     """
     texts, images, order = [], [], []
-    for p in parts:
+    for p in parts[:200]:
         if not isinstance(p, dict):
             _log(f"part nao-dict ignorada: {type(p).__name__}")
             continue
@@ -174,16 +176,40 @@ def _parts_to_text_and_images(parts: list):
                 texts.append(t)
                 order.append(("text", t))
         elif ptype == "input_image":
+            if for_tool:
+                t = "[image unavailable: tool output]"
+                texts.append(t)
+                order.append(("text", t))
+                continue
             url = _image_url_of(p)
             if url:
                 images.append(url)
                 order.append(("image", url))
             else:
-                _log("input_image sem image_url ignorada")
+                t = "[image unavailable]"
+                texts.append(t)
+                order.append(("text", t))
         elif ptype == "input_file":
-            # placeholder visivel: silencio aqui provoca confabulacao
-            name = p.get("filename") or p.get("file_id") or "arquivo"
-            t = f"[file attached: {name}]"
+            # FILE-INLINE-77: file_data/file_url viram part OpenAI file
+            # (bridge.py parseia e gera placeholder neutro); file_id de
+            # outro provedor e tool output: unavailable visivel, nunca
+            # "attached" afirmando anexo que nao vai.
+            label = _safe_filename(p.get("filename"), "arquivo")
+            if (p.get("file_data") or p.get("file_url")) and not for_tool:
+                part = {"type": "input_file"}
+                for k in ("filename", "file_data", "file_url"):
+                    if p.get(k):
+                        part[k] = p[k]
+                order.append(("file", part))
+                # fallback p/ role nao-user (user usa a lista multimodal)
+                texts.append(f"[file unavailable: {label}]")
+            else:
+                t = f"[file unavailable: {label}]"
+                texts.append(t)
+                order.append(("text", t))
+        elif isinstance(ptype, str) and any(
+                k in ptype for k in ("file", "image", "document", "audio")):
+            t = f"[{ptype.split('_')[-1]} unavailable]"
             texts.append(t)
             order.append(("text", t))
         else:
@@ -199,20 +225,63 @@ def _message_content(role: str, content):
         return ""
     if isinstance(content, list):
         text, images, order = _parts_to_text_and_images(content)
-        if images and role == "user":
-            # lista OpenAI: bridge.py aceita text + image_url; imagem
-            # nativa so vale na ultima msg user (senao placeholder)
-            return [
-                {"type": "text", "text": v} if kind == "text" else
-                {"type": "image_url", "image_url": {"url": v}}
-                for kind, v in order]
+        has_file = any(kind == "file" for kind, _ in order)
+        if (images or has_file) and role == "user":
+            # lista OpenAI: bridge.py aceita text + image_url + input_file;
+            # anexo nativo so vale na ultima msg user (senao placeholder)
+            out = []
+            for kind, v in order:
+                if kind == "text":
+                    out.append({"type": "text", "text": v})
+                elif kind == "image":
+                    out.append({"type": "image_url", "image_url": {"url": v}})
+                else:
+                    out.append(v)
+            return out
         if images:
-            # system/assistant com imagem: placeholder no texto
-            ph = "\n".join(f"[image: {u[:100]}]" for u in images)
+            # system/assistant com imagem: placeholder sem ecoar a URL
+            # (userinfo/query assinada nao vazam pro prompt)
+            ph = "\n".join("[image unavailable]" for _ in images)
             return f"{text}\n{ph}" if text else ph
         return text
     _log(f"content de tipo inesperado ignorado: {type(content).__name__}")
     return ""
+
+
+_SENSITIVE_KEYS = {"file_data", "data_base64", "base64", "image_url",
+                   "file_url", "data"}
+
+
+_B64_LIKE_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+
+
+def _looks_like_b64(value: str) -> bool:
+    compact = re.sub(r"\s+", "", value)
+    return len(compact) >= 120 and bool(_B64_LIKE_RE.match(compact))
+
+
+def _strip_sensitive(value, depth=0):
+    """Remove payload de anexo antes de serializar tool output cru:
+    chaves conhecidas, data URL e string longa com cara de base64 sob
+    qualquer chave."""
+    if depth > 6:
+        return "..."
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            kl = str(k).lower()
+            if (kl in _SENSITIVE_KEYS or "base64" in kl or kl.endswith("_b64")
+                    or kl == "b64"):
+                out[k] = "[redacted]"
+            else:
+                out[k] = _strip_sensitive(v, depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_strip_sensitive(v, depth + 1) for v in value[:200]]
+    if isinstance(value, str) and (value.lower().startswith("data:")
+                                   or _looks_like_b64(value)):
+        return "[redacted]"
+    return value
 
 
 def normalize_tool_output(value) -> str:
@@ -226,20 +295,18 @@ def normalize_tool_output(value) -> str:
     if value is None:
         return ""
     if isinstance(value, list):
-        texts, images, _ = _parts_to_text_and_images(value)
-        if images:
-            ph = "\n".join(f"[image: {u[:100]}]" for u in images)
-            return f"{texts}\n{ph}" if texts else ph
-        # parts sem texto conhecido (ex.: dicts crus): serializa
+        texts, _, _ = _parts_to_text_and_images(value, for_tool=True)
         if not texts and value:
-            return json.dumps(value, ensure_ascii=False, default=str)
+            return json.dumps(_strip_sensitive(value),
+                              ensure_ascii=False, default=str)
         return texts
     if isinstance(value, dict):
         if "output" in value:
             return normalize_tool_output(value["output"])
         if isinstance(value.get("text"), str):
             return value["text"]
-        return json.dumps(value, ensure_ascii=False, default=str)
+        return json.dumps(_strip_sensitive(value),
+                          ensure_ascii=False, default=str)
     return json.dumps(value, ensure_ascii=False, default=str)
 
 

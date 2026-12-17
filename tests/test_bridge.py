@@ -39,7 +39,7 @@ def test_openai_content_lista_texto_e_imagem_data_uri():
              "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
         ],
     }])
-    assert norm[0]["text"] == "veja isto\n[image attached: image/png]"
+    assert norm[0]["text"] == "veja isto\n[image: image_1.png (image/png)]"
     assert norm[0]["images"] == [{
         "type": "image",
         "mime_type": "image/png",

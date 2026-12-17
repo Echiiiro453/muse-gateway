@@ -403,12 +403,20 @@ error anywhere.
 {"type": "image", "mime_type": "image/png", "data_base64": "<base64>", "filename": "photo.png"}
 ```
 
-Images are ingested into the VM media library and the model sees them. The
-gateway extracts images from OpenAI (`image_url` data/remote URLs) and
-Anthropic (`image` base64 blocks) messages; images in the latest user message
-are attached natively, older ones become placeholders in the flattened
-history (the Muse session remembers them anyway). Remote URLs are downloaded
-server-side; inline images are limited to ~10 MB.
+Attachments are ingested into the VM media library and the model sees them.
+The gateway extracts them from OpenAI (`image_url`/`input_image` data or
+remote URLs, `file`/`input_file` with `file_data` data URL or raw base64, or
+`file_url` -- Chat Completions and Responses shapes) and Anthropic (`image`
+and `document` base64/url/text blocks) messages; attachments in the latest
+user message are attached natively, older ones become placeholders in the
+flattened history (the Muse session remembers them anyway). Remote URLs are
+downloaded server-side (public IPs only, ports 80/443, connecting to the
+validated IP). Limits: ~10 MB per attachment, 10 attachments and 25 MB total
+per turn, and a MIME allowlist (png/jpeg/webp/gif/bmp/heic/avif/tiff, pdf,
+txt/md/csv/json, docx/xlsx/pptx; svg/zip are excluded) validated by magic
+bytes -- anything else, and provider `file_id`s
+the gateway cannot resolve, become a visible `[file unavailable: ...]`
+placeholder instead of being silently dropped.
 
 ## Media generation (images and video)
 

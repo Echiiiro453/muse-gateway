@@ -1548,8 +1548,20 @@ async def build_prompt(body: dict, protocol: str) -> tuple[str, list, list]:
             body.get("system"), body.get("messages", []))
     if AGENT_DISCIPLINE_ENABLED:
         _inject_agent_discipline(norm, tools)
-    items = await _resolve_image_items(bridge.last_user_images(norm))
+    items, dropped = await _resolve_attachment_items_with_status(
+        bridge.last_user_attachments(norm))
     prompt = bridge.flatten(norm, bridge.build_tool_map(norm))
+    if items or dropped:
+        # reconciliacao pos-resolve: placeholder do parse e neutro;
+        # so aqui o prompt afirma o que foi entregue / o que nao foi
+        status = []
+        if items:
+            status.append("Delivered natively: " + ", ".join(
+                f"{i['filename']} ({i['type']})" for i in items) + ".")
+        if dropped:
+            status.append("NOT delivered (you cannot read them, do not "
+                          "claim to have read them): " + ", ".join(dropped) + ".")
+        prompt += "\n\n[attachment status] " + " ".join(status)
     if AGENT_DISCIPLINE_ENABLED:
         prompt += TURN_REMINDER
     return prompt, tools, items
@@ -1580,107 +1592,395 @@ def _inject_agent_discipline(norm: list[dict], tools: list = None) -> None:
 
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
-_HTTP_SESSION = None
+MAX_ATTACHMENT_BYTES = MAX_IMAGE_BYTES
+MAX_ATTACHMENTS = 10
+MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
+_FETCH_DEADLINE_S = 25.0
+_RESOLVE_DEADLINE_S = 30.0
+import threading as _threading
+_FETCH_SEM = _threading.BoundedSemaphore(4)  # global, nao por request
+
+_BLOCKED_NETS = None
 
 
-def _get_http_session():
-    global _HTTP_SESSION
-    if _HTTP_SESSION is None:
-        import requests
-        _HTTP_SESSION = requests.Session()
-    return _HTTP_SESSION
+def _blocked_nets():
+    global _BLOCKED_NETS
+    if _BLOCKED_NETS is None:
+        import ipaddress
+        _BLOCKED_NETS = [ipaddress.ip_network(n) for n in (
+            "64:ff9b::/96", "64:ff9b:1::/48", "fec0::/10",
+            "2001::/32", "2002::/16")]
+    return _BLOCKED_NETS
 
 
-def _url_publica(url: str) -> bool:
-    """Só http(s) para host com IP público (achado S3 do review seguranca:
-    image_url apontando pra 127.0.0.1/169.254.169.254/LAN = SSRF com
-    exfiltracao via base64 pra VM remota)."""
+def _ip_publico(ip) -> bool:
+    import ipaddress
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if not ip.is_global:
+        return False
+    return not any(ip in net for net in _blocked_nets())
+
+
+def _getaddrinfo_deadline(host, port, deadline):
+    import socket
+    if deadline is None:
+        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    box = {}
+    def _run():
+        try:
+            box["infos"] = socket.getaddrinfo(
+                host, port, type=socket.SOCK_STREAM)
+        except Exception as e:
+            box["err"] = e
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(remaining)
+    if t.is_alive() or "infos" not in box:
+        return None
+    return box["infos"]
+
+
+def _validated_target(url: str, deadline=None):
+    """Valida URL de download e resolve o host UMA vez.
+
+    Anti-SSRF (review seguranca A1): so http:80/https:443, sem userinfo,
+    todos os IPs globais (NAT64/site-local/Teredo/6to4 bloqueados) e o
+    fetch conecta NO IP validado -- sem segunda resolucao (DNS
+    rebinding/TOCTOU), sem proxy de ambiente, cookies ou netrc.
+    """
     from urllib.parse import urlparse
     import ipaddress
     import socket
     try:
-        p = urlparse(url)
-        if p.scheme not in ("http", "https") or not p.hostname:
-            return False
-        for info in socket.getaddrinfo(p.hostname, None):
-            ip = ipaddress.ip_address(info[4][0])
-            if not ip.is_global:
-                return False
-        return True
-    except Exception:
-        return False
-
-
-def _fetch_image(url: str) -> tuple[bytes, str] | None:
-    sess = _get_http_session()
-    # redirects manuais: cada salto revalidado (allow_redirects=True pulava
-    # a checagem de IP privado no destino final)
-    atual = url
-    from urllib.parse import urljoin
-    for _ in range(3):
-        if not _url_publica(atual):
+        if not isinstance(url, str) or any(
+                ord(c) <= 32 or ord(c) == 127 for c in url):
             return None
-        r = sess.get(atual, timeout=25, allow_redirects=False, stream=True)
-        if r.status_code in (301, 302, 303, 307, 308):
-            loc = r.headers.get("location") or ""
-            r.close()
-            atual = urljoin(atual, loc)
-            continue
-        with r:
-            r.raise_for_status()
-            cl = r.headers.get("content-length")
-            if cl:
-                try:
-                    if int(cl.strip()) > MAX_IMAGE_BYTES:
+        p = urlparse(url)
+        scheme = p.scheme.lower()
+        if scheme not in ("http", "https") or not p.hostname:
+            return None
+        if p.username or p.password:
+            return None
+        port = p.port or (443 if scheme == "https" else 80)
+        if port != (443 if scheme == "https" else 80):
+            return None
+        host = p.hostname.encode("idna").decode("ascii")
+        infos = _getaddrinfo_deadline(host, port, deadline)
+        if infos is None:
+            return None
+        ips = []
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if not _ip_publico(ip):
+                return None
+            if str(ip) not in ips:
+                ips.append(str(ip))
+        if not ips:
+            return None
+        from urllib.parse import quote
+        path = quote(p.path or "/", safe="/%:@!$&'()*+,;=~._-")
+        if p.query:
+            path += "?" + quote(p.query, safe="/?%:@!$&'()*+,;=~._-")
+        return {"scheme": scheme, "host": host, "port": port,
+                "path": path, "ips": ips}
+    except Exception:
+        return None
+
+
+def _url_publica(url: str) -> bool:
+    return _validated_target(url) is not None
+
+
+class _SockReader:
+    def __init__(self, sock, deadline):
+        self.sock = sock
+        self.deadline = deadline
+        self.buf = bytearray()
+
+    def _fill(self) -> bool:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("fetch deadline")
+        self.sock.settimeout(remaining)
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            return False
+        self.buf += chunk
+        return True
+
+    def read_until(self, sep: bytes, limit: int) -> bytes:
+        while True:
+            idx = self.buf.find(sep)
+            if idx >= 0:
+                out = bytes(self.buf[:idx + len(sep)])
+                del self.buf[:idx + len(sep)]
+                return out
+            if len(self.buf) > limit:
+                raise ValueError("header grande demais")
+            if not self._fill():
+                raise ConnectionError("conexao fechada")
+
+    def read_exact(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            if not self._fill():
+                break
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def read_line(self, limit: int = 8192) -> bytes:
+        return self.read_until(b"\r\n", limit)[:-2]
+
+    def read_to_eof(self, limit: int) -> bytes:
+        while len(self.buf) <= limit:
+            if not self._fill():
+                break
+        return bytes(self.buf)
+
+
+def _fetch_once(target, deadline):
+    """Um GET conectando no IP validado. -> (status, headers, body)."""
+    import socket
+    import ssl
+    last_err = None
+    for ip in target["ips"]:
+        sock = None
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            sock = socket.create_connection(
+                (ip, target["port"]), timeout=remaining)
+            if target["scheme"] == "https":
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(sock, server_hostname=target["host"])
+            host_hdr = target["host"]
+            if ":" in host_hdr:
+                host_hdr = f"[{host_hdr}]"
+            req = (f"GET {target['path']} HTTP/1.1\r\n"
+                   f"Host: {host_hdr}\r\n"
+                   "User-Agent: muse-gateway\r\n"
+                   "Accept: */*\r\nAccept-Encoding: gzip\r\n"
+                   "Connection: close\r\n\r\n")
+            sock.settimeout(max(0.1, deadline - time.monotonic()))
+            sock.sendall(req.encode("ascii", "ignore"))
+            reader = _SockReader(sock, deadline)
+            for _ in range(6):  # consome 1xx (103 Early Hints etc.)
+                head = reader.read_until(b"\r\n\r\n", 65536).decode(
+                    "iso-8859-1", "replace")
+                lines = head.split("\r\n")
+                status = int(lines[0].split()[1])
+                if not (100 <= status < 200 and status != 101):
+                    break
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    k, v = k.strip().lower(), v.strip()
+                    if k == "content-length" and k in headers and headers[k] != v:
                         return None
-                except ValueError:
-                    pass
-            mime = (r.headers.get("content-type") or "image/png").split(";")[0].strip()
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > MAX_IMAGE_BYTES:
+                    headers[k] = v
+            if status in (301, 302, 303, 307, 308):
+                return status, headers, b""
+            if status != 200:
+                return status, headers, b""
+            cap = MAX_ATTACHMENT_BYTES + 1024 * 1024
+            if "chunked" in headers.get("transfer-encoding", "").lower():
+                body = bytearray()
+                while True:
+                    size = int(reader.read_line().split(b";")[0].strip(), 16)
+                    if size < 0:
+                        return None
+                    if size == 0:
+                        reader.read_line()
+                        break
+                    if len(body) + size > cap:
+                        return None
+                    body += reader.read_exact(size)
+                    reader.read_exact(2)
+                raw = bytes(body)
+            elif headers.get("content-length"):
+                cl = int(headers["content-length"])
+                if cl < 0 or cl > cap:
                     return None
-                chunks.append(chunk)
-            return b"".join(chunks), mime
+                raw = reader.read_exact(cl)
+                if len(raw) != cl:
+                    return None
+            else:
+                raw = reader.read_to_eof(cap)
+                if len(raw) > cap:
+                    return None
+            if "gzip" in headers.get("content-encoding", "").lower():
+                import zlib
+                decomp = zlib.decompressobj(31)
+                raw = decomp.decompress(raw, MAX_ATTACHMENT_BYTES + 1)
+                if (len(raw) > MAX_ATTACHMENT_BYTES or decomp.unconsumed_tail
+                        or not decomp.eof or decomp.unused_data):
+                    return None
+            if len(raw) > MAX_ATTACHMENT_BYTES:
+                return None
+            return status, headers, raw
+        except Exception as e:
+            last_err = e
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    if last_err:
+        raise last_err
     return None
 
 
-async def _resolve_image_items(items: list[dict]) -> list[dict]:
-    """Resolve items '_url' (download paralelo) e valida limite inline (~10 MB)."""
-    if not items:
-        return []
-    sem = asyncio.Semaphore(4)
+def _fetch_image(url: str, deadline=None) -> tuple[bytes, str] | None:
+    """Download de anexo: deadline TOTAL (DNS incluso), redirects
+    revalidados."""
+    from urllib.parse import urljoin
+    if deadline is None:
+        deadline = time.monotonic() + _FETCH_DEADLINE_S
+    atual = url
+    for _ in range(4):
+        target = _validated_target(atual, deadline)
+        if target is None:
+            return None
+        got = _fetch_once(target, deadline)
+        if got is None:
+            return None
+        status, headers, body = got
+        if status in (301, 302, 303, 307, 308):
+            loc = headers.get("location") or ""
+            if not loc:
+                return None
+            atual = urljoin(atual, loc)
+            continue
+        if status != 200:
+            return None
+        mime = bridge._norm_mime(headers.get("content-type") or "")
+        return body, mime
+    return None
 
-    async def _one(it: dict) -> dict | None:
-        url = it.get("_url")
+
+def _fetch_image_limited(url: str, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + _FETCH_DEADLINE_S
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not _FETCH_SEM.acquire(timeout=remaining):
+        return None
+    try:
+        return _fetch_image(url, deadline)
+    finally:
+        _FETCH_SEM.release()
+
+
+async def _resolve_attachment_items_with_status(items: list[dict]):
+    """-> (items validos, labels descartados).
+
+    Valida ANTES de cortar: teto de MAX_ATTACHMENTS e agregado de
+    MAX_ATTACHMENT_TOTAL_BYTES contam so o que sobreviveu a validacao
+    (allowlist + magic bytes via bridge). Item final e whitelist
+    {type,mime_type,data_base64,filename} -- _url e campos extras
+    nunca chegam ao backend.
+    """
+    kept: list[dict] = []
+    dropped: list[str] = []
+    total = 0
+    deadline = time.monotonic() + _RESOLVE_DEADLINE_S
+
+    def _label(it):
+        return bridge._safe_filename(it.get("filename"), it.get("type") or "file")
+
+    async def _one(idx, it):
         try:
+            url = it.get("_url")
             if url:
-                async with sem:
-                    fetched = await asyncio.to_thread(_fetch_image, url)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                # wait em vez de wait_for: a thread de download nao e
+                # cancelavel (to_thread) — wait_for ESPERARIA a thread
+                # terminar antes de levantar; wait abandona a task no
+                # timeout (thread fica orfa e o resultado e descartado,
+                # o teto global de semaforo limita quantas podem ficar)
+                task = asyncio.ensure_future(
+                    asyncio.to_thread(_fetch_image_limited, url, deadline))
+                done, _pending = await asyncio.wait(
+                    {task}, timeout=remaining)
+                if not done:
+                    task.cancel()
+                    return None
+                try:
+                    fetched = task.result()
+                except Exception:
+                    return None
                 if fetched is None:
-                    print("[vision] imagem remota > 10MB, ignorada", flush=True)
                     return None
                 data, mime = fetched
-                item = {"type": "image", "mime_type": mime,
-                        "data_base64": base64.b64encode(data).decode(),
-                        "filename": it.get("filename") or "image_url"}
-            else:
-                b64 = it.get("data_base64") or ""
-                if len(b64) > 14 * 1024 * 1024:  # ~10MB decodificado
-                    print("[vision] imagem inline > 10MB, ignorada", flush=True)
-                    return None
-                item = it
-            return item if item.get("data_base64") else None
+                # candidatos: CT declarado, sniff, hint, extensao --
+                # o primeiro que valida (magic bytes) vence; kind final
+                # e declarado no attachment status do prompt
+                candidates = []
+                for cand in (mime, bridge.sniff_mime(data),
+                             bridge._norm_mime(it.get("mime_type")),
+                             bridge._mime_for_filename(it.get("filename"))):
+                    if cand and cand not in candidates:
+                        candidates.append(cand)
+                for cand in candidates:
+                    kind = "image" if cand in bridge.IMAGE_MIMES else "file"
+                    out = bridge.validate_attachment_bytes(
+                        kind, cand, data, idx + 1, it.get("filename"))
+                    if out is not None:
+                        return out
+                return None
+            return bridge._attachment_item(
+                it.get("type") or "", it.get("mime_type") or "",
+                it.get("data_base64"), idx + 1, it.get("filename"))
         except Exception as e:
-            print(f"[vision] download de imagem falhou: {e!r}", flush=True)
+            print(f"[vision] anexo falhou: {e!r}", flush=True)
             return None
 
-    resolved = await asyncio.gather(*(_one(it) for it in items))
-    return [it for it in resolved if it is not None]
+    pos = 0
+    while pos < len(items):
+        if (len(kept) >= MAX_ATTACHMENTS or total >= MAX_ATTACHMENT_TOTAL_BYTES
+                or time.monotonic() >= deadline):
+            dropped.extend(_label(it) for it in items[pos:])
+            break
+        # batch limitado as vagas: nao baixa remoto alem do teto.
+        # Batches seriais: se o primeiro batch esgotou o deadline, o
+        # loop de cima corta antes de lancar o proximo.
+        slots = MAX_ATTACHMENTS - len(kept)
+        batch = items[pos:pos + max(1, min(4, slots))]
+        results = await asyncio.gather(
+            *(_one(pos + i, it) for i, it in enumerate(batch)))
+        pos += len(batch)
+        # deadline e por RESOLVE inteiro: batches depois do corte
+        # nem comecam (checado no topo do loop)
+        for it, out in zip(batch, results):
+            if out is None:
+                dropped.append(_label(it))
+                continue
+            size = len(out["data_base64"]) * 3 // 4
+            if len(kept) >= MAX_ATTACHMENTS or total + size > MAX_ATTACHMENT_TOTAL_BYTES:
+                dropped.append(out["filename"])
+                continue
+            kept.append(out)
+            total += size
+    if dropped:
+        print(f"[vision] anexos descartados: {dropped}", flush=True)
+    return kept, dropped
+
+
+async def _resolve_attachment_items(items: list[dict]) -> list[dict]:
+    kept, _ = await _resolve_attachment_items_with_status(items)
+    return kept
+
+
+# compat com nome antigo
+_resolve_image_items = _resolve_attachment_items
 
 
 async def ensure_tools_registered(entry: PoolEntry, tools: list[dict]) -> dict:

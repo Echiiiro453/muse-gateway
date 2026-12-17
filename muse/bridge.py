@@ -5,92 +5,490 @@ O Muse nao tem tool-calls nativos, entao:
   - a resposta do modelo e parseada e viram tool_calls no formato do cliente
   - o historico (assistant tool_calls / tool results) e achatado no prompt
 
-Imagens (multimodal): o chat.stream ACEITA items nativos
-  {type: "image", mime_type, data_base64, filename} (< 10 MB inline) —
-  as imagens da ULTIMA mensagem user viram items; as do historico viram
-  placeholders "[image attached: ...]" no prompt achatado (a sessao Muse
-  ja lembra delas).
+Anexos (multimodal): o chat.stream ACEITA items nativos
+  {type: "image"|"file", mime_type, data_base64, filename} (< 10 MB
+  inline). FILE-INLINE-77: parseia image_url/input_image/file/input_file/
+  document (OpenAI) e image/document (Anthropic) com allowlist de MIME,
+  validacao de base64, sniffing de magic bytes e extensao do filename
+  coerida pelo MIME validado. Placeholder e NEUTRO ("[file: nome]"):
+  quem afirma disponibilidade e o status pos-resolve no server, nunca o
+  parse -- anexo descartado nao pode virar "attached" no prompt.
+  svg/zip ficam FORA da allowlist (script-bearing / zip-bomb sem prova
+  de sanitizacao do backend); OOXML entra com inspecao da estrutura zip.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
+import io
 import json
 import re
+import zipfile
+from urllib.parse import unquote_to_bytes, urlparse
 
 TOOLCALL_RE = re.compile(r"TOOLCALL\s*[:=]\s*(.+)", re.IGNORECASE | re.DOTALL)
 
-# data:<mime>;base64,<b64>
-_DATA_URL_RE = re.compile(r"^data:([\w.+-]+/[\w.+-]+)?;base64,(.+)$",
-                          re.DOTALL)
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+_MAX_B64_CHARS = 14 * 1024 * 1024 + 1024
+MAX_ATTACHMENTS_PER_MESSAGE = 20
 
-_EXT_BY_MIME = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
-                "image/gif": ".gif", "image/bmp": ".bmp"}
+_EXT_BY_MIME = {
+    "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
+    "image/gif": ".gif", "image/bmp": ".bmp", "image/heic": ".heic",
+    "image/avif": ".avif", "image/tiff": ".tiff",
+    "application/pdf": ".pdf", "text/plain": ".txt",
+    "text/markdown": ".md", "text/csv": ".csv",
+    "application/json": ".json",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+}
+_MIME_BY_EXT = {v: k for k, v in _EXT_BY_MIME.items()}
+_MIME_BY_EXT.update({".jpeg": "image/jpeg", ".tif": "image/tiff",
+                     ".markdown": "text/markdown"})
+IMAGE_MIMES = frozenset(m for m in _EXT_BY_MIME if m.startswith("image/"))
+FILE_MIMES = frozenset(m for m in _EXT_BY_MIME if not m.startswith("image/"))
+ATTACHMENT_MIMES = IMAGE_MIMES | FILE_MIMES
+_MIME_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg",
+                 "image/x-png": "image/png", "application/x-pdf": "application/pdf",
+                 "text/x-markdown": "text/markdown"}
+_MIME_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$")
+_WINDOWS_RESERVED = {"con", "prn", "aux", "nul"} | {
+    f"{p}{i}" for p in ("com", "lpt") for i in range(1, 10)}
+_OOXML_MAIN = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "word/document.xml",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xl/workbook.xml",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "ppt/presentation.xml",
+}
 
 
-# ---------- extracao de imagens (multimodal nativo) ----------
+def _norm_mime(mime) -> str:
+    if not isinstance(mime, str):
+        return ""
+    m = mime.split(";")[0].strip().lower()
+    if not _MIME_TOKEN_RE.match(m):
+        return ""
+    return _MIME_ALIASES.get(m, m)
 
-def _image_item(mime: str, data_b64: str, idx: int) -> dict | None:
-    if not data_b64:
+
+def _mime_label(mime) -> str:
+    return _norm_mime(mime) or "unknown"
+
+
+def _safe_filename(name, fallback: str, mime: str = "") -> str:
+    base = re.split(r"[/\\]", str(name or ""))[-1].strip()
+    base = re.sub(r"[^\w. -]", "_", base, flags=re.UNICODE).strip(" .")
+    if not base:
+        base = fallback
+    ext = _EXT_BY_MIME.get(_norm_mime(mime), "")
+    if ext:
+        stem = re.sub(r"\.[A-Za-z0-9]{1,10}$", "", base).strip(" .") or "file"
+        base = stem + ext
+    else:
+        m = re.search(r"(\.[A-Za-z0-9]{1,10})$", base)
+        ext = m.group(1) if m else ""
+        stem = base[:len(base) - len(ext)] if ext else base
+        stem = stem.strip(" .") or "file"
+        base = stem + ext
+    stem = base[:len(base) - len(ext)] if ext else base
+    if stem.lower() in _WINDOWS_RESERVED:
+        stem = "_" + stem
+    stem = stem[:max(1, 120 - len(ext))].strip(" .") or "file"
+    return stem + ext
+
+
+def _mime_for_filename(name) -> str:
+    m = re.search(r"(\.[A-Za-z0-9]+)$", str(name or ""))
+    return _MIME_BY_EXT.get(m.group(1).lower(), "") if m else ""
+
+
+# ---------- validacao de conteudo (base64 + magic bytes) ----------
+
+def _decode_b64(data) -> bytes | None:
+    if not isinstance(data, str) or not data.strip():
         return None
-    norm_mime = (mime or "").split(";")[0].strip().lower()
-    ext = _EXT_BY_MIME.get(norm_mime, ".img")
-    return {"type": "image", "mime_type": mime, "data_base64": data_b64,
-            "filename": f"image_{idx}{ext}"}
+    if len(data) > _MAX_B64_CHARS + 4096:
+        return None
+    compact = re.sub(r"\s+", "", data)
+    if not compact or len(compact) > _MAX_B64_CHARS or len(compact) % 4 == 1:
+        return None
+    compact += "=" * (-len(compact) % 4)
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw or len(raw) > MAX_ATTACHMENT_BYTES:
+        return None
+    return raw
+
+
+def _is_text(raw: bytes) -> bool:
+    if b"\x00" in raw:
+        return False
+    try:
+        raw.decode("utf-8-sig")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _ooxml_ok(mime: str, raw: bytes) -> bool:
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            infos = zf.infolist()
+            if len(infos) > 1000:
+                return False
+            if sum(i.file_size for i in infos) > 50 * 1024 * 1024:
+                return False
+            names = set()
+            for i in infos:
+                n = i.filename.replace("\\", "/")
+                low = n.lower()
+                if n.startswith("/") or "../" in n or n == "..":
+                    return False
+                # conteudo ativo: macros, OLE embutido, ActiveX
+                if ("vbaproject" in low or "/embeddings/" in low
+                        or low.startswith("embeddings/")
+                        or "/activex/" in low or low.startswith("activex/")
+                        or low.endswith((".bin", ".ocx", ".dll", ".exe"))):
+                    return False
+                names.add(n)
+            if "[Content_Types].xml" not in names:
+                return False
+            if _OOXML_MAIN[mime] not in names:
+                return False
+            for i in infos:
+                if i.filename.lower().endswith(".rels"):
+                    if i.file_size > 2 * 1024 * 1024:
+                        return False  # rels gigante: rejeita, nao pula
+                    rels = zf.read(i)
+                    if re.search(rb"TargetMode\s*=\s*.External.",
+                                 rels, re.IGNORECASE):
+                        return False
+            return True
+    except Exception:
+        return False
+
+
+def _sniff_ok(mime: str, raw: bytes) -> bool:
+    if mime == "image/png":
+        return raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime == "image/jpeg":
+        return raw.startswith(b"\xff\xd8\xff")
+    if mime == "image/gif":
+        return raw[:6] in (b"GIF87a", b"GIF89a")
+    if mime == "image/bmp":
+        return (len(raw) >= 26 and raw.startswith(b"BM")
+                and raw[6:10] == b"\x00\x00\x00\x00")
+    if mime == "image/webp":
+        return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    if mime in ("image/heic", "image/avif"):
+        if len(raw) < 12 or raw[4:8] != b"ftyp":
+            return False
+        box = int.from_bytes(raw[0:4], "big")
+        if box < 16 or box > len(raw):
+            return False
+        brands = {raw[8:12]} | {raw[i:i + 4] for i in range(16, box, 4)}
+        want = ({b"heic", b"heix", b"hevc", b"heim", b"heis"}
+                if mime == "image/heic" else {b"avif", b"avis"})
+        return bool(brands & want)
+    if mime == "image/tiff":
+        return raw[:4] in (b"II*\x00", b"MM\x00*")
+    if mime == "application/pdf":
+        return raw.startswith(b"%PDF-")
+    if mime in _OOXML_MAIN:
+        return raw.startswith(b"PK\x03\x04") and _ooxml_ok(mime, raw)
+    if mime == "application/json":
+        if not _is_text(raw):
+            return False
+        try:
+            json.loads(raw.decode("utf-8-sig"))
+            return True
+        except Exception:
+            return False
+    if mime in ("text/plain", "text/markdown", "text/csv"):
+        return _is_text(raw)
+    return False
+
+
+def sniff_mime(raw: bytes) -> str:
+    """Detecta MIME pelos magic bytes (fallback p/ octet-stream remoto)."""
+    for mime in ("application/pdf", "image/png", "image/jpeg", "image/gif",
+                 "image/bmp", "image/webp", "image/heic", "image/avif",
+                 "image/tiff"):
+        if _sniff_ok(mime, raw):
+            return mime
+    if raw.startswith(b"PK\x03\x04"):
+        for mime in _OOXML_MAIN:
+            if _ooxml_ok(mime, raw):
+                return mime
+    return ""
+
+
+def validate_attachment_bytes(kind: str, mime: str, raw: bytes,
+                              idx: int = 1, filename=None) -> dict | None:
+    """Fronteira com o backend: item whitelist {type,mime_type,
+    data_base64,filename} ou None."""
+    if kind not in ("image", "file"):
+        return None
+    mime = _norm_mime(mime)
+    allowed = IMAGE_MIMES if kind == "image" else FILE_MIMES
+    if mime not in allowed or not raw or len(raw) > MAX_ATTACHMENT_BYTES:
+        return None
+    if not _sniff_ok(mime, raw):
+        return None
+    fallback = f"{kind}_{idx}{_EXT_BY_MIME.get(mime, '')}"
+    return {"type": kind, "mime_type": mime,
+            "data_base64": base64.b64encode(raw).decode(),
+            "filename": _safe_filename(filename, fallback, mime)}
+
+
+def _attachment_item(kind: str, mime: str, data_b64, idx: int,
+                     filename=None) -> dict | None:
+    raw = _decode_b64(data_b64)
+    if raw is None:
+        return None
+    return validate_attachment_bytes(kind, mime, raw, idx, filename)
+
+
+def _image_item(mime: str, data_b64, idx: int) -> dict | None:
+    return _attachment_item("image", mime, data_b64, idx)
+
+
+def _parse_data_url(url: str):
+    """data URL (case-insensitive, parametros, base64 ou percent) ->
+    (mime, base64) ou None."""
+    if not isinstance(url, str):
+        return None
+    m = re.match(r"^data:([^,]*),(.*)$", url.strip(), re.IGNORECASE | re.DOTALL)
+    if not m:
+        return None
+    header, payload = m.group(1), m.group(2)
+    params = [p.strip().lower() for p in header.split(";")]
+    mime = params[0] if params and "/" in params[0] else ""
+    if "base64" in params[1:]:
+        return mime, payload
+    try:
+        raw = unquote_to_bytes(payload)
+    except Exception:
+        return None
+    if len(raw) > MAX_ATTACHMENT_BYTES:
+        return None
+    return mime, base64.b64encode(raw).decode()
+
+
+def _ph(kind: str, filename: str, mime: str = "") -> str:
+    return f"[{kind}: {filename} ({mime})]" if mime else f"[{kind}: {filename}]"
 
 
 def _image_item_from_data_url(url: str, idx: int) -> tuple[dict | None, str]:
-    m = _DATA_URL_RE.match((url or "").strip())
-    if not m:
-        return None, f"[image: {str(url)[:80]}]"
-    mime = m.group(1) or "image/png"
-    return _image_item(mime, m.group(2), idx), f"[image attached: {mime}]"
+    parsed = _parse_data_url(url)
+    if not parsed:
+        return None, "[image unavailable]"
+    mime = _norm_mime(parsed[0]) or "image/png"
+    item = _image_item(mime, parsed[1], idx)
+    if item is None:
+        return None, f"[image unavailable: {_mime_label(mime)}]"
+    return item, _ph("image", item["filename"], item["mime_type"])
+
+
+def _remote_item(kind, url, filename=None, mime=""):
+    if not isinstance(url, str):
+        return None
+    url = url.strip()
+    if not url or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        return None
+    try:
+        p = urlparse(url)
+        _ = p.port
+    except Exception:
+        return None
+    if p.scheme.lower() not in ("http", "https") or not p.hostname:
+        return None
+    if p.username or p.password:
+        return None
+    hint = _norm_mime(mime)
+    if hint not in ATTACHMENT_MIMES:
+        hint = ""
+    item = {"type": kind, "_url": url}
+    ext = _EXT_BY_MIME.get(hint, "") or (
+        "." + p.path.rsplit(".", 1)[-1].lower()
+        if "." in p.path.rsplit("/", 1)[-1] else "")
+    if ext not in _MIME_BY_EXT:
+        ext = ""
+    item["filename"] = _safe_filename(filename, f"{kind}_remote{ext}", hint)
+    if hint:
+        item["mime_type"] = hint
+    return item
 
 
 def _openai_image_part(c: dict, idx: int) -> tuple[dict | None, str]:
-    """{type: image_url|image, ...} -> (item muse | None, placeholder)."""
+    """image_url|image|input_image -> (item muse | None, placeholder)."""
     ctype = c.get("type")
     url = None
-    if ctype == "image_url":
+    if ctype == "input_image":
+        if c.get("file_id"):
+            return None, "[image unavailable: file_id]"
+        url = c.get("image_url") or c.get("url")
+    elif ctype == "image_url":
         iu = c.get("image_url")
         url = iu.get("url") if isinstance(iu, dict) else iu
     elif ctype == "image":
         im = c.get("image")
         url = im.get("url") if isinstance(im, dict) else im
+    if isinstance(url, dict):
+        url = url.get("url")
     if not isinstance(url, str) or not url.strip():
-        return None, "[image: unavailable]"
+        return None, "[image unavailable]"
     url = url.strip()
-    if url.startswith("data:"):
+    if url.lower().startswith("data:"):
         return _image_item_from_data_url(url, idx)
-    if not (url.startswith("http://") or url.startswith("https://")):
-        return None, "[image: unavailable]"
-    # http(s):// — resolvido pelo server (download) via _url
-    return ({"type": "image", "_url": url},
-            f"[image: {url[:100]}]")
+    item = _remote_item("image", url)
+    if item:
+        return item, _ph("image", item["filename"], "remote")
+    return None, "[image unavailable]"
+
+
+def _openai_file_part(c: dict, idx: int) -> tuple[dict | None, str]:
+    """file|input_file|document (Chat Completions, Responses, LiteLLM)."""
+    nested = {}
+    for key in ("file", "document", "source"):
+        if isinstance(c.get(key), dict):
+            nested = c[key]
+            break
+    filename = (c.get("filename") or c.get("title") or nested.get("filename")
+                or nested.get("name") or nested.get("title"))
+    data = (c.get("file_data") or c.get("data") or nested.get("file_data")
+            or nested.get("data") or nested.get("base64"))
+    url = (c.get("file_url") or c.get("url") or nested.get("file_url")
+           or nested.get("url"))
+    mime = _norm_mime(c.get("mime_type") or c.get("media_type")
+                      or nested.get("mime_type") or nested.get("media_type"))
+    label = _safe_filename(filename, f"file_{idx}")
+    if data is not None and not (isinstance(data, str) and not data.strip()):
+        if not isinstance(data, str):
+            return None, f"[file unavailable: {label}]"
+        data = data.strip()
+        if data.lower().startswith("data:"):
+            parsed = _parse_data_url(data)
+            if not parsed:
+                return None, f"[file unavailable: {label}]"
+            mime = _norm_mime(parsed[0]) or mime or _mime_for_filename(filename)
+            data = parsed[1]
+        else:
+            mime = mime or _mime_for_filename(filename)
+        kind = "image" if mime in IMAGE_MIMES else "file"
+        item = _attachment_item(kind, mime, data, idx, filename)
+        if item is None:
+            return None, f"[file unavailable: {label} ({_mime_label(mime)})]"
+        return item, _ph(kind, item["filename"], item["mime_type"])
+    item = _remote_item("file", url, filename,
+                        mime or _mime_for_filename(filename))
+    if item:
+        return item, _ph("file", item["filename"], "remote")
+    return None, f"[file unavailable: {label}]"
 
 
 def _anthropic_image_block(b: dict, idx: int) -> tuple[dict | None, str]:
-    """{type: image, source: {type: base64|url, ...}} -> (item, placeholder)."""
-    src = b.get("source") or {}
+    src = b.get("source") if isinstance(b.get("source"), dict) else {}
     stype = src.get("type")
     if stype == "base64":
-        item = _image_item(src.get("media_type") or "image/png",
-                           src.get("data") or "", idx)
-        return item, f"[image attached: {src.get('media_type', 'image')}]"
-    if stype == "url" and src.get("url"):
-        return ({"type": "image", "_url": src["url"]},
-                f"[image: {str(src['url'])[:100]}]")
-    return None, "[image: unavailable]"
+        mime = _norm_mime(src.get("media_type")) or "image/png"
+        item = _image_item(mime, src.get("data"), idx)
+        if item is None:
+            return None, f"[image unavailable: {_mime_label(mime)}]"
+        return item, _ph("image", item["filename"], item["mime_type"])
+    if stype == "url":
+        item = _remote_item("image", src.get("url"))
+        if item:
+            return item, _ph("image", item["filename"], "remote")
+    return None, "[image unavailable]"
+
+
+def _text_attachment(text: str, idx: int, filename=None):
+    if not isinstance(text, str) or not text:
+        return None
+    if len(text) > MAX_ATTACHMENT_BYTES:
+        return None
+    raw = text.encode("utf-8")
+    return validate_attachment_bytes(
+        "file", "text/plain", raw, idx, filename or f"document_{idx}.txt")
+
+
+def _anthropic_document_block(b: dict, idx: int) -> tuple[dict | None, str]:
+    """{type: document, source: base64|url|text|content} -> item file."""
+    src = b.get("source") if isinstance(b.get("source"), dict) else {}
+    stype = src.get("type")
+    filename = b.get("filename") or b.get("title") or src.get("filename")
+    label = _safe_filename(filename, f"file_{idx}")
+    if stype == "base64":
+        mime = _norm_mime(src.get("media_type")) or _mime_for_filename(filename)
+        kind = "image" if mime in IMAGE_MIMES else "file"
+        item = _attachment_item(kind, mime, src.get("data"), idx, filename)
+        if item is None:
+            return None, f"[file unavailable: {label} ({_mime_label(mime)})]"
+        return item, _ph(kind, item["filename"], item["mime_type"])
+    if stype == "url":
+        mime = _norm_mime(src.get("media_type")) or _mime_for_filename(filename)
+        item = _remote_item("file", src.get("url"), filename, mime)
+        if item:
+            return item, _ph("file", item["filename"], "remote")
+        return None, f"[file unavailable: {label}]"
+    if stype == "text":
+        item = _text_attachment(src.get("data"), idx, filename)
+        if item:
+            return item, _ph("file", item["filename"], "text/plain")
+        return None, f"[file unavailable: {label}]"
+    if stype == "content":
+        texts = []
+        inner = src.get("content")
+        if isinstance(inner, str):
+            texts.append(inner)
+        elif isinstance(inner, list):
+            for x in inner:
+                if isinstance(x, str):
+                    texts.append(x)
+                elif isinstance(x, dict) and x.get("type") == "text" \
+                        and isinstance(x.get("text"), str):
+                    texts.append(x["text"])
+                elif isinstance(x, dict) and x.get("type") in ("image", "document", "file"):
+                    texts.append(f"[{x['type']} unavailable: document content]")
+        item = _text_attachment("\n".join(texts), idx, filename)
+        if item:
+            return item, _ph("file", item["filename"], "text/plain")
+        return None, f"[file unavailable: {label}]"
+    return None, f"[file unavailable: {label}]"
+
+
+def last_user_attachments(norm: list[dict]) -> list[dict]:
+    """Anexos da ultima fala REAL do usuario.
+
+    Pula mensagens sinteticas do harness (system-reminder etc.) depois
+    do anexo e aceita anexo junto de tool_result na mesma mensagem;
+    para em assistant/tool (anexo anterior virou historico).
+    """
+    for entry in reversed(norm or []):
+        role = entry.get("role")
+        if role in ("assistant", "tool"):
+            break
+        if role != "user":
+            continue
+        atts = entry.get("attachments") or entry.get("images") or []
+        if atts:
+            return list(atts)
+        text = entry.get("text") or ""
+        if _synthetic_text(text):
+            continue
+        if entry.get("tool_results") and not text.strip():
+            continue
+        break
+    return []
 
 
 def last_user_images(norm: list[dict]) -> list[dict]:
-    """Imagens da ULTIMA mensagem user (viram items nativos do chat.stream)."""
-    if not norm:
-        return []
-    last = norm[-1]
-    if last.get("role") == "user" and not last.get("tool_results"):
-        return list(last.get("images") or [])
-    return []
-
+    """Compat: nome antigo de last_user_attachments."""
+    return last_user_attachments(norm)
 
 
 # ---------- normalizacao das tools ----------
@@ -170,31 +568,93 @@ def build_tools_reminder(tools: list[dict]) -> str:
         "TOOLCALL: {\"name\": \"<tool>\", \"arguments\": {...}} — no other text.")
 
 
+
+def _content_parts_to_text(content, *, native: bool):
+    """Content lista OpenAI -> (texto, attachments).
+
+    native=True so p/ mensagem user (anexo pode virar item); fora disso
+    anexo vira placeholder unavailable (continue_turn nao aceita anexo
+    e base64 nunca entra no prompt).
+    """
+    parts, attachments = [], []
+    for c in content[:200]:
+        if not isinstance(c, dict):
+            continue
+        ctype = c.get("type")
+        if ctype in ("text", "input_text", "output_text"):
+            if isinstance(c.get("text"), str):
+                parts.append(c["text"])
+        elif ctype in ("image_url", "image", "input_image"):
+            if not native:
+                parts.append("[image unavailable]")
+                continue
+            item, ph = _openai_image_part(c, len(attachments) + 1)
+            if item and native and len(attachments) < MAX_ATTACHMENTS_PER_MESSAGE:
+                attachments.append(item)
+                parts.append(ph)
+            elif item:
+                parts.append(f"[image unavailable: {item['filename']}]")
+            else:
+                parts.append(ph)
+        elif ctype in ("file", "input_file", "document"):
+            if not native:
+                nested = c.get("file") if isinstance(c.get("file"), dict) else {}
+                label = _safe_filename(
+                    c.get("filename") or nested.get("filename"), "arquivo")
+                parts.append(f"[file unavailable: {label}]")
+                continue
+            item, ph = _openai_file_part(c, len(attachments) + 1)
+            if item and native and len(attachments) < MAX_ATTACHMENTS_PER_MESSAGE:
+                attachments.append(item)
+                parts.append(ph)
+            elif item:
+                parts.append(f"[{item['type']} unavailable: {item['filename']}]")
+            else:
+                parts.append(ph)
+        elif isinstance(ctype, str) and any(
+                k in ctype for k in ("file", "image", "document", "audio")):
+            parts.append(f"[{ctype.split('_')[-1]} unavailable]")
+    if len(content) > 200:
+        parts.append("[content truncated: too many parts]")
+    return "\n".join(parts), attachments
+
+
+def _anthropic_inner_to_text(inner) -> str:
+    """tool_result content -> string; image/document viram unavailable."""
+    if isinstance(inner, str):
+        return inner
+    if not isinstance(inner, list):
+        return "" if inner is None else str(inner)
+    parts = []
+    for x in inner[:200]:
+        if isinstance(x, str):
+            parts.append(x)
+        elif isinstance(x, dict):
+            t = x.get("type")
+            if t == "text" and isinstance(x.get("text"), str):
+                parts.append(x["text"])
+            elif t in ("image", "document", "file"):
+                parts.append(f"[{t} unavailable: tool output]")
+    return "\n".join(parts)
+
 # ---------- normalizacao do historico ----------
 
 def openai_messages_to_norm(messages: list) -> list[dict]:
     """[{role, content, tool_calls?, tool_call_id?}] -> norm."""
     norm = []
     for m in messages or []:
+        if not isinstance(m, dict):
+            continue
         role = m.get("role", "user")
         content = m.get("content")
-        images: list[dict] = []
+        attachments: list[dict] = []
         if isinstance(content, list):  # conteudo multimodal
-            parts = []
-            for c in content:
-                if not isinstance(c, dict):
-                    continue
-                if c.get("type") == "text":
-                    parts.append(c.get("text", ""))
-                elif c.get("type") in ("image_url", "image"):
-                    item, ph = _openai_image_part(c, len(images) + 1)
-                    parts.append(ph)
-                    if item:
-                        images.append(item)
-            content = "\n".join(parts)
+            content, attachments = _content_parts_to_text(
+                content, native=(role == "user"))
         entry = {"role": role, "text": content if isinstance(content, str) else ""}
-        if role == "user" and images:
-            entry["images"] = images
+        if role == "user" and attachments:
+            entry["attachments"] = attachments
+            entry["images"] = [a for a in attachments if a.get("type") == "image"]
         if role == "assistant" and m.get("tool_calls"):
             calls = []
             for tc in m["tool_calls"]:
@@ -223,37 +683,46 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
                                if isinstance(b, dict))
         norm.append({"role": "system", "text": str(system)})
     for m in messages or []:
+        if not isinstance(m, dict):
+            continue
         role = m.get("role", "user")
         content = m.get("content")
         entry = {"role": role, "text": ""}
-        images: list[dict] = []
+        attachments: list[dict] = []
         if isinstance(content, str):
             entry["text"] = content
         elif isinstance(content, list):
             text_parts, tool_calls, tool_results = [], [], []
-            for b in content:
+            for b in content[:200]:
                 if not isinstance(b, dict):
                     continue
                 btype = b.get("type")
                 if btype == "text":
-                    text_parts.append(b.get("text", ""))
-                elif btype == "image":
-                    item, ph = _anthropic_image_block(b, len(images) + 1)
-                    text_parts.append(ph)
-                    if item:
-                        images.append(item)
+                    if isinstance(b.get("text"), str):
+                        text_parts.append(b["text"])
+                elif btype in ("image", "document") and role != "user":
+                    text_parts.append(f"[{btype} unavailable]")
+                elif btype in ("image", "document"):
+                    fn = (_anthropic_image_block if btype == "image"
+                          else _anthropic_document_block)
+                    item, ph = fn(b, len(attachments) + 1)
+                    if item and role == "user" and len(attachments) < MAX_ATTACHMENTS_PER_MESSAGE:
+                        attachments.append(item)
+                        text_parts.append(ph)
+                    elif item:
+                        text_parts.append(
+                            f"[{item['type']} unavailable: {item['filename']}]")
+                    else:
+                        text_parts.append(ph)
                 elif btype == "tool_use":
                     tool_calls.append({"id": b.get("id", ""),
                                        "name": b.get("name", ""),
                                        "arguments": b.get("input", {})})
                 elif btype == "tool_result":
-                    inner = b.get("content")
-                    if isinstance(inner, list):
-                        inner = "\n".join(x.get("text", "") for x in inner
-                                          if isinstance(x, dict) and x.get("type") == "text")
-                    tool_results.append({"tool_use_id": b.get("tool_use_id", ""),
-                                         "text": str(inner or ""),
-                                         "is_error": bool(b.get("is_error"))})
+                    tool_results.append({
+                        "tool_use_id": b.get("tool_use_id", ""),
+                        "text": _anthropic_inner_to_text(b.get("content")),
+                        "is_error": bool(b.get("is_error"))})
             if role == "assistant":
                 if tool_calls:
                     entry["tool_calls"] = tool_calls
@@ -262,8 +731,9 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
                 if tool_results:
                     entry["tool_results"] = tool_results
                 entry["text"] = "\n".join(text_parts)
-        if role == "user" and images:
-            entry["images"] = images
+        if role == "user" and attachments:
+            entry["attachments"] = attachments
+            entry["images"] = [a for a in attachments if a.get("type") == "image"]
         norm.append(entry)
     return norm
 
@@ -488,8 +958,16 @@ def trailing_tool_results_openai(messages: list) -> list[dict]:
     out = []
     for m in reversed(messages or []):
         if m.get("role") == "tool":
-            out.append({"id": m.get("tool_call_id", ""),
-                        "text": m.get("content") or ""})
+            content = m.get("content")
+            if isinstance(content, list):
+                text, _ = _content_parts_to_text(content, native=False)
+            elif isinstance(content, str):
+                text = content
+            elif content is None:
+                text = ""
+            else:
+                text = str(content)
+            out.append({"id": m.get("tool_call_id", ""), "text": text})
         elif m.get("role") in ("user", "system") and _synthetic_message(m):
             continue
         else:
@@ -523,13 +1001,8 @@ def trailing_tool_results_anthropic(messages: list) -> list[dict]:
         fala_real = False
         for b in content:
             if isinstance(b, dict) and b.get("type") == "tool_result":
-                inner = b.get("content")
-                if isinstance(inner, list):
-                    inner = "\n".join(x.get("text", "") for x in inner
-                                      if isinstance(x, dict)
-                                      and x.get("type") == "text")
                 out.append({"id": b.get("tool_use_id", ""),
-                            "text": str(inner or "")})
+                            "text": _anthropic_inner_to_text(b.get("content"))})
             elif (isinstance(b, dict) and b.get("type") == "text"
                     and _synthetic_text(str(b.get("text", "")))):
                 continue  # system-reminder etc junto do result: ok

@@ -119,7 +119,7 @@ def test_imagem_vira_text_mais_image_url():
         {"type": "text", "text": "veja"},
         {"type": "image_url",
          "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
-        {"type": "text", "text": "[file attached: doc.pdf]"}]
+        {"type": "text", "text": "[file unavailable: doc.pdf]"}]
 
 def test_tools_flat_e_custom_viram_wrapper():
     chat, meta = _conv({"input": "oi", "tools": [
