@@ -291,20 +291,26 @@ Se a funcionalidade voltar ao escopo:
 Os bugs exclusivos do código daquele PR não devem ser apresentados como bugs
 do `main`. Os itens COOKIE-01 a COOKIE-04 acima foram conferidos no código atual.
 
-### REVIEW-01 — recuperar revisão gemini
+### REVIEW-01 — revisão gemini (fechado)
 
-- [ ] Renovar autenticação do AGX com `agx login`.
-- [ ] Confirmar uma chamada efetiva do agente; aceitar a tarefa não comprova login.
-- [ ] Reexecutar revisão de compatibilidade nos arquivos atuais.
+- [x] Revisão gemini executada sobre `35facba..278709a`:
+  **sem bloqueadores**, só menores.
+- [x] Menores 1–3 corrigidos em `muse/client.py` com regressões em
+  `tests/test_keepalive.py`: `Domain=`/`Path=` do Set-Cookie
+  validados no `_parse_set_cookies` (terceiro ignorado; expiração
+  com `Path != /` não remove o canônico), nome de cookie exige
+  ASCII em `_motivo_cookie_invalido` e o fallback de
+  `_set_cookie_headers` divide Set-Cookie unidos por `, `.
+- [x] Menores 4–5 registrados em LIMITACOES abaixo (comentário
+  "sem DNS" do `e2e_smoke` e concorrência do client de keepalive),
+  deliberadamente sem mudança de código neste ciclo.
 
-Muse aprovou a versão final. Não há aprovação gemini do commit 74:
-as tentativas terminaram com erro de autenticação 1061.
+### LIMITACOES — trade-offs aceitos (commit 75 + REVIEW-01; não são bugs novos)
 
-### LIMITACOES — trade-offs aceitos no commit 75 (não são bugs novos)
-
-Registradas pelo review muse do conjunto RETRY-01 + COOKIE-01..04.
-Deliberadamente NÃO corrigidas neste ciclo; revisitare apenas se algum
-gatilho real aparecer em produção:
+Registradas pelo review muse do conjunto RETRY-01 + COOKIE-01..04 e
+pelos menores 4–5 do review gemini (REVIEW-01). Deliberadamente NÃO
+corrigidas neste ciclo; revisitar apenas se algum gatilho real
+aparecer em produção:
 
 - **Reenvio sem emissão duplica turno no backend.** Reset/ConnectionClosed
   no `_send` sem emissão reenvia o POST; o backend pode já ter recebido
@@ -322,6 +328,21 @@ gatilho real aparecer em produção:
 - **Windows ignora `0o600`.** O `os.replace` troca a ACL do arquivo pela
   herdada do diretório; diretório com ACL frouxa pode alargar acesso ao
   segredo. Manter o diretório de cookies com ACL restrita.
+- **Client de keepalive sem lock de concorrência (REVIEW-01 menor 5).**
+  `_ensure_http`/`_http.get`/`_purgar_do_jar`/escrita de `_cookies` em
+  `renew_session_cookies` não têm lock entre si. Sem impacto hoje: o
+  client é dedicado ao keepalive (`server.py:209`, renew a cada 600s,
+  um por vez via `to_thread`). Revisitar — com lock em torno do renew
+  — se esse client passar a ser compartilhado entre threads/`to_thread`
+  concorrentes (ex.: renew simultâneo com `_api` no mesmo client).
+- **Comentário "sem DNS" impreciso no `e2e_smoke` (REVIEW-01 menor 4).**
+  `_is_loopback_base` aceita `localhost`, que resolve via hosts/DNS —
+  o comentário em `scripts/e2e_smoke.py` ("só loopback literal (sem
+  DNS)") não cobre esse caso. Risco teórico e local (hosts adulterado
+  apontando `localhost` para fora do loopback; redirect já é
+  bloqueado). Não corrigido neste ciclo: mudança só de comentário não
+  justifica tocar o arquivo; corrigir o comentário (e avaliar remover
+  `localhost`) na próxima mexida nele.
 
 ## 5. Ordem sugerida e verificação
 

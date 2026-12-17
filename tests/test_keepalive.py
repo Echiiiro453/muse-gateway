@@ -492,6 +492,8 @@ def test_sse_keepalive_durante_tail_de_media(monkeypatch):
     {"sess": "NEW\tX"}, {"sess": "NEW\rX"}, {"sess": "NEW\nX"},
     {"sess": "NEW\x00X"}, {"se\tss": "NEW"}, {"se\nss": "NEW"},
     {"": "NEW"}, {"se ss": "NEW"}, {"se;ss": "NEW"},
+    {"se\u2028ss": "NEW"}, {"se\u0085ss": "NEW"},  # nome nao-ASCII
+    {"sess\u00e9": "NEW"},
     {"sess": 123}, {"sess": None}, {123: "NEW"},
 ])
 def test_cookie_invalido_rejeitado_arquivo_byte_identico(
@@ -666,6 +668,7 @@ def test_valores_legitimos_aceitos(tmp_path):
         "igual": "a=b=c", "barra": "a/b+c:d",
         "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.assinatura",
         "b64": "aGVsbG8rd29ybGQ=", "vazio": "",
+        "utf8": "caf\u00e9",  # valor nao-ASCII e permitido
     }
     assert write_cookies_atomic(str(f), valores) is True
     cookies = load_cookies(str(f))
@@ -772,3 +775,62 @@ def test_renew_invalido_mergeado_sai_do_jar_real(tmp_path):
     assert all("INJETADO" not in (c.value or "")
                for c in client._http.cookies)
     assert load_cookies(str(f))["sess"] == "OLD"
+
+
+# ---------- G. menores do review gemini (REVIEW-01) ----------
+
+def test_expirado_path_outro_nao_remove_canonico(tmp_path, capsys):
+    # RFC 6265: Max-Age=0 com Path=/outro expira so esse caminho —
+    # a entrada canonica Path=/ do jar/arquivo fica intacta.
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    before = f.read_bytes()
+    client = MuseClient(str(f))
+    client._ensure_http()
+    montar_transporte(client, ["sess=; Path=/outro; Max-Age=0"])
+    assert client.renew_session_cookies() == (200, False)
+    assert f.read_bytes() == before
+    assert client._cookies["sess"] == "OLD"
+    assert client._http.cookies.get_dict() == {
+        "sess": "OLD", "other": "KEEP"}
+    assert [(c.name, c.domain, c.path) for c in client._http.cookies
+            if c.name == "sess"] == [("sess", "muse.ai", "/")]
+    assert "expiracao Set-Cookie ignorada" in capsys.readouterr().out
+
+
+def test_set_cookie_domain_terceiro_ignorado(tmp_path, capsys):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    before = f.read_bytes()
+    client = MuseClient(str(f))
+    client._ensure_http()
+    montar_transporte(client, [
+        "sess=EVIL; Domain=evil.com; Path=/",
+        "fresh=EVIL2; Domain=ai; Path=/",  # sufixo sem ponto idem
+        "other=; Domain=evil.com; Path=/; Max-Age=0",
+    ])
+    assert client.renew_session_cookies() == (200, False)
+    assert f.read_bytes() == before
+    assert client._cookies == {"sess": "OLD", "other": "KEEP"}
+    assert client._http.cookies.get_dict() == {
+        "sess": "OLD", "other": "KEEP"}
+    assert "Set-Cookie ignorado (Domain nao casa)" in \
+        capsys.readouterr().out
+
+
+def test_fallback_set_cookie_unido_dois_headers(capsys):
+    # Sem raw.getlist, headers.get une os Set-Cookie com ", ": o 2o
+    # nao pode ser absorvido como atributo do 1o (Max-Age=0 alheio
+    # expiraria o cookie errado), e a virgula do Expires nao divide.
+    resp = types.SimpleNamespace(headers={
+        "Set-Cookie": "sess=NEW; Path=/, other=; Path=/; Max-Age=0"})
+    pares, expirados = client_mod._parse_set_cookies(resp)
+    assert pares == {"sess": "NEW", "other": ""}
+    assert expirados == {"other"}
+    resp = types.SimpleNamespace(headers={"Set-Cookie": (
+        "sess=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/, "
+        "fresh=X; Path=/")})
+    pares, expirados = client_mod._parse_set_cookies(resp)
+    assert pares == {"sess": "", "fresh": "X"}
+    assert expirados == {"sess"}
+    assert "Set-Cookie unido no fallback" in capsys.readouterr().out

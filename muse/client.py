@@ -73,16 +73,20 @@ _COOKIE_NAME_SEPS = set('()<>@,;:\"/[]?={}')
 def _motivo_cookie_invalido(name, value) -> str | None:
     """COOKIE-01: validador compartilhado (load/write/renew).
 
-    Nome: string nao-vazia sem controles nem separadores de cookie
-    (RFC 6265 token). Valor: string (vazio permitido) sem controles
+    Nome: string nao-vazia ASCII (< 0x7F) sem controles nem
+    separadores de cookie (RFC 6265 token) — nome nao-ASCII
+    (ex.: U+2028/U+0085) nao e token e quebraria o header Cookie.
+    Valor: string (vazio permitido) sem controles < 0x20 nem 0x7F
     — \\t quebraria os 7 campos Netscape, \\r/\\n/NUL injetariam
-    linha/campo. Tipos nao-string sao rejeitados, nao coagidos.
+    linha/campo; valor nao-ASCII (>= 0x80) e permitido (comum em
+    cookie real, arquivo e UTF-8). Tipos nao-string sao
+    rejeitados, nao coagidos.
     """
     if not isinstance(name, str) or not name:
         return "nome vazio ou nao-string"
-    if any(ord(c) <= 0x20 or ord(c) == 0x7F or c in _COOKIE_NAME_SEPS
+    if any(ord(c) <= 0x20 or ord(c) >= 0x7F or c in _COOKIE_NAME_SEPS
            for c in name):
-        return "nome com separador/controle"
+        return "nome com separador/controle/nao-ASCII"
     if not isinstance(value, str):
         return "valor nao-string"
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
@@ -303,16 +307,37 @@ def _set_cookie_headers(resp) -> list[str]:
         except Exception:
             valor = None
         if isinstance(valor, str) and valor:
-            return [valor]
+            # Fallback: headers.get pode unir varios Set-Cookie com
+            # ", " — sem dividir, o split(";") do parse absorveria o
+            # 2o cookie como atributo do 1o (ex.: Max-Age=0 alheio
+            # expirando o cookie errado). Heuristica conservadora:
+            # so divide em ", " seguido de token-= (nome de cookie);
+            # a virgula de Expires=Thu, 01 Jan ... nao casa (sem =).
+            partes = _SET_COOKIE_UNIDO_RE.split(valor)
+            if len(partes) > 1:
+                print("[cookies] Set-Cookie unido no fallback "
+                      f"dividido em {len(partes)} headers",
+                      flush=True)
+            return partes
     return []
 
 
-def _parse_set_cookies(resp) -> tuple[dict, set]:
+_SET_COOKIE_UNIDO_RE = re.compile(
+    r", (?=[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)")
+
+
+def _parse_set_cookies(resp, domain: str | None = None) -> tuple[dict, set]:
     """(pares nome->valor, nomes expirados) dos Set-Cookie crus.
 
     Max-Age <= 0 ou Expires no passado = expirado (remocao). Valor
-    entre aspas e desembrulhado; atributos alem do 1o ';' so servem
-    p/ expiracao. Sem header (fake de teste): ({}, set())."""
+    entre aspas e desembrulhado. Domain= que nao casa com o host
+    de origem (_dominio_corresponde; sufixo publico sem ponto,
+    ex.: Domain=ai, tambem nao) ignora o par inteiro — cookie de
+    terceiro nao entra em pares nem expira o nosso. Expiracao com
+    Path explicito != "/" idem (RFC 6265 expira so o trio
+    nome/dominio/caminho; o jar canonico e Path=/): loga e ignora
+    o par, sem tratar como remocao global. Sem header (fake de
+    teste): ({}, set())."""
     from email.utils import parsedate_to_datetime
     pares: dict = {}
     expirados: set = set()
@@ -327,12 +352,16 @@ def _parse_set_cookies(resp) -> tuple[dict, set]:
             value = value[1:-1]
         if not name:
             continue
-        pares[name] = value
         expirado = False
+        dominio_attr = caminho_attr = None
         for attr in partes[1:]:
             chave, _, attr_valor = attr.partition("=")
             chave, attr_valor = chave.strip().lower(), attr_valor.strip()
-            if chave == "max-age":
+            if chave == "domain":
+                dominio_attr = attr_valor
+            elif chave == "path":
+                caminho_attr = attr_valor
+            elif chave == "max-age":
                 try:
                     expirado = expirado or int(attr_valor) <= 0
                 except ValueError:
@@ -344,6 +373,22 @@ def _parse_set_cookies(resp) -> tuple[dict, set]:
                     quando = None
                 if quando is not None and quando.timestamp() <= time.time():
                     expirado = True
+        if dominio_attr is not None:
+            campo = dominio_attr.strip().lower().lstrip(".")
+            host = (domain or _COOKIE_DOMAIN).strip().lower().lstrip(".")
+            if not campo or not _dominio_corresponde(dominio_attr, domain) \
+                    or (campo != host and "." not in campo):
+                print("[cookies] Set-Cookie ignorado (Domain nao "
+                      f"casa): nome={_nome_seguro(name)} "
+                      f"domain={_nome_seguro(dominio_attr)}", flush=True)
+                continue  # par inteiro fora: nem pares, nem expirados
+        if expirado and caminho_attr is not None \
+                and caminho_attr.strip() != "/":
+            print("[cookies] expiracao Set-Cookie ignorada (Path "
+                  f"!= /): nome={_nome_seguro(name)} "
+                  f"path={_nome_seguro(caminho_attr)}", flush=True)
+            continue  # idem: valor vazio nao vira remocao global
+        pares[name] = value
         # ultimo Set-Cookie do nome vence (re-set valido cancela a
         # expiracao anterior na mesma resposta)
         if expirado:
@@ -708,7 +753,7 @@ class MuseClient:
         # variantes dominio/path) antes de computar removals.
         domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
         secure = urlparse(self._origin).scheme == "https"
-        pares_header, expirados = _parse_set_cookies(resp)
+        pares_header, expirados = _parse_set_cookies(resp, domain)
         raw_rotated = _response_cookies(resp)
         # header cru cobre o que resp.cookies perde (expirado some do
         # jar da resposta; invalido pode nem entrar nele)
