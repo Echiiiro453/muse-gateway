@@ -1877,7 +1877,7 @@ def _fetch_image_limited(url: str, deadline=None):
         _FETCH_SEM.release()
 
 
-async def _resolve_attachment_items_with_status(items: list[dict]):
+async def _resolve_attachment_items_with_status(items: list[dict] | None):
     """-> (items validos, labels descartados).
 
     Valida ANTES de cortar: teto de MAX_ATTACHMENTS e agregado de
@@ -1886,6 +1886,11 @@ async def _resolve_attachment_items_with_status(items: list[dict]):
     {type,mime_type,data_base64,filename} -- _url e campos extras
     nunca chegam ao backend.
     """
+    if not items:
+        # sem anexo = sem trabalho: sem deadline, sem fetch, sem semaforo.
+        # Explícito para o contrato "continuação/nova rodada sem anexos
+        # não toca rede" (testes de continue_turn dependem disso).
+        return [], []
     kept: list[dict] = []
     dropped: list[str] = []
     total = 0
@@ -2059,13 +2064,21 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     """Itera client.chat()/continue_turn() com ping enquanto a Muse 'pensa'.
 
     listen_only=True: continuação pós-invoke — envia os invoke-results (com
-    o waiter já registrado no client) e escuta a resposta final.
+    o waiter já registrado no client) e escuta a resposta final. O protocolo
+    de continuação não tem canal de anexo: items passados junto são
+    descartados (com log) — anexo só vai em turno novo.
     items: anexos multimodais (imagens) — só no turno novo.
     Yields ("event", ev) | ("ping", None).
 
     Cada turno também alimenta o dashboard /live (LIVE_TURNS).
     """
     if listen_only:
+        if items:
+            print(f"[round] continue_turn session={session_id[:8]}: "
+                  f"{len(items)} item(ns) IGNORADOS — continuação não "
+                  "transporta anexos; reenvie no próximo turno novo",
+                  flush=True)
+            items = None
         print(f"[{_now()}] [round] continue_turn session={session_id[:8]} "
               f"results={len(invoke_results or [])}", flush=True)
         agen = client.continue_turn(session_id, invoke_results or [],

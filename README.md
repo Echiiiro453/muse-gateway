@@ -403,7 +403,8 @@ error anywhere.
 {"type": "image", "mime_type": "image/png", "data_base64": "<base64>", "filename": "photo.png"}
 ```
 
-Attachments are ingested into the VM media library and the model sees them.
+Attachments are forwarded as native items. Backend acceptance and actual
+reading depend on the format; local validation alone proves neither.
 The gateway extracts them from OpenAI (`image_url`/`input_image` data or
 remote URLs, `file`/`input_file` with `file_data` data URL or raw base64, or
 `file_url` -- Chat Completions and Responses shapes) and Anthropic (`image`
@@ -417,6 +418,29 @@ txt/md/csv/json, docx/xlsx/pptx; svg/zip are excluded) validated by magic
 bytes -- anything else, and provider `file_id`s
 the gateway cannot resolve, become a visible `[file unavailable: ...]`
 placeholder instead of being silently dropped.
+
+What the gateway does **not** have: a `/fs/upload` route (or any local file
+storage) — attachments are always inline in the message itself
+(`file_data`/`file_url`). Likewise `file_ref` (the Muse native
+post-upload reference format, not verified here) is neither produced nor accepted by the gateway; send
+`file_data` or `file_url` instead. Continuation turns (after `tool_use`
+/ `client.invoke`) carry results as text only — the continuation protocol
+has no attachment channel, so send a new attachment in the next new-turn
+message and it rides a fresh round.
+
+Manual backend probe: `python scripts/probe_attachment_acceptance.py --only txt`
+(or `--only all`). It creates isolated sessions with synthetic files and
+checks a marker present only inside the attachment. `ACCEPTED_INGESTED`
+means the marker was recovered; `ACCEPTED_IGNORED` means reading was not
+proven, not that the backend necessarily discarded the file. `file_ref`
+is `NOT_TESTED`. `--json-out probe-results.json` creates a new JSONL file;
+existing output files are never overwritten.
+
+Backend probe (2026-12-17): TXT and a valid one-page PDF recovered their
+hidden markers. A ZIP sent directly by the diagnostic client did too;
+ZIP remains excluded from the gateway allowlist. Malformed base64 returned
+HTTP 500. The PNG control completed without a marker; `file_ref` was not
+tested. These observations do not establish support for every allowed MIME.
 
 ## Media generation (images and video)
 

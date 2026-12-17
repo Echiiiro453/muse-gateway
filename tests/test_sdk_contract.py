@@ -487,6 +487,91 @@ def test_anthropic_tool_use_round_trip(gateway_env):
     asyncio.run(run())
 
 
+def test_anthropic_attachment_then_tool_result_continues_clean(
+        gateway_env, monkeypatch):
+    # CONTINUE-TURN-78: turno 1 com anexo + invoke; turno 2 só tool_result
+    # textual => continuação NATIVA (invoke-result), sem rodada nova:
+    # zero chat novo, zero chamada do resolver de anexos, nenhum anexo
+    # reenviado (o protocolo de continuação não tem canal de anexo).
+    import base64 as b64
+    pdf_b64 = b64.b64encode(b"%PDF-1.4 contrato").decode()
+
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-anx-1",
+        command_id="resumir",
+        params={"arquivo": "a.pdf"},
+    ))
+    gateway_env.continue_script.append(_text_events(FINAL_ANSWER))
+
+    calls = {"resolve": 0}
+    real_resolve = server._resolve_attachment_items_with_status
+
+    async def counting_resolve(items):
+        calls["resolve"] += 1
+        return await real_resolve(items)
+    monkeypatch.setattr(server, "_resolve_attachment_items_with_status",
+                        counting_resolve)
+
+    _, client = _make_anthropic()
+    tools = [{
+        "name": "resumir",
+        "description": "Resume o anexo",
+        "input_schema": {"type": "object", "properties": {}},
+    }]
+
+    async def run():
+        async with client:
+            turn1 = await client.messages.create(
+                model="muse",
+                max_tokens=256,
+                tools=tools,
+                messages=[{"role": "user", "content": [
+                    {"type": "document", "title": "a.pdf",
+                     "source": {"type": "base64",
+                                "media_type": "application/pdf",
+                                "data": pdf_b64}},
+                    {"type": "text", "text": "resuma o anexo"},
+                ]}])
+            assert turn1.stop_reason == "tool_use"
+            tb = next(b for b in turn1.content if b.type == "tool_use")
+
+            # turno novo resolveu o anexo de fato (1 chamada ao resolver)
+            assert calls["resolve"] == 1
+            assert len(gateway_env.recorded_chats) == 1
+            items1 = gateway_env.recorded_chats[0]["items"]
+            assert items1 and items1[0]["mime_type"] == "application/pdf"
+
+            turn2 = await client.messages.create(
+                model="muse",
+                max_tokens=256,
+                tools=tools,
+                messages=[
+                    {"role": "user", "content": [
+                        {"type": "document", "title": "a.pdf",
+                         "source": {"type": "base64",
+                                    "media_type": "application/pdf",
+                                    "data": pdf_b64}},
+                        {"type": "text", "text": "resuma o anexo"}]},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": tb.id, "name": tb.name,
+                         "input": tb.input}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": tb.id,
+                         "content": "resumo feito"}]},
+                ])
+            assert turn2.stop_reason == "end_turn"
+
+    asyncio.run(run())
+    # continuação nativa: resolve NÃO rodou de novo no turno 2, chat
+    # continua em 1, e o continue levou só o result textual
+    assert calls["resolve"] == 1
+    assert len(gateway_env.recorded_chats) == 1
+    cont = gateway_env.recorded_continues
+    assert len(cont) == 1
+    assert cont[0]["invoke_results"] == [("inv-anx-1", "resumo feito")]
+    assert pdf_b64 not in str(cont[0])
+
+
 def test_anthropic_count_tokens(gateway_env):
     _, client = _make_anthropic()
 
@@ -551,6 +636,26 @@ def test_unknown_route_returns_404(gateway_env):
             headers={"Authorization": f"Bearer {TEST_API_KEY}"},
         ) as http:
             resp = await http.get("/v1/rota-inexistente")
+            assert resp.status_code == 404
+
+    asyncio.run(run())
+
+
+def test_fs_upload_not_exposed(gateway_env):
+    # FS-UPLOAD-78: o gateway não expõe /fs/upload nem storage local —
+    # anexos vão inline (file_data/file_url) na própria mensagem. Crava
+    # a ausência da rota pra contrato explícito (404 mesmo autenticado).
+    hx = _import_httpx()
+
+    async def run():
+        async with hx.AsyncClient(
+            transport=hx.ASGITransport(app=server.app),
+            base_url=TEST_BASE,
+            headers={"Authorization": f"Bearer {TEST_API_KEY}"},
+        ) as http:
+            resp = await http.post(
+                "/fs/upload",
+                files={"file": ("x.txt", b"ola", "text/plain")})
             assert resp.status_code == 404
 
     asyncio.run(run())

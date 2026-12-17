@@ -1208,7 +1208,8 @@ class MuseClient:
 
     async def chat(self, session_id: str, message: str,
                    timeout: float | None = None,
-                   idle_timeout: float | None = None, items: list | None = None):
+                   idle_timeout: float | None = None, items: list | None = None,
+                   _retries: int = 2):
         """Async generator de eventos NDJSON do chat, filtrados por sessao.
 
         Lock POR SESSAO: conversas diferentes rodam em paralelo sem misturar
@@ -1224,7 +1225,16 @@ class MuseClient:
         items: anexos multimodais (schema nativo do chat.stream):
           {type: "image", mime_type, data_base64, filename}       (< 10 MB)
           {type: "file",   mime_type, data_base64, filename}      (inline)
-          {type: "file_ref", mime_type, path, filename}           (pos upload)
+        O gateway so produz/aceita items INLINE (image/file com
+        data_base64); "file_ref" (referencia pos-upload ainda nao verificada)
+        nao e suportado: o gateway nao implementa upload nem resolve
+        a referencia -- nao enviar.
+
+        _retries (interno, diagnostico/probe): teto de reenvio do POST
+        /chat/stream quando status != 200 sem NADA emitido. Default 2
+        (producao identica); 0 levanta MuseError na primeira rejeicao --
+        usado pelo probe de aceitacao pra nao mascarar rejeicao do item
+        com reenvio triplo.
         """
         timeout = CHAT_TIMEOUT_DEFAULT if timeout is None else timeout
         idle_timeout = (CHAT_IDLE_DEFAULT if idle_timeout is None
@@ -1348,12 +1358,12 @@ class MuseClient:
                                     # emitido = turno nao comecou; token
                                     # novo + reenvio nao duplica output.
                                     # Ja emitiu: levanta (reenvio duplicaria).
-                                    if not emitted and retries < 2:
+                                    if not emitted and retries < _retries:
                                         print(
                                             f"[client.chat] chat.stream "
                                             f"{resp.status} sem emissao — "
-                                            f"retry {retries + 1}/2 com "
-                                            f"token novo "
+                                            f"retry {retries + 1}/{_retries} "
+                                            f"com token novo "
                                             f"session={session_id[:8]}",
                                             flush=True)
                                         reconnect = True

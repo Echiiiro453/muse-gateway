@@ -31,6 +31,7 @@ responses_store.db*
 turns_journal.jsonl*
 presence-node.json
 media_map.json*
+probe*.json
 
 # ambiente
 .env*

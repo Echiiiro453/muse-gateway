@@ -24,6 +24,7 @@ sessions*.json
 *.log
 *.bak
 *.tmp
+probe*.json
 
 # Fora do escopo da imagem
 docs/

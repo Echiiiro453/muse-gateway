@@ -408,7 +408,8 @@ O `chat/stream` aceita `items` multimodais junto com o `message`:
 {"type": "image", "mime_type": "image/png", "data_base64": "<base64>", "filename": "foto.png"}
 ```
 
-Os anexos sao ingeridos na media library da VM e o modelo os ve. O gateway
+Os anexos sao enviados como items nativos. Aceitacao e leitura pelo backend
+dependem do formato; validacao local sozinha nao comprova nenhuma das duas. O gateway
 extrai dos formatos OpenAI (`image_url`/`input_image` com data URL ou URL
 remota, `file`/`input_file` com `file_data` em data URL ou base64 cru, ou
 `file_url` -- shapes do Chat Completions e do Responses) e Anthropic (blocks
@@ -422,6 +423,27 @@ svg/zip fora) validada por magic bytes -- o
 que ficar fora, e `file_id` de outro provedor que o gateway nao resolve,
 vira placeholder visivel `[file unavailable: ...]` em vez de sumir em
 silencio.
+
+O que o gateway **nao** tem: rota `/fs/upload` (nem armazenamento local de
+arquivo) — anexo vai sempre inline na propria mensagem (`file_data`/
+`file_url`). Do mesmo modo, `file_ref` (referencia pos-upload ainda nao verificada)
+nao e produzido nem aceito pelo gateway; envie `file_data` ou `file_url`.
+Turnos de continuacao (apos `tool_use`/`client.invoke`) carregam resultados
+so como texto — o protocolo de continuacao nao tem canal de anexo; envie o
+anexo novo na proxima mensagem de turno novo e ele entra numa rodada nova.
+
+Probe manual: `python scripts/probe_attachment_acceptance.py --only txt`
+(ou `--only all`). Cria sessoes isoladas com arquivos sinteticos e verifica
+um marcador presente apenas no anexo. `ACCEPTED_INGESTED` comprova recuperacao
+do marcador; `ACCEPTED_IGNORED` indica leitura nao comprovada, nao descarte
+comprovado. `file_ref` fica `NOT_TESTED`. `--json-out probe-results.json`
+cria arquivo JSONL novo; arquivos existentes nunca sao sobrescritos.
+
+Probe do backend (2026-12-17): TXT e PDF valido de uma pagina recuperaram
+os marcadores ocultos. ZIP enviado diretamente pelo client de diagnostico
+tambem; ZIP continua fora da allowlist do gateway. Base64 malformado
+retornou HTTP 500. O controle PNG concluiu sem marcador; `file_ref` nao foi
+testado. Essas observacoes nao comprovam suporte a todos os MIME permitidos.
 
 ## Geracao de midia (imagem e video)
 

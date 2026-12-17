@@ -13,6 +13,8 @@ from muse.bridge import (  # noqa: E402
     anthropic_messages_to_norm,
     last_user_attachments,
     openai_messages_to_norm,
+    trailing_tool_results_anthropic,
+    trailing_tool_results_openai,
 )
 
 PDF_B64 = base64.b64encode(b"%PDF-1.4 fake").decode()
@@ -378,3 +380,135 @@ def test_resolve_deadline_total(monkeypatch):
     # o resolve TEM que cortar antes de processar todos
     assert elapsed < 1.0, elapsed
     assert len(kept) + len(dropped) == 10 and len(kept) < 10
+
+
+# ---------- CONTINUE-TURN-78: continuação sem anexos ----------
+
+class _SpyClient:
+    """Grava continue_turn/chat; generos mudos (StopAsyncIteration imediato)."""
+
+    def __init__(self):
+        self.continues = []
+        self.chats = []
+
+    def continue_turn(self, session_id, invoke_results, pre_text=""):
+        self.continues.append((session_id, list(invoke_results or []),
+                               pre_text))
+
+        async def _gen():
+            if False:
+                yield {}
+        return _gen()
+
+    def chat(self, session_id, prompt, items=None):
+        self.chats.append((session_id, prompt, items))
+
+        async def _gen():
+            if False:
+                yield {}
+        return _gen()
+
+
+class _ConnectedRequest:
+    async def is_disconnected(self):
+        return False
+
+
+def test_chat_events_listen_only_ignora_items(monkeypatch, capsys):
+    from collections import deque
+    monkeypatch.setattr(server, "LIVE_TURNS", deque(maxlen=8))
+    monkeypatch.setitem(server.state, "media_proxy", False)
+    # o protocolo de continuação (invoke-result) não tem canal de anexo:
+    # items passados junto com listen_only=True são descartados com log,
+    # e a continuação segue intata
+    spy = _SpyClient()
+
+    async def run():
+        async for _ in server.chat_events(
+                _ConnectedRequest(), spy, "prompt velho",
+                listen_only=True, session_id="sess-abc",
+                invoke_results=[("i1", "ok")], pre_text="pre",
+                items=[{"type": "file", "mime_type": "application/pdf",
+                        "data_base64": PDF_B64, "filename": "a.pdf"}]):
+            pass
+    asyncio.run(run())
+    assert len(spy.continues) == 1 and not spy.chats
+    assert spy.continues[0][1] == [("i1", "ok")]
+    assert spy.continues[0][0] == "sess-abc"
+    # nenhum anexo atravessou o protocolo de continuação
+    assert "a.pdf" not in str(spy.continues)
+    assert "IGNORADOS" in capsys.readouterr().out
+
+
+def test_chat_events_turno_novo_passa_items(monkeypatch):
+    from collections import deque
+    monkeypatch.setattr(server, "LIVE_TURNS", deque(maxlen=8))
+    monkeypatch.setitem(server.state, "media_proxy", False)
+    # simetria: no turno novo os items chegam ao client.chat de fato
+    spy = _SpyClient()
+    items = [{"type": "image", "mime_type": "image/png",
+              "data_base64": "iVBORw0KGgo=", "filename": "f.png"}]
+
+    async def run():
+        async for _ in server.chat_events(
+                _ConnectedRequest(), spy, "veja",
+                session_id="sess-abc", items=items):
+            pass
+    asyncio.run(run())
+    assert not spy.continues and len(spy.chats) == 1
+    assert spy.chats[0][2] == items
+
+
+def test_resolve_sem_items_nao_faz_nada(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("fetch disparado com items vazio")
+    monkeypatch.setattr(server, "_fetch_image_limited", boom)
+    assert asyncio.run(
+        server._resolve_attachment_items_with_status([])) == ([], [])
+    assert asyncio.run(
+        server._resolve_attachment_items_with_status(None)) == ([], [])
+
+
+def test_anexo_anterior_a_tool_nao_reenvia():
+    # turno 1 com anexo -> invoke -> tool result: o anexo virou histórico;
+    # a continuação (tool results do fim) não reenvia anexo nenhum
+    msgs = [
+        {"role": "user", "content": [
+            {"type": "input_file", "filename": "a.pdf",
+             "file_data": f"data:application/pdf;base64,{PDF_B64}"}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    assert last_user_attachments(openai_messages_to_norm(msgs)) == []
+    trailing = trailing_tool_results_openai(msgs)
+    assert [t["id"] for t in trailing] == ["c1"] and trailing[0]["text"] == "ok"
+
+
+def test_anexo_apos_tool_result_forca_rodada_nova():
+    # fala real (com anexo) DEPOIS dos tool results interrompe a busca de
+    # continuação: rodada nova achatada resolve o anexo da última fala
+    msgs = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "user", "content": [
+            {"type": "input_file", "filename": "b.pdf",
+             "file_data": f"data:application/pdf;base64,{PDF_B64}"},
+            {"type": "input_text", "text": "agora veja"}]},
+    ]
+    assert trailing_tool_results_openai(msgs) == []
+    assert len(last_user_attachments(openai_messages_to_norm(msgs))) == 1
+
+    # Anthropic: document (fala real) junto do tool_result na MESMA
+    # mensagem não vira continuação — fala preservada no achatado
+    msgs2 = [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+        {"type": "document", "title": "b.pdf",
+         "source": {"type": "base64", "media_type": "application/pdf",
+                    "data": PDF_B64}}]}]
+    assert trailing_tool_results_anthropic(msgs2) == []
+    assert len(last_user_attachments(
+        anthropic_messages_to_norm(None, msgs2))) == 1
