@@ -696,12 +696,12 @@ def test_domain_match_rfc6265_pai_ip_e_host_only(tmp_path):
         "\tFALSE\t/\tTRUE\t0\thostonly\tHOST\n"
         "evil-muse.ai\tTRUE\t/\tTRUE\t0\tevil\tEVIL\n",
         encoding="utf-8")
-    # host www: linha do pai (.muse.ai) nao e dropada, sub e host-only
+    # host www: linha do pai (.muse.ai) nao e dropada; campo vazio
+    # NAO casa mais (vistoria: vazio casava tudo)
     assert load_cookies(str(f), "www.muse.ai") == {
-        "pai": "PAI", "sub": "SUB", "hostonly": "HOST"}
+        "pai": "PAI", "sub": "SUB"}
     # host pai: cookie so-do-sub nao desce
-    assert load_cookies(str(f), "muse.ai") == {
-        "pai": "PAI", "hostonly": "HOST"}
+    assert load_cookies(str(f), "muse.ai") == {"pai": "PAI"}
     f.write_text(
         "127.0.0.1\tFALSE\t/\tFALSE\t0\tip\tIP\n"
         "0.0.1\tTRUE\t/\tFALSE\t0\tsufixo\tSUFIXO\n",

@@ -64,6 +64,7 @@ class ResponseStore:
         self.max_bytes = max_bytes
         self.ttl_s = ttl_s
         self._lock = threading.RLock()
+        self._recreated = False  # quarentena/recriacao: uma vez so
         self._conn = self._open()
 
     # ---------- abertura / recuperacao ----------
@@ -108,22 +109,63 @@ class ResponseStore:
             return self._connect()
         except sqlite3.DatabaseError as e:
             _log(f"responses_store.db ilegivel ({e!r}); quarentena e recriando")
-            stamp = time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
-            for suffix in ("", "-wal", "-shm"):
-                f = Path(str(self.path) + suffix)
-                try:
-                    if f.exists():
-                        os.replace(f, Path(str(f) + f".corrupt-{stamp}"))
-                except OSError:
-                    try:
-                        f.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            return self._connect()
+            return self._quarantine_and_reconnect()
         except OSError as e:
             _log(f"responses_store.db inacessivel ({e!r}); "
                  "degradando sem quarentena (arquivo preservado)")
             return None
+
+    def _quarantine_and_reconnect(self):
+        """Move o DB pra .corrupt-<ts> e recria; falha = degrada.
+
+        A reconexao pos-quarentena tambem pode falhar (disco cheio,
+        permissao): nunca levanta pro construtor/chamador — store
+        morto (conn=None) com log, put/get devolvem False/None.
+        """
+        self._recreated = True
+        stamp = time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
+        for suffix in ("", "-wal", "-shm"):
+            f = Path(str(self.path) + suffix)
+            try:
+                if f.exists():
+                    os.replace(f, Path(str(f) + f".corrupt-{stamp}"))
+            except OSError:
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            return self._connect()
+        except Exception as e:
+            _log(f"responses_store.db nao recriou ({e!r}); "
+                 "degradando (store morto)")
+            return None
+
+    @staticmethod
+    def _is_schema_error(e: BaseException) -> bool:
+        if not isinstance(e, sqlite3.DatabaseError):
+            return False
+        msg = str(e).lower()
+        return any(marker in msg for marker in (
+            "no such table", "no such column", "has no column",
+            "malformed", "not a database", "file is encrypted"))
+
+    def _recreate_once(self) -> bool:
+        """Schema pre-existente incompativel: quarentena + recria 1x.
+
+        Sem isto, put/get falhariam para sempre num DB cujo schema
+        nao casa com o codigo (CREATE IF NOT EXISTS nao corrige).
+        """
+        if self._recreated:
+            return False
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+        self._conn = self._quarantine_and_reconnect()
+        return self._conn is not None
 
     def close(self) -> None:
         with self._lock:
@@ -171,22 +213,30 @@ class ResponseStore:
             return False
         now = time.time() if now is None else now
         with self._lock:
-            try:
-                self._purge_expired(now)
-                self._conn.execute(
-                    "DELETE FROM responses WHERE response_id = ?",
-                    (response_id,))
-                self._conn.execute(
-                    "INSERT INTO responses (response_id, ts, size, payload)"
-                    " VALUES (?, ?, ?, ?)",
-                    (response_id, now, size, payload))
-                self._evict_fifo()
-                self._conn.commit()
-                return True
-            except Exception as e:
-                self._rollback_quiet()
-                _log(f"falha gravando {response_id} no store: {e!r}")
-                return False
+            for attempt in (0, 1):
+                if self._conn is None:
+                    return False
+                try:
+                    self._purge_expired(now)
+                    self._conn.execute(
+                        "DELETE FROM responses WHERE response_id = ?",
+                        (response_id,))
+                    self._conn.execute(
+                        "INSERT INTO responses "
+                        "(response_id, ts, size, payload)"
+                        " VALUES (?, ?, ?, ?)",
+                        (response_id, now, size, payload))
+                    self._evict_fifo()
+                    self._conn.commit()
+                    return True
+                except Exception as e:
+                    self._rollback_quiet()
+                    if (attempt == 0 and self._is_schema_error(e)
+                            and self._recreate_once()):
+                        continue  # DB recriado: tenta uma vez mais
+                    _log(f"falha gravando {response_id} no store: {e!r}")
+                    return False
+            return False
 
     def get(self, response_id: str, now: float | None = None):
         """Messages guardadas ou None (desconhecido/expirado/falha).
@@ -196,17 +246,26 @@ class ResponseStore:
         profunda via JSON na escrita; aqui a copia e na leitura).
         """
         now = time.time() if now is None else now
+        row = None
         with self._lock:
-            try:
-                self._purge_expired(now)
-                row = self._conn.execute(
-                    "SELECT payload FROM responses WHERE response_id = ?",
-                    (response_id,)).fetchone()
-                self._conn.commit()
-            except Exception as e:
-                self._rollback_quiet()
-                _log(f"falha lendo {response_id} do store: {e!r}")
-                return None
+            for attempt in (0, 1):
+                if self._conn is None:
+                    return None
+                try:
+                    self._purge_expired(now)
+                    row = self._conn.execute(
+                        "SELECT payload FROM responses "
+                        "WHERE response_id = ?",
+                        (response_id,)).fetchone()
+                    self._conn.commit()
+                    break
+                except Exception as e:
+                    self._rollback_quiet()
+                    if (attempt == 0 and self._is_schema_error(e)
+                            and self._recreate_once()):
+                        continue
+                    _log(f"falha lendo {response_id} do store: {e!r}")
+                    return None
         if row is None:
             return None
         try:
@@ -225,6 +284,8 @@ class ResponseStore:
 
     def clear(self) -> None:
         with self._lock:
+            if self._conn is None:
+                return
             try:
                 self._conn.execute("DELETE FROM responses")
                 self._conn.commit()
@@ -249,6 +310,7 @@ class ResponseStore:
 
     def _rollback_quiet(self) -> None:
         try:
-            self._conn.rollback()
+            if self._conn is not None:
+                self._conn.rollback()
         except Exception:
             pass

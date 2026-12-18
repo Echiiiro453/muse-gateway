@@ -427,3 +427,61 @@ python scripts/probe_attachment_acceptance.py --only pdf --json-out probe-pdf-no
 O probe cria sessões reais; o arquivo de saída precisa ser novo. Para cada
 item fechado, registrar commit, teste de regressão, ambientes executados e
 evidência observável. Atualizar os totais da suíte após mudanças.
+
+### VISTORIA-01 - vistoria completa de bugs (2026-12-18, 4 revisores + fixes)
+
+Revisores: gemini (server.py), GPT-6.3 (costuras server<->muse), muse (pacote
+muse/), gemini-fast (periferia). 64 achados; 6 bloqueadores, todos
+confirmados no disco antes do fix.
+
+FIXADO (onda 1, suite 825+3 / 748+80):
+- server.py (10): NameError _HTTP_SESSION no shutdown; 500 em header
+  nao-ASCII (compare_digest em bytes); tool_choice.allowed_tools mode na
+  raiz; stream_options nao-dict 400; indice tool_use continuo no
+  _anth_stream; bool/int em const/enum; anthropic nao-stream vazio 502;
+  REQUIRED_FAIL_WARNING anexado ao full; consumption ignora turno vazio.
+- muse/client.py (9): lock de _send (ordem de nonce = ordem de envio,
+  evita conexao zumbi por AEAD fora de ordem); connect/close race;
+  POST nao reenvia em reset (side effect duplicado); waiter com teto 512;
+  cookie expirado fora do jar; sufixo publico/empty domain nao casa;
+  _api sem retry em 4xx (Retry-After respeitado); fsync do diretorio +
+  split sem splitlines; guarda _active_start no _cancel_chat.
+- muse/modulos (10): caps de zip/anexos (MUSE_ATTACH_TOTAL_MAX 30MB);
+  TOOLCALL_RE ancorado + RecursionError; fila de invokes com teto
+  (MUSE_INVOKE_QUEUE_MAX); responses_bridge type-lista guard +
+  has_history sem duplicar; response_store quarentena/recria; metrics
+  watchdog env guard; _TYPE_MAP number!=integer; required string;
+  flatten trunca system + developer->system; SSRF de IP privado
+  bloqueado (MUSE_ALLOW_PRIVATE_MEDIA=1 opt-in).
+- periferia (11): docs drift (MUSE_IDLE_CLOSE 900s, usage estimado,
+  /debug/tasks gate, 9 env vars na tabela); scripts (key via MUSE_API_KEY/
+  MUSE_STATE_DIR, encodings, .vbs em ASCII); CI matrix 3.12, retry docker
+  restrito, cleanup if:always; compose healthcheck HTTP real.
+
+FIXADO (onda 2, bloqueadores cross-layer):
+- GPT-1 cancel cruzado: chat_events so agenda _cancel_chat se saw_event
+  (0 eventos = geracao nem comecou; cancel mataria turno do OUTRO request
+  na mesma conversa); guard _active_start no client como segunda barreira.
+- GPT-2 truncagem: chat() emite delta.stream_truncated no RETRY-01
+  (reset apos emitir); chat_events propaga kind truncated;
+  finish_reason/stop_reason mapeiam para length/max_tokens (valor legal
+  mais proximo — parcial nao e mais indistinguivel de conclusao limpa).
+
+PENDENTE (aceito, com motivo):
+- x-request-id nas respostas; shape de erro deny do /v1/messages (GPT-7):
+  melhorias de contrato, sem bug funcional.
+- stop/stop_sequences: backend nao expoe (limitacao, nao do gateway).
+- noise/proto/transport frames malformados (muse 14/15): caller atual e
+  sequencial; so alcancavel por bug interno futuro.
+- cookies path/secure matching completo: jar canonico flat (limitacao
+  mantida e documentada no client).
+- TOCTOU symlink em resolve_path (presence 22): exige escritor local
+  concorrente, fora do modelo read-only atual.
+- heartbeat reconectar como side effect (client 24): comportamental,
+  observar em producao antes de mudar.
+- CAS ABA de cookies (voltar ao mesmo valor): cenario irreal hoje.
+- pyproject.toml: decisao de empacotamento adiada (requirements.txt ok).
+- testes para scripts/ (monitor/bench/watchdog/soak): nice-to-have.
+
+Provas: tests/test_vistoria_{server,client,muse,wave2}.py; suite 3.12:
+825+3 (pre-onda-2), 3.11: 748+80. Todos os fixes disk-verified.

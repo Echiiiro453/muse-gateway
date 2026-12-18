@@ -366,7 +366,7 @@ def _item_to_messages(item: dict) -> list:
     if itype == "item_reference":
         raise ValueError("item_reference nao suportado; "
                          "reenvie o history completo")
-    if itype in _DISCARD_ITEMS:
+    if isinstance(itype, str) and itype in _DISCARD_ITEMS:
         _log(f"item {itype} descartado (sem suporte no gateway)")
         return []
     _log(f"item desconhecido ignorado: {itype!r}")
@@ -532,6 +532,10 @@ def responses_request_to_openai(body) -> dict:
                     else "desconhecido")
             else:
                 _t = "nao-dict:" + type(_it).__name__
+            if not isinstance(_t, str):
+                # type lista/dict nao pode virar chave: TypeError 500
+                # num log de diagnostico e inaceitavel.
+                _t = "outro"
             _types[_t] = _types.get(_t, 0) + 1
         _input_desc = "list:%d %s" % (len(_raw), _diag(_types, 150))
     elif isinstance(_raw, str):
@@ -583,14 +587,31 @@ def responses_request_to_openai(body) -> dict:
                 raise ValueError(
                     "previous_response_id desconhecido ou expirado; "
                     "reenvie o history completo")
-            # merge ANTES de conv_key e da extracao de tool results;
-            # system identico ao ja guardado nao duplica
-            converted = messages
-            stored_systems = {m.get("content") for m in stored
-                              if m.get("role") == "system"}
-            converted = [m for m in converted
-                         if not (m.get("role") == "system"
-                                 and m.get("content") in stored_systems)]
+            # Merge ANTES de conv_key e da extracao de tool results.
+            # History so-user/tool reenviado junto do prev_id nao pode
+            # duplicar turno: mensagem convertida identica a uma ja
+            # guardada (role+content+ids) e descartada do merge, com
+            # contagem (repeticao legitima alem da guardada fica).
+            # Ambiguo (mesmo texto de novo) resolve para NAO duplicar.
+            # Mensagem nova de verdade nao casa com o guardado e entra
+            # normalmente: o incremental puro segue funcionando.
+            def _sig(m):
+                return (m.get("role"),
+                        json.dumps(m.get("content"), sort_keys=True,
+                                   ensure_ascii=False, default=str),
+                        m.get("tool_call_id") or "",
+                        json.dumps(m.get("tool_calls"), sort_keys=True,
+                                   ensure_ascii=False, default=str))
+            remaining: dict = {}
+            for m in stored:
+                remaining[_sig(m)] = remaining.get(_sig(m), 0) + 1
+            converted = []
+            for m in messages:
+                sig = _sig(m)
+                if remaining.get(sig, 0) > 0:
+                    remaining[sig] -= 1
+                    continue
+                converted.append(m)
             messages = list(stored) + converted
 
     if not any(m.get("role") != "system" for m in messages):

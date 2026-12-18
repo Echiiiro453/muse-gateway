@@ -271,23 +271,32 @@ def read_text_capped(path: Path, offset=None, limit=None,
 
 
 def _zip_infos(zf: zipfile.ZipFile,
-               max_total: int = MAX_ZIP_TOTAL_BYTES) -> list:
+               max_total: int = MAX_ZIP_TOTAL_BYTES,
+               max_members: int = MAX_ZIP_MEMBERS) -> list:
     """Valida o zip ANTES de descomprimir qualquer membro.
 
-    Soma dos tamanhos declarados > cap ou ratio > 100x em algum membro
-    = zip-bomb suspeito, rejeita inteiro. O header pode mentir, por
-    isso a leitura do membro tambem e capped em streaming — esta
-    checagem e a barreira barata, nao a unica.
+    Iteracao com early break: para e rejeita assim que um cap estoura
+    (membros, bytes totais ou ratio), sem somar/materializar a lista
+    inteira antes. Soma dos tamanhos declarados > cap ou ratio >
+    100x em algum membro = zip-bomb suspeito, rejeita inteiro. O
+    header pode mentir, por isso a leitura do membro tambem e capped
+    em streaming — esta checagem e a barreira barata, nao a unica.
     """
-    infos = zf.infolist()
-    total = sum(i.file_size for i in infos)
-    if total > max_total:
-        raise PresenceDenied(
-            f"zip descomprimido excede {max_total} bytes (anti zip-bomb)")
-    for i in infos:
+    infos: list = []
+    total = 0
+    for i in zf.infolist():
+        if len(infos) >= max_members:
+            raise PresenceDenied(
+                f"zip com membros demais (>{max_members})")
+        total += i.file_size
+        if total > max_total:
+            raise PresenceDenied(
+                f"zip descomprimido excede {max_total} bytes "
+                "(anti zip-bomb)")
         if i.compress_size > 0 and i.file_size / i.compress_size > MAX_RATIO:
             raise PresenceDenied(
                 "zip com ratio de compressao suspeito (anti zip-bomb)")
+        infos.append(i)
     return infos
 
 
@@ -319,7 +328,10 @@ def zip_list_capped(path: Path, max_members: int = MAX_ZIP_MEMBERS,
     ainda rende leitura parcial.
     """
     with _open_zip(path) as zf:
-        infos = _zip_infos(zf, max_total)
+        # Scan cap nunca menor que o padrao: max_members pequeno so
+        # trunca a listagem, nao rejeita zip legitimo.
+        infos = _zip_infos(zf, max_total,
+                           max(MAX_ZIP_MEMBERS, max_members))
         visible = [i for i in infos if not check_denied(i.filename)]
         members = [{
             "name": i.filename,
@@ -598,6 +610,23 @@ _invoke_semaphore: asyncio.Semaphore | None = None
 _invoke_semaphore_loop = None
 
 
+def _invoke_queue_max() -> int:
+    """Teto de tasks de invoke pendentes (MUSE_INVOKE_QUEUE_MAX).
+
+    O semaforo limita a EXECUCAO, nao a espera: sem teto de fila,
+    uma rajada vira tasks acumuladas sem limite. Invalido/<=0 =
+    default 200.
+    """
+    raw = os.environ.get("MUSE_INVOKE_QUEUE_MAX")
+    if raw is None or not str(raw).strip():
+        return 200
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return 200
+    return value if value > 0 else 200
+
+
 def _get_invoke_semaphore() -> asyncio.Semaphore:
     global _invoke_semaphore, _invoke_semaphore_loop
     loop = asyncio.get_running_loop()
@@ -715,8 +744,26 @@ async def dispatch_invokes(client, executor: PresenceExecutor) -> None:
             print(f"[presence] invoke_result (dedup) "
                   f"{invoke_id[:8]} falhou: {e!r}", flush=True)
 
+    queue_max = _invoke_queue_max()
+
+    async def _reject_queue_full(payload: dict) -> None:
+        invoke_id = str(payload.get("invoke_id") or "")
+        print(f"[presence] fila de invokes cheia ({queue_max}); "
+              f"invoke {invoke_id[:8]} rejeitado", flush=True)
+        if invoke_id:
+            try:
+                await client.invoke_result(invoke_id, {
+                    "ok": False,
+                    "error": "fila de invokes cheia; tente de novo"})
+            except Exception as e:
+                print(f"[presence] invoke_result (fila cheia) "
+                      f"{invoke_id[:8]} falhou: {e!r}", flush=True)
+
     try:
         async for payload in client.client_invokes():
+            if len(tasks) >= queue_max:
+                await _reject_queue_full(payload)
+                continue
             key = _dedup_key(payload)
             if key is not None and (key in cache or key in inflight):
                 _spawn(_duplicate(key, payload))
@@ -726,12 +773,13 @@ async def dispatch_invokes(client, executor: PresenceExecutor) -> None:
                 inflight[key] = task
                 task.add_done_callback(
                     lambda _t, k=key: inflight.pop(k, None))
-    except asyncio.CancelledError:
-        # shutdown/desconexao: invoke-result nao tem mais para onde ir
+    except BaseException:
+        # Cancelamento OU excecao do gerador: nenhuma task filha pode
+        # ficar orfa rodando depois que o dispatcher morre.
         for task in list(tasks):
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*list(tasks), return_exceptions=True)
         raise
     if tasks:  # fim normal do gerador: espera os invokes em voo
         await asyncio.gather(*list(tasks), return_exceptions=True)

@@ -706,7 +706,7 @@ async def main_async(args) -> int:
                 try:
                     # Logs do client podem conter resposta/URL de transporte.
                     # Só os registros estruturados abaixo vão para stdout.
-                    with open(os.devnull, "w") as sink:
+                    with open(os.devnull, "w", encoding="utf-8") as sink:
                         with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                             rec = await run_scenario(client, scenario, marker,
                                                      args.timeout, args.idle_timeout)
@@ -754,7 +754,7 @@ async def main_async(args) -> int:
                 print(f"[probe] falha ao fechar --json-out: "
                       f"{type(e).__name__}", file=sys.stderr, flush=True)
         try:
-            with open(os.devnull, "w") as sink:
+            with open(os.devnull, "w", encoding="utf-8") as sink:
                 with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
                     await client.close()
         except Exception as e:

@@ -10,7 +10,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ["3.11", "3.13"]
+        python: ["3.11", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,9 +39,16 @@ jobs:
         # retry: 429 do registry e transiente; segunda tentativa apos
         # janela de throttle costuma passar
         run: |
+          set -o pipefail
           for i in 1 2 3; do
-            if docker build -t muse-gateway .; then exit 0; fi
-            echo "build falhou (tentativa $i); aguardando 30s"
+            if docker build -t muse-gateway . 2>&1 | tee /tmp/docker-build.log; then
+              exit 0
+            fi
+            if ! grep -Eiq '429|too many requests|toomanyrequests|network|timeout|temporary failure|connection reset|connection refused|i/o timeout|tls handshake|eof' /tmp/docker-build.log; then
+              echo "build falhou por erro nao transitorio; sem retry"
+              exit 1
+            fi
+            echo "build falhou por erro transitorio/rate limit (tentativa $i); aguardando 30s"
             sleep 30
           done
           exit 1
@@ -63,5 +70,8 @@ jobs:
           key=$(docker exec smoke cat /app/state/gateway-api-key.txt)
           test -n "$key"
           echo "key gerada no volume de estado: OK (${#key} chars)"
-          docker rm -f smoke > /dev/null
+      - name: Cleanup smoke container and fixtures
+        if: always()
+        run: |
+          docker rm -f smoke > /dev/null 2>&1 || true
           rm -f cookies-smoke.txt

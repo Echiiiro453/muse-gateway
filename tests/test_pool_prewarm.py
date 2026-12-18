@@ -1228,7 +1228,9 @@ def test_chat_reset_disconnected_apos_texto_nao_reenvia_turno():
         await w.queue.put(types.SimpleNamespace(
             kind="reset", stream_id=0, reset_reason="disconnected"))
         await asyncio.wait_for(task, timeout=5)  # sem excecao
-        assert [e.get("event") for e in got] == ["delta.text_append"]
+        # GPT-2: marcador de truncagem fecha a sequencia
+        assert [e.get("event") for e in got] == [
+            "delta.text_append", "delta.stream_truncated"]
         assert got[0]["payload"]["text"] == "parcial "
         assert c.send_calls.count("/chat/stream") == 1
         assert c.cancel_calls == []
@@ -1288,7 +1290,9 @@ def test_chat_reset_disconnected_apos_texto_com_retries_zero_nao_reenvia():
         await w.queue.put(types.SimpleNamespace(
             kind="reset", stream_id=0, reset_reason="disconnected"))
         await asyncio.wait_for(task, timeout=5)  # sem excecao
-        assert [e.get("event") for e in got] == ["delta.text_append"]
+        # GPT-2: marcador de truncagem fecha a sequencia
+        assert [e.get("event") for e in got] == [
+            "delta.text_append", "delta.stream_truncated"]
         assert got[0]["payload"]["text"] == "parcial "
         assert c.send_calls.count("/chat/stream") == 1
         assert c.cancel_calls == []

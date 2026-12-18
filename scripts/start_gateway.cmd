@@ -11,7 +11,6 @@ rem resolve the interpreter relative to THIS script before changing dir
 if not defined MUSE_GW_PYTHON set "MUSE_GW_PYTHON=%~dp0..\..\.venv\Scripts\python.exe"
 cd /d "%~dp0.."
 
-if not defined MUSE_GW_PYTHON set "MUSE_GW_PYTHON=..\..\.venv\Scripts\python.exe"
 if not exist "%MUSE_GW_PYTHON%" (
   echo [start_gateway] interpreter not found: %MUSE_GW_PYTHON% 1>&2
   exit /b 1

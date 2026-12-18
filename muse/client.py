@@ -173,14 +173,16 @@ def _dominio_corresponde(campo: str, domain: str | None) -> bool:
     """COOKIE-03: domain-match RFC 6265 entre o campo da linha (com
     #HttpOnly_ opcional) e o host de origem: campo == host OU host
     termina em '.' + campo (linha .muse.ai vale p/ www.muse.ai;
-    evil-muse.ai e muse.ai.evil.com nao). Campo vazio = host-only
-    (vale p/ o host). Origem/campo IP: so igualdade exata, sem
-    sufixo (127.0.0.1 nao casa campo 0.0.1)."""
+    evil-muse.ai e muse.ai.evil.com nao). Campo vazio nunca casa
+    (nao e host-only confiavel neste jar flat) e campo sem '.'
+    tambem nao (sufixo publico/TLD tipo 'ai' casaria muse.ai).
+    Origem/campo IP: so igualdade exata, sem sufixo (127.0.0.1 nao
+    casa campo 0.0.1)."""
     if campo.startswith(_HTTPONLY_PREFIX):
         campo = campo[len(_HTTPONLY_PREFIX):]
     campo = campo.strip().lower().lstrip(".")
-    if not campo:
-        return True  # host-only: a linha e do proprio host
+    if not campo or "." not in campo:
+        return False
     host = (domain or _COOKIE_DOMAIN).strip().lower().lstrip(".")
     if campo == host:
         return True
@@ -212,6 +214,16 @@ def _load_cookies_locked(path: str, domain: str | None = None) -> dict:
                 continue
             if not _dominio_corresponde(parts[0], domain):
                 continue  # outro dominio nao entra nem sobrescreve
+            # Expiracao Netscape (campo 5, unix seconds): passado =
+            # cookie morto, nao entra. 0 = session cookie (manter).
+            # Path/secure (campos 3/4) seguem ignorados: o jar
+            # canonico e flat nome->valor (limitacao mantida).
+            try:
+                expira = float(parts[4])
+            except ValueError:
+                expira = 0.0
+            if expira > 0 and expira <= time.time():
+                continue
             motivo = _motivo_cookie_invalido(parts[5], parts[6])
             if motivo:
                 print(f"[cookies] cookie rejeitado (load): "
@@ -479,7 +491,14 @@ def _write_cookies_atomic_locked(path: str, updates: dict, removals=None,
     with open(path, encoding="utf-8") as f:
         raw = f.read()
     newline = "\r\n" if "\r\n" in raw else "\n"
-    lines = raw.splitlines()
+    # split("\n") e nao splitlines(): este ultimo quebra tambem em
+    # \x0b/\x0c/\u2028 dentro do valor, inventando linha nova.
+    lines = [ln[:-1] if ln.endswith("\r") else ln
+             for ln in raw.split("\n")]
+    if lines and lines[-1] == "":
+        lines.pop()  # newline final nao e linha vazia extra
+    if not raw:
+        lines = []
     if expected is not None:
         # CAS: valor atual (linhas do dominio, ultima vence como no
         # load) vs snapshot de antes do GET do renew
@@ -553,6 +572,19 @@ def _write_cookies_atomic_locked(path: str, updates: dict, removals=None,
             os.fsync(f.fileno())
         os.replace(tmp, path)
         substituido = True
+        # fsync do diretorio pos-replace: sem ele o rename pode nao
+        # sobreviver a queda de energia mesmo com o arquivo fsyncado.
+        # Best-effort: no Windows abrir/fsync de diretorio pode nao
+        # aplicar; falha aqui e silenciosa (replace ja valeu).
+        try:
+            dir_fd = os.open(os.path.dirname(os.path.abspath(path)),
+                             os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
     finally:
         if criado and not substituido:
             try:
@@ -671,9 +703,38 @@ def _ndjson_lines(leftovers: dict, stream_id: int, body: bytes) -> list[str]:
 
 
 class _Waiter:
+    # Teto da fila: o reader faz broadcast de TODOS os frames p/
+    # todos os waiters; sem teto, waiter lento/morto acumula sem
+    # limite (N waiters x N frames). Com teto, frame excedente e
+    # descartado e contado em dropped; o waiter morto sai da lista
+    # no timeout/finally de quem o registrou. Reset disconnected e
+    # terminal: se a fila estiver cheia, expulsa o mais velho p/
+    # garantir a entrega do reset (senao o dono espera o timeout).
+    QUEUE_MAX = 512
+
     def __init__(self, pred):
         self.pred = pred
-        self.queue: asyncio.Queue[Response] = asyncio.Queue()
+        self.queue: asyncio.Queue[Response] = asyncio.Queue(
+            maxsize=self.QUEUE_MAX)
+        self.dropped = 0
+
+    def offer(self, resp: Response) -> bool:
+        """Enfileira sem bloquear; False se descartado por teto."""
+        try:
+            self.queue.put_nowait(resp)
+            return True
+        except asyncio.QueueFull:
+            if resp.kind == "reset" and \
+                    resp.reset_reason == "disconnected":
+                try:
+                    self.queue.get_nowait()
+                    self.dropped += 1
+                    self.queue.put_nowait(resp)
+                    return True
+                except (asyncio.QueueEmpty, asyncio.QueueFull):
+                    pass
+            self.dropped += 1
+            return False
 
     def matches(self, resp: Response) -> bool:
         try:
@@ -738,6 +799,17 @@ class MuseClient:
         self.ws = None
         self.transport: NoiseTransport | None = None
         self._lock = asyncio.Lock()
+        # Serializa TODO _send (geracao de frames + envio): o nonce
+        # TX do Noise incrementa na cifra; dois _send concorrentes
+        # intercalando frames fora da ordem de nonce quebram o AEAD
+        # no peer e zumbificam a conexao.
+        self._send_lock = asyncio.Lock()
+        self._http_closed = False
+        # Geracoes realmente ativas por session_id (dentro do
+        # _session_lock): guarda do _cancel_chat contra cancel
+        # cruzado de request que ainda esperava o lock.
+        self._active_sessions: set[str] = set()
+        self._generation_tokens: dict[str, list] = {}
         self._waiters: list[_Waiter] = []
         self._bg_tasks: set = set()  # POSTs de resultado em background
         self._subscribed: set[str] = set()
@@ -962,18 +1034,68 @@ class MuseClient:
         self._install_cookies_from_disk_locked()
         return status, changed
 
+    @staticmethod
+    def _retry_after_s(headers) -> float | None:
+        """Retry-After em segundos (cap 30s) ou None se ausente/
+        ilegivel. Aceita delta-seconds e HTTP-date."""
+        raw = None
+        try:
+            raw = headers.get("Retry-After") or headers.get("retry-after")
+        except Exception:
+            raw = None
+        if raw is None:
+            return None
+        try:
+            return max(0.0, min(30.0, float(raw)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            from email.utils import parsedate_to_datetime
+            dt = parsedate_to_datetime(str(raw))
+            if dt is not None:
+                return max(0.0, min(30.0, dt.timestamp() - time.time()))
+        except Exception:
+            pass
+        return None
+
     def _api(self, method: str, path: str, json_body=None, retries: int = 5):
         self._ensure_http()
         last = None
         last_status = None
         for i in range(retries):
-            r = self._http.request(method, f"{self._origin}{path}",
-                                   json=json_body, timeout=20)
+            ultima = i >= retries - 1
+            try:
+                r = self._http.request(method, f"{self._origin}{path}",
+                                       json=json_body, timeout=20)
+            except requests.RequestException as e:
+                # Falha de rede e transitoria: retenta com backoff.
+                last_status = None
+                last = f"rede: {e}"
+                if not ultima:
+                    time.sleep(2 + 2 * i)
+                continue
             if r.status_code == 200 and "json" in (r.headers.get("content-type") or ""):
-                return r.json()
+                try:
+                    return r.json()
+                except ValueError:
+                    last_status = int(r.status_code)
+                    last = f"{r.status_code}: json invalido"
+                    if not ultima:
+                        time.sleep(2 + 2 * i)
+                    continue
             last_status = int(r.status_code)
             last = f"{r.status_code}: {r.text[:120]}"
-            time.sleep(2 + 2 * i)
+            # 4xx nao retenta (401/403/404 nao se resolvem esperando);
+            # excecao: 429 com Retry-After, que manda esperar e tentar
+            # de novo. 5xx retenta; Retry-After, se presente, manda no
+            # delay (cap 30s). Sem sleep apos a ultima tentativa.
+            retry_after = self._retry_after_s(r.headers)
+            if 400 <= last_status < 500 and not (
+                    last_status == 429 and retry_after is not None):
+                break
+            if not ultima:
+                time.sleep(retry_after if retry_after is not None
+                           else 2 + 2 * i)
         raise MuseError(f"API {path} falhou: {last}",
                         status=last_status, kind="api")
 
@@ -1052,10 +1174,19 @@ class MuseClient:
              "app_version": APP_VERSION, "request_id": str(uuid.uuid4())}
         return f"wss://{GATEWAY}{NOISE_PATH}?{urlencode(q)}"
 
+    def _check_closed(self) -> None:
+        # close() seta _closed ANTES de tomar _lock; connect, que
+        # segura _lock durante o handshake, recheca apos cada await
+        # p/ nao instalar ws/reader/heartbeat num client ja fechado
+        # (ressurreicao pos-close).
+        if self._closed:
+            raise MuseError("client fechado")
+
     async def connect(self, force_new_token: bool = False) -> None:
         if self._closed:
             raise MuseError("client fechado")
         async with self._lock:
+            self._check_closed()
             if self.ws is not None:
                 if _ws_alive(self.ws):
                     return
@@ -1068,40 +1199,55 @@ class MuseClient:
                     await dead.close()
                 except Exception:
                     pass
+                self._check_closed()
             if force_new_token or not self._token_valid():
                 self._token, self._notary = await asyncio.to_thread(
                     self._fresh_token, force_new_token)
                 self._token_at = time.time()
+                self._check_closed()  # close durante o fetch de token
             try:
                 ws = await websockets.connect(
                     self._ws_url(), additional_headers={"User-Agent": UA},
                     open_timeout=20, close_timeout=5)
             except Exception as e:
+                self._check_closed()  # close durante o connect: nao acorda
                 if "502" in str(e) or "101" not in str(e):
                     # VM pode estar dormindo: acorda e tenta de novo
                     await asyncio.to_thread(self._wake_vm)
+                    self._check_closed()
                     await asyncio.sleep(10)
+                    self._check_closed()
                     try:
                         ws = await websockets.connect(
                             self._ws_url(), additional_headers={"User-Agent": UA},
                             open_timeout=20, close_timeout=5)
                     except Exception as e2:
+                        self._check_closed()  # fechado manda no erro
                         # S9 do review seguranca: a excecao pode embutir a
                         # URL completa (com auth_token/notary_token na
                         # query) — sanitize antes de virar MuseError
                         raise MuseError(f"ws falhou (pos-wake): {self._ws_err_safe(e2)}")
                 else:
                     raise MuseError(f"ws falhou: {self._ws_err_safe(e)}")
+            if self._closed:  # close durante o connect: nao segue
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                raise MuseError("client fechado")
             try:
                 hs = NoiseXX()
                 hs.initialize()
                 msg1 = hs.write_message1(
                     bytes([0x0a, 0x20]) + uuid.uuid4().bytes + uuid.uuid4().bytes[:16])
                 await ws.send(msg1)
+                self._check_closed()
                 raw2 = bytes(await asyncio.wait_for(ws.recv(), timeout=20))
+                self._check_closed()
                 hs.read_message2(raw2)
                 await ws.send(hs.write_message3(b""))
-                tx, rx = hs.split()
+                self._check_closed()
+                tx, rx = hs.split()  # sem await daqui ate instalar
             except BaseException as e:
                 # muse M1 (r-obs2): cancelamento (wait_for do probe,
                 # shutdown) TAMBEM fecha o ws — except Exception deixava
@@ -1112,7 +1258,15 @@ class MuseClient:
                     pass
                 if not isinstance(e, Exception):
                     raise  # CancelledError/KeyboardInterrupt propagam
+                if self._closed:
+                    raise MuseError("client fechado")
                 raise MuseError(f"handshake falhou: {self._ws_err_safe(e)}")
+            if self._closed:  # ultima barreira antes de instalar
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                raise MuseError("client fechado")
             self.ws = ws
             self.transport = NoiseTransport(tx, rx)
             self._known_sessions.update(self._subscribed)
@@ -1128,17 +1282,37 @@ class MuseClient:
                 self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
     async def close(self) -> None:
+        # _closed ANTES do lock: connect em handshake (segurando
+        # _lock) ve o fechamento na proxima rechecagem e aborta sem
+        # instalar nada; o teardown em si roda sob _lock, serializado
+        # com connect/_disconnect. Idempotente.
         self._closed = True
-        for t in (self._reader_task, self._heartbeat_task):
-            if t:
-                t.cancel()
-        if self.ws:
-            try:
-                await self.ws.close()
-            except Exception:
-                pass
-        self.ws = None
-        self.transport = None
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = self._lock = asyncio.Lock()
+        async with lock:
+            atual = asyncio.current_task()
+            for t in (self._reader_task, self._heartbeat_task):
+                if t and t is not atual:
+                    t.cancel()
+            self._reader_task = None
+            self._heartbeat_task = None
+            if self.ws:
+                ws, self.ws, self.transport = self.ws, None, None
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            else:
+                self.transport = None
+            if not getattr(self, "_http_closed", False):
+                self._http_closed = True
+                http = getattr(self, "_http", None)
+                if http is not None:
+                    try:
+                        http.close()  # requests.Session
+                    except Exception:
+                        pass
 
     async def _disconnect(self, gen: int | None = None) -> bool:
         if gen is not None and gen != self._gen:
@@ -1203,8 +1377,10 @@ class MuseClient:
                 if resp is not None:
                     matched = 0
                     for w in list(self._waiters):
-                        if w.matches(resp):
-                            w.queue.put_nowait(resp)
+                        # offer com teto: waiter cheio descarta e
+                        # conta dropped; so entrega conta como matched
+                        # (invoke descartado cai no orphan capture).
+                        if w.matches(resp) and w.offer(resp):
                             matched += 1
                     if (matched == 0 and resp.kind == "body_chunk"
                             and b'"client.invoke"' in resp.body):
@@ -1221,7 +1397,7 @@ class MuseClient:
             # avisa todos os waiters; guarda de geracao impede matar conn nova
             gone = Response("reset", 0, reset_reason="disconnected")
             for w in list(self._waiters):
-                w.queue.put_nowait(gone)
+                w.offer(gone)  # reset expulsa o velho se fila cheia
             try:
                 await self._disconnect(gen=gen)
             except Exception:
@@ -1465,14 +1641,24 @@ class MuseClient:
         return h
 
     async def _send(self, method: str, path: str, body: bytes = b"") -> int:
-        ws, transport = self.ws, self.transport
-        if ws is None or transport is None:
-            raise MuseError("_send sem conexao")
-        stream_id, frames = transport.encrypt_http_request(
-            method, path, self._headers_for(method), body)
-        for f in frames:
-            await asyncio.wait_for(ws.send(f), timeout=30)
-        return stream_id
+        # Lock cobre da cifra (nonce TX incrementa em
+        # encrypt_http_request) ate o ultimo ws.send: ordem de nonce
+        # == ordem de envio, mesmo com heartbeat/invoke_result/chat
+        # concorrentes. Sem isso os frames intercalam fora de ordem,
+        # o AEAD falha no peer e a conexao vira zumbi. Contencao
+        # baixa: frames sao rapidos.
+        lock = getattr(self, "_send_lock", None)
+        if lock is None:  # objeto montado sem __init__ (testes)
+            lock = self._send_lock = asyncio.Lock()
+        async with lock:
+            ws, transport = self.ws, self.transport
+            if ws is None or transport is None:
+                raise MuseError("_send sem conexao")
+            stream_id, frames = transport.encrypt_http_request(
+                method, path, self._headers_for(method), body)
+            for f in frames:
+                await asyncio.wait_for(ws.send(f), timeout=30)
+            return stream_id
 
     async def request(self, method: str, path: str, body: bytes = b"",
                       timeout: float = 60.0, _retry: bool = True):
@@ -1535,11 +1721,23 @@ class MuseClient:
                             break
                 elif resp.kind == "reset":
                     if resp.reset_reason == "disconnected":
+                        if method.upper() != "GET":
+                            # Nao idempotente (POST invoke-result/
+                            # register/subscribe/cancel...): o pedido
+                            # pode ter executado antes da queda;
+                            # reenviar o mesmo body duplicaria o side
+                            # effect. Levanta e o caller decide.
+                            raise MuseError(
+                                f"request {method} {path}: conexao "
+                                "caiu apos o envio; nao reenviado "
+                                "(metodo nao idempotente)",
+                                kind="disconnected")
                         if _retry:
-                            # reader ja desconectou (gen); nao matar conn
-                            # nova. muse M3 (r7): tira o waiter VELHO da
-                            # lista antes — sem ninguem drenando, ele
-                            # prendia refs dos frames do retry inteiro
+                            # GET idempotente: reenvio seguro. Reader ja
+                            # desconectou (gen); nao matar conn nova.
+                            # muse M3 (r7): tira o waiter VELHO da lista
+                            # antes — sem ninguem drenando, ele prendia
+                            # refs dos frames do retry inteiro
                             self._unregister(w)
                             return await self.request_full(
                                 method, path, body, timeout, cap,
@@ -1616,6 +1814,82 @@ class MuseClient:
         if lock is None:
             lock = self._session_locks[session_id] = asyncio.Lock()
         return lock
+
+    # ---------- geracao ativa (guarda do _cancel_chat) ----------
+    # _generation_tokens[sid] = lista de [token, cancel_pendente] na
+    # ordem de inicio. Token nasce dentro do _session_lock (geracao
+    # de fato comecou) e sai no fim dela; se o fim pede cancel, o
+    # token fica marcado pendente ate o _cancel_chat agendado rodar
+    # (ele consome o token). _active_sessions espelha os sids com
+    # token vivo/pendente.
+
+    def _active_start(self, session_id: str):
+        token = object()
+        tokens = getattr(self, "_generation_tokens", None)
+        if tokens is None:
+            tokens = self._generation_tokens = {}
+        tokens.setdefault(session_id, []).append([token, False])
+        active = getattr(self, "_active_sessions", None)
+        if active is None:
+            active = self._active_sessions = set()
+        active.add(session_id)
+        return token
+
+    def _active_finish(self, session_id: str, token,
+                       cancel: bool) -> bool:
+        """Fecha o token da geracao. cancel=True marca pendente e
+        devolve True se o caller deve agendar _cancel_chat (False se
+        um cancel externo ja consumiu o token: nao agendar de novo,
+        senao o cancel agendado acertaria a proxima geracao)."""
+        tokens = getattr(self, "_generation_tokens", {}) or {}
+        entries = tokens.get(session_id) or []
+        for entry in entries:
+            if entry[0] is token:
+                if cancel:
+                    entry[1] = True
+                    return True
+                entries.remove(entry)
+                break
+        else:
+            return False
+        if not entries:
+            tokens.pop(session_id, None)
+            active = getattr(self, "_active_sessions", None)
+            if active is not None:
+                active.discard(session_id)
+        return False
+
+    def _active_consume_cancel(self, session_id: str) -> bool:
+        """Decide se um _cancel_chat pode enviar o POST.
+
+        Sem geracao ativa/pendente do sid neste client: False (cancel
+        cruzado de request que esperava o lock nao mata geracao
+        alheia nem manda POST a toa). Com token pendente e geracao
+        NOVA ja ativa depois dele: consome so o pendente e devolve
+        False (o cancel velho nao pode matar a geracao nova). Nos
+        demais casos consome o token e devolve True."""
+        tokens = getattr(self, "_generation_tokens", {}) or {}
+        entries = tokens.get(session_id) or []
+        active = getattr(self, "_active_sessions", None)
+        if not entries:
+            if active is not None and session_id in active:
+                active.discard(session_id)
+                return True
+            return False
+        pendente = next((i for i, e in enumerate(entries) if e[1]),
+                        None)
+        if pendente is not None:
+            nova_ativa = any(not e[1] for e in entries[pendente + 1:])
+            del entries[pendente]
+            enviar = not nova_ativa
+        else:
+            entries.pop()  # geracao ativa mais recente
+            enviar = True
+        if not entries:
+            tokens.pop(session_id, None)
+            if active is not None:
+                active.discard(session_id)
+        return enviar
 
     def _frame_session(self, stream_id: int) -> str | None:
         """Sessao dona de um stream de subscription (ou da global)."""
@@ -1784,6 +2058,9 @@ class MuseClient:
                 payload["message"] = message
             body = json.dumps(payload).encode()
             async with self._session_lock(session_id):
+                # Geracao comecou de fato (lock adquirido): registra
+                # p/ guarda do _cancel_chat.
+                gen_token = self._active_start(session_id)
                 w = self._register(lambda r: True)
                 outcome = ""
                 got_text = False
@@ -1889,6 +2166,10 @@ class MuseClient:
                                         # Fecha com o parcial (sem
                                         # _cancel_chat: outcome="done",
                                         # mesmo rationale do tail).
+                                        # GPT-2: marcador explicito de
+                                        # truncagem; sem ele o parcial
+                                        # parecia conclusao limpa.
+                                        yield {"type": "event", "event": "delta.stream_truncated", "payload": {"session_id": session_id, "reason": "connection_lost"}}
                                         outcome = "done"
                                         break
                                     reconnect = True
@@ -2095,8 +2376,15 @@ class MuseClient:
                         # consumidor saiu cedo ou timeout: cancela a geracao.
                         # reconnect NAO cancela: a task rodaria apos a
                         # reconexao e mataria o turno reenviado (retry E).
-                        asyncio.get_running_loop().create_task(
-                            self._cancel_chat(session_id))
+                        # So agenda se o token ainda e nosso (cancel
+                        # externo ja pode ter consumido).
+                        if self._active_finish(session_id, gen_token,
+                                               cancel=True):
+                            asyncio.get_running_loop().create_task(
+                                self._cancel_chat(session_id))
+                    else:
+                        self._active_finish(session_id, gen_token,
+                                            cancel=False)
             # caiu aqui: reconnect ou envio falhou
             await self._disconnect(gen=turn_gen)
             await self.connect(force_new_token=True)
@@ -2122,6 +2410,7 @@ class MuseClient:
         await self._connect_restored()
         await self.subscribe(session_id)
         async with self._session_lock(session_id):
+            gen_token = self._active_start(session_id)
             w = self._register(lambda r: True)
             outcome = ""
             got_text = False
@@ -2463,11 +2752,23 @@ class MuseClient:
             finally:
                 self._unregister(w)
                 if outcome not in ("done", "invoke"):
-                    asyncio.get_running_loop().create_task(
-                        self._cancel_chat(session_id))
+                    if self._active_finish(session_id, gen_token,
+                                           cancel=True):
+                        asyncio.get_running_loop().create_task(
+                            self._cancel_chat(session_id))
+                else:
+                    self._active_finish(session_id, gen_token,
+                                        cancel=False)
 
     async def _cancel_chat(self, session_id: str) -> None:
-        """Best-effort: cancela a geracao em andamento na VM."""
+        """Best-effort: cancela a geracao em andamento na VM.
+
+        Guarda anti cancel-cruzado: so envia o POST se houver
+        geracao realmente ativa (ou cancel pendente dela) deste
+        session_id NESTE client; request que ainda esperava o
+        _session_lock nao gera cancel contra a geracao alheia."""
+        if not self._active_consume_cancel(session_id):
+            return
         try:
             body = json.dumps({"session_id": session_id}).encode()
             await asyncio.wait_for(

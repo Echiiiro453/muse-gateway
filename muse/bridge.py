@@ -22,16 +22,28 @@ from __future__ import annotations
 import base64
 import binascii
 import io
+import ipaddress
 import json
+import os
 import re
+import socket
 import zipfile
 from urllib.parse import unquote_to_bytes, urlparse
 
-TOOLCALL_RE = re.compile(r"TOOLCALL\s*[:=]\s*(.+)", re.IGNORECASE | re.DOTALL)
+# Ancorado: TOOLCALL so vale no inicio do texto (com cerca de codigo
+# opcional) ou no inicio de uma linha. Citacao no meio de uma frase
+# (ex.: explicando o protocolo) nao vira tool call real.
+TOOLCALL_RE = re.compile(
+    r"(?:\A\s*(?:```\w*[ \t]*\r?\n)?|^[ \t]*)"
+    r"TOOLCALL\s*[:=]\s*(.+)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE)
 
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 _MAX_B64_CHARS = 14 * 1024 * 1024 + 1024
 MAX_ATTACHMENTS_PER_MESSAGE = 20
+# Teto agregado de anexos por mensagem (alem do teto por anexo e do
+# teto de contagem): 20 x 10MB decodificados nao podem coexistir.
+MAX_ATTACHMENTS_TOTAL_BYTES = 30 * 1024 * 1024
 
 _EXT_BY_MIME = {
     "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
@@ -101,6 +113,36 @@ def _safe_filename(name, fallback: str, mime: str = "") -> str:
 def _mime_for_filename(name) -> str:
     m = re.search(r"(\.[A-Za-z0-9]+)$", str(name or ""))
     return _MIME_BY_EXT.get(m.group(1).lower(), "") if m else ""
+
+
+def _attach_total_max() -> int:
+    raw = os.environ.get("MUSE_ATTACH_TOTAL_MAX")
+    if raw is None or not str(raw).strip():
+        return MAX_ATTACHMENTS_TOTAL_BYTES
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return MAX_ATTACHMENTS_TOTAL_BYTES
+    return value if value > 0 else MAX_ATTACHMENTS_TOTAL_BYTES
+
+
+def _attachment_size(item: dict) -> int:
+    data = item.get("data_base64") or ""
+    if not data:
+        return 0  # remoto: tamanho so conhecido no fetch (server capa)
+    padding = len(data) - len(data.rstrip("="))
+    return max(0, len(data) * 3 // 4 - padding)
+
+
+def _accept_attachment(attachments: list, total: int, item: dict):
+    """(aceito, novo_total): contagem e teto agregado, sem excecao."""
+    if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
+        return False, total
+    size = _attachment_size(item)
+    if total + size > _attach_total_max():
+        return False, total
+    attachments.append(item)
+    return True, total + size
 
 
 # ---------- validacao de conteudo (base64 + magic bytes) ----------
@@ -293,6 +335,47 @@ def _image_item_from_data_url(url: str, idx: int) -> tuple[dict | None, str]:
     return item, _ph("image", item["filename"], item["mime_type"])
 
 
+def _host_publico(host: str, port: int) -> bool:
+    """True so se TODOS os IPs do host forem publicos (anti-SSRF).
+
+    IP literal nao toca a rede. Hostname resolve via getaddrinfo;
+    falha de resolucao = bloqueia (nao provou ser publico). Isto e
+    defesa em profundidade no parse: quem busca a URL deve
+    revalidar no fetch (DNS pode mudar entre parse e fetch).
+    Opt-in explicito: MUSE_ALLOW_PRIVATE_MEDIA=1.
+    """
+    if (os.environ.get("MUSE_ALLOW_PRIVATE_MEDIA") or "").strip().lower() \
+            in ("1", "true", "yes", "on"):
+        return True
+    host = (host or "").strip().rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        ips = [ipaddress.ip_address(host)]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, port,
+                                       type=socket.SOCK_STREAM)
+        except Exception:
+            return False
+        ips = []
+        for info in infos:
+            try:
+                ips.append(ipaddress.ip_address(info[4][0]))
+            except Exception:
+                return False
+        if not ips:
+            return False
+    for ip in ips:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved
+                or ip.is_unspecified or not ip.is_global):
+            return False
+    return True
+
+
 def _remote_item(kind, url, filename=None, mime=""):
     if not isinstance(url, str):
         return None
@@ -307,6 +390,10 @@ def _remote_item(kind, url, filename=None, mime=""):
     if p.scheme.lower() not in ("http", "https") or not p.hostname:
         return None
     if p.username or p.password:
+        return None
+    if not _host_publico(p.hostname,
+                         p.port or (443 if p.scheme.lower() == "https"
+                                    else 80)):
         return None
     hint = _norm_mime(mime)
     if hint not in ATTACHMENT_MIMES:
@@ -577,6 +664,7 @@ def _content_parts_to_text(content, *, native: bool):
     e base64 nunca entra no prompt).
     """
     parts, attachments = [], []
+    attach_total = 0
     for c in content[:200]:
         if not isinstance(c, dict):
             continue
@@ -588,12 +676,17 @@ def _content_parts_to_text(content, *, native: bool):
             if not native:
                 parts.append("[image unavailable]")
                 continue
+            if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
+                # Cap de contagem atingido: nem decodifica o resto
+                # (texto seguinte continua sendo processado).
+                parts.append("[image unavailable: attachment limit]")
+                continue
             item, ph = _openai_image_part(c, len(attachments) + 1)
-            if item and native and len(attachments) < MAX_ATTACHMENTS_PER_MESSAGE:
-                attachments.append(item)
-                parts.append(ph)
-            elif item:
-                parts.append(f"[image unavailable: {item['filename']}]")
+            if item:
+                ok, attach_total = _accept_attachment(
+                    attachments, attach_total, item)
+                parts.append(ph if ok else
+                             f"[image unavailable: {item['filename']}]")
             else:
                 parts.append(ph)
         elif ctype in ("file", "input_file", "document"):
@@ -603,12 +696,16 @@ def _content_parts_to_text(content, *, native: bool):
                     c.get("filename") or nested.get("filename"), "arquivo")
                 parts.append(f"[file unavailable: {label}]")
                 continue
+            if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
+                parts.append("[file unavailable: attachment limit]")
+                continue
             item, ph = _openai_file_part(c, len(attachments) + 1)
-            if item and native and len(attachments) < MAX_ATTACHMENTS_PER_MESSAGE:
-                attachments.append(item)
-                parts.append(ph)
-            elif item:
-                parts.append(f"[{item['type']} unavailable: {item['filename']}]")
+            if item:
+                ok, attach_total = _accept_attachment(
+                    attachments, attach_total, item)
+                parts.append(ph if ok else
+                             f"[{item['type']} unavailable: "
+                             f"{item['filename']}]")
             else:
                 parts.append(ph)
         elif isinstance(ctype, str) and any(
@@ -689,6 +786,7 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
         content = m.get("content")
         entry = {"role": role, "text": ""}
         attachments: list[dict] = []
+        attach_total = 0
         if isinstance(content, str):
             entry["text"] = content
         elif isinstance(content, list):
@@ -703,12 +801,19 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
                 elif btype in ("image", "document") and role != "user":
                     text_parts.append(f"[{btype} unavailable]")
                 elif btype in ("image", "document"):
+                    if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
+                        text_parts.append(
+                            f"[{btype} unavailable: attachment limit]")
+                        continue
                     fn = (_anthropic_image_block if btype == "image"
                           else _anthropic_document_block)
                     item, ph = fn(b, len(attachments) + 1)
-                    if item and role == "user" and len(attachments) < MAX_ATTACHMENTS_PER_MESSAGE:
-                        attachments.append(item)
-                        text_parts.append(ph)
+                    if item and role == "user":
+                        ok, attach_total = _accept_attachment(
+                            attachments, attach_total, item)
+                        text_parts.append(ph if ok else
+                                          f"[{item['type']} unavailable: "
+                                          f"{item['filename']}]")
                     elif item:
                         text_parts.append(
                             f"[{item['type']} unavailable: {item['filename']}]")
@@ -747,7 +852,9 @@ def flatten(norm: list[dict], tools_by_id: dict | None = None,
     for e in norm:
         role = e.get("role", "user")
         text = e.get("text", "")
-        if role == "system":
+        if role in ("system", "developer"):
+            # developer (OpenAI) e instrucao de sistema, nao fala do
+            # usuario: mapeia para system em vez de descartar.
             sys_parts.append(f"[system instructions]\n{text}")
         elif role == "user":
             results = e.get("tool_results")
@@ -788,23 +895,60 @@ def flatten(norm: list[dict], tools_by_id: dict | None = None,
     sys_text = "\n\n".join(p for p in sys_parts if p.strip())
     body_clean = [p for p in body_parts if p.strip()]
     body_text = "\n\n".join(body_clean)
-    if max_chars is not None and max_chars >= 0 and len(body_text) > max_chars:
-        kept: list[str] = []
-        used = 0
-        for p in reversed(body_clean):
-            sep = 2 if kept else 0
-            if used + sep + len(p) <= max_chars:
-                kept.append(p)
-                used += sep + len(p)
-            else:
-                if not kept:
-                    kept.append(p[-max_chars:] if max_chars > 0 else "")
-                break
-        kept.reverse()
-        body_text = "\n\n".join(kept)
+    if max_chars is None or max_chars < 0:
+        if sys_text and body_text:
+            return f"{sys_text}\n\n{body_text}"
+        return sys_text or body_text
+    if max_chars == 0:
+        return ""
+    total = len(sys_text) + len(body_text) + (2 if sys_text and body_text
+                                              else 0)
+    if total <= max_chars:
+        if sys_text and body_text:
+            return f"{sys_text}\n\n{body_text}"
+        return sys_text or body_text
+    # Teto vale para o TOTAL (system + corpo), nao so para o corpo.
+    # System tem prioridade, mas reserva ate 1/4 do teto para o corpo
+    # recente: system gigante e truncado sem sumir, e o corpo nao
+    # pode sobrar so com a instrucao final.
     if sys_text and body_text:
-        return f"{sys_text}\n\n{body_text}"
-    return sys_text or body_text
+        reserve = min(len(body_text), max_chars // 4)
+        sys_budget = max(0, max_chars - 2 - reserve)
+        sys_keep = sys_text[:sys_budget]
+        body_budget = max(0, max_chars - len(sys_keep) - 2)
+    elif sys_text:
+        return sys_text[:max_chars]
+    else:
+        sys_keep = ""
+        body_budget = max_chars
+    instruction = body_clean[-1] if body_clean else ""
+    real_parts = body_clean[:-1]
+    kept: list[str] = []
+    if body_budget > 0:
+        instr_cost = len(instruction) + 2 if instruction else 0
+        real_budget = body_budget - instr_cost
+        if real_budget <= 0 and real_parts:
+            # Sem espaco para instrucao + fala: a fala recente vence.
+            kept = [real_parts[-1][-body_budget:]]
+            instruction = ""
+        else:
+            used = 0
+            for p in reversed(real_parts):
+                sep = 2 if kept else 0
+                if used + sep + len(p) <= real_budget:
+                    kept.append(p)
+                    used += sep + len(p)
+                else:
+                    if not kept and real_budget > 0:
+                        kept.append(p[-real_budget:])
+                    break
+            kept.reverse()
+            if instruction:
+                kept.append(instruction)
+    body_keep = "\n\n".join(kept)[:body_budget]
+    if sys_keep and body_keep:
+        return f"{sys_keep}\n\n{body_keep}"[:max_chars]
+    return (sys_keep or body_keep)[:max_chars]
 
 
 def _json(o) -> str:
@@ -826,7 +970,10 @@ def build_tool_map(norm: list[dict]) -> dict:
 
 # ---------- conversao de schema OpenAI/Anthropic -> device_commands ----------
 
-_TYPE_MAP = {"string": 1, "integer": 2, "number": 2, "boolean": 4,
+# Codigos device_commands: 1=string, 2=integer, 3=number (float),
+# 4=boolean, 5=object/array. number NAO pode cair em integer: o
+# modelo truncaria argumento float para inteiro.
+_TYPE_MAP = {"string": 1, "integer": 2, "number": 3, "boolean": 4,
              "object": 5, "array": 5, "null": 1, "any": 1}
 
 _ID_CLEAN = re.compile(r"[^A-Za-z0-9._:-]")
@@ -874,7 +1021,13 @@ def openai_schema_to_command(fn: dict) -> dict:
     params = fn.get("parameters") or {}
     defs = params.get("$defs") or params.get("definitions") or {}
     props = params.get("properties", {})
-    required_list = set(params.get("required", []))
+    raw_required = params.get("required", [])
+    if isinstance(raw_required, str):
+        # required "x" e um nome so, nao um conjunto de caracteres.
+        raw_required = [raw_required]
+    elif not isinstance(raw_required, (list, tuple, set)):
+        raw_required = []
+    required_list = {r for r in raw_required if isinstance(r, str)}
     required, optional = {}, {}
     arg_docs = []
     for name, spec in (props or {}).items():
@@ -903,9 +1056,22 @@ def openai_schema_to_command(fn: dict) -> dict:
 
 
 def commands_from_tools(tools_norm: list[dict]) -> dict:
-    """Tools normalizadas -> {command_id: schema} pra device_commands."""
-    return {_command_id(t["name"]): openai_schema_to_command(t)
-            for t in tools_norm}
+    """Tools normalizadas -> {command_id: schema} pra device_commands.
+
+    Colisao de _command_id (nomes distintos que normalizam igual):
+    a primeira vence e a colisao e logada, nunca sobrescrita em
+    silencio.
+    """
+    out: dict = {}
+    for t in tools_norm:
+        cid = _command_id(t["name"])
+        if cid in out:
+            print(f"[bridge] AVISO: colisao de command_id {cid!r} "
+                  f"({t['name']!r} descartada, primeira vence)",
+                  flush=True)
+            continue
+        out[cid] = openai_schema_to_command(t)
+    return out
 
 
 # ---------- deteccao de tool results no fim do historico ----------
@@ -1036,15 +1202,22 @@ def parse_tool_calls(text: str) -> list[dict] | None:
     parsed = None
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        # tenta decodificar o primeiro objeto/array valido
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        # Primeiro objeto/array valido, com teto de tentativas: sem
+        # teto, texto com milhares de chaves vira O(n^2) e JSON
+        # aninhado demais estoura RecursionError sem captura.
         dec = json.JSONDecoder()
+        attempts = 0
         for i, ch in enumerate(raw):
             if ch in "{[":
+                attempts += 1
+                if attempts > 32:
+                    break
                 try:
                     parsed, _ = dec.raw_decode(raw[i:])
                     break
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError,
+                        ValueError):
                     continue
     if parsed is None:
         return None
@@ -1058,7 +1231,7 @@ def parse_tool_calls(text: str) -> list[dict] | None:
         if isinstance(args, str):
             try:
                 args = json.loads(args)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError, ValueError):
                 args = {"_raw": args}
         out.append({"name": str(c["name"]), "arguments": args})
     return out or None

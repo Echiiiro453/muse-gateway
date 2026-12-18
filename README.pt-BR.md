@@ -304,11 +304,20 @@ schemas de funcao achatados pelo backend.
 | `MUSE_RATE_LIMIT_RPM` | `60` | Rate limit por chave API (token bucket, requests/min) nas rotas pesadas de geracao (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/images/generations`); excesso recebe `429` + `Retry-After`. `/healthz`, `/metrics` e `/live` nunca sao limitados. In-memory, reseta no restart. `0` desliga |
 | `MUSE_RATE_LIMIT_BURST` | = RPM | Capacidade do token bucket (burst maximo) por chave API |
 | `MUSE_API_KEYS` | (vazia) | Chaves API extras validas, separadas por virgula, alem da principal (`gateway-api-key.txt`); cada chave tem bucket proprio. Vazia = so a principal. `GET /metrics` tambem expoe contadores `rate_limit` e o consumo estimado de tokens `consumption` in-memory (totais, buckets por dia UTC de 7 dias, top 5 sessoes; reseta no restart) |
+| `MUSE_STATE_DIR` | raiz do repo | Diretorio dos arquivos de estado persistente (`gateway-api-key.txt`, `sessions.json`, `gateway-nodes.json`, `turns_journal.jsonl`, `responses_store.db`) |
+| `MUSE_RESPONSES_DB` | `<MUSE_STATE_DIR>/responses_store.db` | Caminho do SQLite que persiste o historico da Responses API |
+| `MUSE_TURNS_JOURNAL` | ligado | Use `0`, `off` ou `false` para desativar o append em `turns_journal.jsonl` |
+| `MUSE_DEBUG_ROUTES` | (vazia / desligada) | Use `1` para ligar `GET /debug/tasks` (expoe caminhos absolutos; desligada por padrao) |
+| `MUSE_TOOLS_LIST` | `0` | Experimental: injeta lista de tools registradas no system prompt (`1` liga; desligado por padrao) |
+| `MUSE_CHAT_TIMEOUT` | `300.0` | Timeout total em segundos para um turno de chat do Muse |
+| `MUSE_CHAT_IDLE` | `90.0` | Timeout de inatividade em segundos aguardando o proximo evento do Muse |
+| `MUSE_INVOKE_TTL` | `110` | Segundos antes de notificar invoke sem resposta como expirado (fase 1) |
+| `MUSE_INVOKE_TTL_FULL` | `360` | Segundos antes de remover o registro do invoke sem resposta (fase 2) |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
-estatisticas do pool. `GET /debug/tasks` (mesma API key) despeja as stacks
-das tasks asyncio suspensas e o estado de cada entrada do pool — use para
-diagnosticar handlers travados.
+estatisticas do pool. `GET /debug/tasks` (mesma API key, desligada por padrao;
+ligar com `MUSE_DEBUG_ROUTES=1`) despeja as stacks das tasks asyncio suspensas
+e o estado de cada entrada do pool — use para diagnosticar handlers travados.
 
 ## Presenca persistente (node pareado read-only)
 
@@ -742,7 +751,7 @@ contaminacao, um resgate de turno transparente).
   o gateway cai em fallback para uma rodada nova com historico achatado.
 - Invokes sem resposta expiram apos 360s (o daemon tem timeout proprio de
   ~125s).
-- Campos de uso de tokens (`prompt_tokens` / `input_tokens`) retornam `0`.
+- Campos de uso de tokens reportam valores estimados (`ceil(chars/4)`, marcados com `estimated: true` e margem documentada) quando o backend nao retorna uso; input real e usado quando disponivel.
 - Imagens de mensagens antigas do historico nao sao re-enviadas (a sessao
   Muse ja lembra delas; viram placeholders no prompt achatado).
 - Nome do modelo: `muse` (qualquer outro nome e aceito e mapeado).

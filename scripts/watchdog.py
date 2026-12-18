@@ -46,7 +46,11 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _ler_key() -> str:
-    f = ROOT / "gateway-api-key.txt"
+    env_key = (os.environ.get("MUSE_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    base = Path(_LOGDIR_ENV) if _LOGDIR_ENV else ROOT
+    f = base / "gateway-api-key.txt"
     return f.read_text(encoding="utf-8").strip()
 
 

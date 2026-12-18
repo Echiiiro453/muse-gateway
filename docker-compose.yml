@@ -28,8 +28,8 @@ services:
       - gateway-state:/app/state
     restart: unless-stopped
     healthcheck:
-      # Checa so o socket TCP: /healthz exige a API key.
-      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 18081), 3).close()"]
+      # Checa HTTP /healthz com a chave de MUSE_API_KEY ou do volume de estado.
+      test: ["CMD", "python", "-c", "import os, pathlib, urllib.request; p=pathlib.Path('/app/state/gateway-api-key.txt'); k=(os.environ.get('MUSE_API_KEY') or (p.read_text(encoding='utf-8') if p.is_file() else '')).strip(); req=urllib.request.Request('http://127.0.0.1:18081/healthz', headers={'Authorization': 'Bearer '+k} if k else {}); r=urllib.request.urlopen(req, timeout=3); assert r.status==200"]
       interval: 30s
       timeout: 5s
       retries: 3

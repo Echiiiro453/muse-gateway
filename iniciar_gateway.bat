@@ -17,7 +17,6 @@ set "GWPORT=18081"
 set "GWTASK=muse-gateway"
 set "GWLOG=%LOCALAPPDATA%\muse-gateway\gateway.log"
 set "KEYFILE=%~dp0gateway-api-key.txt"
-set "PY=%~dp0..\ .venv\Scripts\python.exe"
 set "PY=%~dp0..\.venv\Scripts\python.exe"
 title muse-gateway - gerenciador
 
@@ -121,10 +120,10 @@ goto MENU
 
 :INSTALLTASK
 echo.
-echo [tarefa] (re)instalando "%GWTASK": trigger logon, RestartOnFailure 3x/1min,
+echo [tarefa] (re)instalando "%GWTASK%": trigger logon, RestartOnFailure 3x/1min,
 echo          StartWhenAvailable, sem limite de execucao.
 echo          Se falhar por permissao, rode este .bat como Administrador.
-powershell -NoProfile -Command "$a = New-ScheduledTaskAction -Execute '%~dp0scripts\start_gateway.cmd'; $t = New-ScheduledTaskTrigger -AtLogOn; $s = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Register-ScheduledTask -TaskName '%GWTASK%' -Action $a -Trigger $t -Settings $s -Force | Out-Null; Write-Host '[tarefa] instalada/atualizada'"
+powershell -NoProfile -Command "$a = New-ScheduledTaskAction -Execute '%~dp0scripts\start_gateway.cmd' -WorkingDirectory '%~dp0'; $t = New-ScheduledTaskTrigger -AtLogOn; $s = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Register-ScheduledTask -TaskName '%GWTASK%' -Action $a -Trigger $t -Settings $s -Force | Out-Null; Write-Host '[tarefa] instalada/atualizada'"
 goto PAUSE_MENU
 
 :HELP

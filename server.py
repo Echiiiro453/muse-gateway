@@ -527,9 +527,11 @@ class GatewayGuard:
             # compara contra TODAS as chaves validas (principal +
             # MUSE_API_KEYS) acumulando o OR: sem early-exit, o timing
             # nao vaza qual chave (nem se alguma) bateu
+            # compara em bytes para evitar TypeError com headers latin-1 (>0x7f)
+            token_b = token.encode("utf-8", "ignore")
             matched = False
             for key in valid_keys:
-                matched |= hmac.compare_digest(token, key)
+                matched |= hmac.compare_digest(token_b, key.encode("utf-8"))
             if not token or not matched:
                 await self._deny(send, 401, "api key invalida ou ausente")
                 return
@@ -686,11 +688,6 @@ async def lifespan(_app: FastAPI):
         pool = state.get("pool")
         if pool is not None:
             await pool.close_all()
-        if _HTTP_SESSION is not None:
-            try:
-                _HTTP_SESSION.close()
-            except Exception:
-                pass
 
 
 app = FastAPI(title="muse-gateway", version="0.5.0",
@@ -1805,8 +1802,10 @@ def _tool_choice_mode(tc, protocol: str = "openai") -> str:
         if t in ("function", "custom"):
             return "required"
         if t == "allowed_tools":
-            inner = tc.get("allowed_tools")
-            mode = inner.get("mode") if isinstance(inner, dict) else None
+            mode = tc.get("mode")
+            if mode is None and isinstance(tc.get("allowed_tools"), dict):
+                # fallback para shape aninhado legado
+                mode = tc["allowed_tools"].get("mode")
             return "required" if mode == "required" else "auto"
     return "auto"
 
@@ -2272,6 +2271,21 @@ _JSON_TYPES = {
 }
 
 
+def _json_equal(a, b) -> bool:
+    """Igualdade JSON sem confusao bool/int (True != 1, False != 0)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
 def _schema_min_errors(value, schema, path: str = "$", depth: int = 0,
                        _budget: list | None = None):
     """Validacao local de schema com orcamento global de nos.
@@ -2291,10 +2305,10 @@ def _schema_min_errors(value, schema, path: str = "$", depth: int = 0,
     errs: list[str] = []
     if not isinstance(schema, dict):
         return errs
-    if "const" in schema and value != schema["const"]:
+    if "const" in schema and not _json_equal(value, schema["const"]):
         errs.append(f"{path}: const mismatch")
     enum = schema.get("enum")
-    if isinstance(enum, list) and value not in enum:
+    if isinstance(enum, list) and not any(_json_equal(value, e) for e in enum):
         errs.append(f"{path}: not in enum")
     for key in ("allOf", "anyOf", "oneOf"):
         subs = schema.get(key)
@@ -2422,13 +2436,16 @@ async def _json_rescue_turn(request, client, session_id, spec, pending,
     """
     out.update({"text": "", "calls": None, "saw_media": False,
                 "saw_commentary": False, "md_status": "",
-                "overflow": False})
+                "overflow": False, "truncated": False})
     async for kind, ev in chat_events(
             request, client, _json_rescue_prompt(spec),
             session_id=session_id, media_seen=media_seen,
             turn_id=turn_id):
         if kind == "ping":
             yield ("ping", None)
+            continue
+        if kind == "truncated":
+            out["truncated"] = True
             continue
         if ev.get("type") == "event":
             if ev.get("event") == "client.invoke":
@@ -2478,14 +2495,17 @@ async def _json_finalize(request, client, session_id, spec, pending,
     principal: unsatisfied + texto do rescate (com a midia)
     preservado. JSON nunca e fabricado.
     """
+    # truncated=None: manter o estado do chamador (texto base entregue
+    # como veio); bool quando o entregavel final e decidido aqui.
     out.update({"text": base, "calls": None, "unsatisfied": False,
-                "input_tokens_extra": 0})
+                "input_tokens_extra": 0, "truncated": None})
     if overflow:
         # Buffer estourou o teto: sem validacao nem rescate (nada
         # extraivel de 256KB+ e confiavel); entrega o texto original
         # ja truncado no teto e marca unsatisfied direto.
         _RESCUE["json_unsatisfied"] += 1
         out["unsatisfied"] = True
+        out["truncated"] = True
         print("[json] AVISO buffer JSON estourou o teto "
               f"({_JSON_BUFFER_MAX_CHARS} chars); unsatisfied sem "
               "rescate, texto truncado entregue", flush=True)
@@ -2495,6 +2515,7 @@ async def _json_finalize(request, client, session_id, spec, pending,
     extracted, err = _validate_json_text(base, spec)
     if extracted is not None:
         out["text"] = extracted
+        out["truncated"] = False  # JSON completo extraido
         if is_stream and extracted:
             yield ("text", extracted)
         return
@@ -2526,6 +2547,7 @@ async def _json_finalize(request, client, session_id, spec, pending,
         # _record_consumption, que conta so o output real: as calls.
         out["calls"] = rescue["calls"]
         out["text"] = ""
+        out["truncated"] = bool(rescue.get("truncated"))
         return
     if rescue.get("overflow"):
         _RESCUE["json_unsatisfied"] += 1
@@ -2540,6 +2562,8 @@ async def _json_finalize(request, client, session_id, spec, pending,
         _RESCUE["json_unsatisfied"] += 1
         out["unsatisfied"] = True
         out["text"] = rescue.get("text") or base
+        if rescue.get("text"):
+            out["truncated"] = bool(rescue.get("truncated"))
         print("[json] AVISO midia gerada no rescate: JSON nao "
               "entregue por cima da midia; unsatisfied com texto "
               "do rescate preservado", flush=True)
@@ -2549,6 +2573,7 @@ async def _json_finalize(request, client, session_id, spec, pending,
     extracted2, err2 = _validate_json_text(rescue.get("text") or "", spec)
     if extracted2 is not None:
         out["text"] = extracted2
+        out["truncated"] = False  # JSON completo do rescate
         if is_stream and extracted2:
             yield ("text", extracted2)
         return
@@ -3160,7 +3185,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     de continuação não tem canal de anexo: items passados junto são
     descartados (com log) — anexo só vai em turno novo.
     items: anexos multimodais (imagens) — só no turno novo.
-    Yields ("event", ev) | ("ping", None).
+    Yields ("event", ev) | ("ping", None) | ("truncated", None).
 
     Cada turno também alimenta o dashboard /live (LIVE_TURNS).
     """
@@ -3215,6 +3240,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     nxt = asyncio.ensure_future(agen.__anext__())
     completed = False
     disconnected = False
+    saw_event = False
     prev_msg_id = None  # separador entre mensagens do turno de media
     prev_had_text = False
     prev_end_nl = False  # ultimo text_append terminou em newline?
@@ -3258,6 +3284,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 completed = True
                 rec["finished"] = time.time()
                 return
+            saw_event = True
+            truncated_ev = False
             last = time.monotonic()
             if not isinstance(ev.get("payload"), dict):
                 # muse B2 (validacao): payload lixo (lista/string) virava
@@ -3363,6 +3391,11 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     last_client_out = time.monotonic()  # muse B5
             if ev.get("type") == "event":
                 name = ev.get("event")
+                if name == "delta.stream_truncated":
+                    # GPT-2: kind explicito p/ o consumidor nao ter
+                    # que parsear o evento cru; emitido apos o
+                    # pass-through generico abaixo.
+                    truncated_ev = True
                 if name in ("client.invoke", "delta.message_done",
                             "delta.tool_start", "delta.tool_done"):
                     extra = (f"text_len={rec['chars']}"
@@ -3447,6 +3480,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                               f"{len(md_res)} chars markdown", flush=True)
                         yield ("event", ev_syn)
             yield ("event", ev)
+            if truncated_ev:
+                yield ("truncated", None)
             if completed:
                 rec["finished"] = time.time()
                 return
@@ -3455,7 +3490,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
         disconnected = True
         raise
     finally:
-        if disconnected and not completed and session_id:
+        if disconnected and not completed and session_id and saw_event:
             rec["phase"] = "aborted (client gone)"
             print(f"[round] cliente desconectou — cancelando turno "
                   f"session={session_id[:8]}", flush=True)
@@ -3464,6 +3499,16 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     client._cancel_chat(session_id))
             except Exception:
                 pass
+        elif disconnected and not completed and session_id:
+            # vistoria GPT-1: desconexao SEM nenhum evento consumido —
+            # a geracao nem comecou (este request pode estar esperando
+            # o lock da sessao de outro turno em andamento). Cancelar
+            # aqui mataria o turno do OUTRO request na mesma conversa.
+            # O aclose abaixo encerra o gerador local; o guard
+            # _active_start no client ignora cancel sem geracao ativa.
+            rec["phase"] = "aborted (client gone, antes do 1o evento)"
+            print(f"[round] cliente desconectou antes do 1o evento — "
+                  f"cancel pulado session={session_id[:8]}", flush=True)
         elif not completed and not disconnected:
             # excecao propagou: marca no dashboard em vez de pendurar ao vivo
             rec["phase"] = "error"
@@ -4376,6 +4421,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     # com geracao pendente)
                     saw_media = False
                     saw_commentary = False
+                    truncated = False  # GPT-2: parcial por perda de conexao
                     # supressao do re-anuncio: o modelo repete a abertura
                     # do turno do invoke na continuacao (pre_text) e o
                     # cliente via o preambulo 2x (dogfood trunc B1)
@@ -4388,6 +4434,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             turn_id=turn_id):
                         if kind == "ping":
                             yield ("ping", None)
+                            continue
+                        if kind == "truncated":
+                            truncated = True
                             continue
                         if ev.get("type") == "event":
                             if ev.get("event") == "client.invoke":
@@ -4473,6 +4522,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                               f"bruto={len(full)})", flush=True)
                         _RESCUE["nudges"] += 1
                         best = ""
+                        best_truncated = False
                         nudge_status = "?"
                         # muse M2 (validacao): rastreio de media DENTRO do
                         # nudge — presentation entregue ou geracao pendente
@@ -4487,6 +4537,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                       flush=True)
                             nudge_status = "?"
                             nudge_full = ""
+                            nudge_truncated = False
                             async for kind, ev in chat_events(
                                     request, entry.client, TURN_NUDGE,
                                     session_id=session_id,
@@ -4494,6 +4545,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                     turn_id=turn_id):
                                 if kind == "ping":
                                     yield ("ping", None)
+                                    continue
+                                if kind == "truncated":
+                                    nudge_truncated = True
                                     continue
                                 if ev.get("type") == "event":
                                     if ev.get("event") == "client.invoke":
@@ -4539,6 +4593,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                   f"text_len={len(nudge_full)}", flush=True)
                             if len(nudge_full) > len(best):
                                 best = nudge_full
+                                best_truncated = nudge_truncated
                             if calls or n_att == 1 or \
                                     nudge_saw_media or \
                                     (nudge_saw_commentary
@@ -4586,6 +4641,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 if not json_buffer:
                                     yield ("text", emitir)
                                 full = best
+                                truncated = best_truncated
                                 nudge_entregou = True
                                 print(f"[round] nudge estendeu texto "
                                       f"streamado (+{len(emitir)} chars); "
@@ -4599,6 +4655,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 if not json_buffer:
                                     yield ("text", emitir)
                                 full = best
+                                truncated = best_truncated
                                 nudge_entregou = True
                                 print(f"[round] nudge texto ENVIADO ao "
                                       f"cliente (generator sobreviveu ao "
@@ -4635,6 +4692,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             jout.get("input_tokens_extra") or 0)
                         if jout.get("unsatisfied"):
                             result["json_unsatisfied"] = True
+                        if jout.get("truncated") is not None:
+                            truncated = bool(jout["truncated"])
                 finally:
                     # achado 7 do review: sem entrega do nudge, o texto
                     # no-stream tem que ser o que o cliente VIU (pos-filtro,
@@ -4644,6 +4703,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                                    not json_final)
                                       else full)
                     result["calls"] = calls
+                    result["truncated"] = truncated
                 return
         # invoke perdido / conn caiu: rodada nova com historico completo
         # (o bridge achata tool calls/results no prompt — sem estado perdido)
@@ -4729,6 +4789,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             # nudge (regeneracao/concorrencia com geracao pendente)
             saw_media = False
             saw_commentary = False
+            truncated = False  # GPT-2: parcial por perda de conexao
             for attempt in range(2):
                 flt = ToolCallFilter()
                 full = ""
@@ -4736,6 +4797,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 # reset POR tentativa: status interrupted do attempt 0
                 # nao pode vazar pro attempt 1 (achado 6 do review)
                 md_status = ""
+                truncated = False
                 async for kind, ev in chat_events(request, client, prompt,
                                                   session_id=session_id,
                                                   items=items,
@@ -4743,6 +4805,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                                   turn_id=turn_id):
                     if kind == "ping":
                         yield ("ping", None)
+                        continue
+                    if kind == "truncated":
+                        truncated = True
                         continue
                     if ev.get("type") == "event" and \
                             ev.get("event") == "client.invoke":
@@ -4857,6 +4922,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 print(f"[round] turno novo {'+'.join(motivos)} — nudge "
                       f"(visivel={len(streamed)} bruto={len(full)})", flush=True)
                 best = ""
+                best_truncated = False
                 nudge_status = "?"
                 # muse M2 (validacao): idem continuacao — media no nudge
                 # barra a tentativa 2 (exceto force_call: cliente EXIGIU
@@ -4874,6 +4940,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                               f"— retry 2/2", flush=True)
                     nudge_status = "?"
                     nudge_full = ""
+                    nudge_truncated = False
                     async for kind, ev in chat_events(
                             request, client, nudge_prompt,
                             session_id=session_id,
@@ -4881,6 +4948,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             turn_id=turn_id):
                         if kind == "ping":
                             yield ("ping", None)
+                            continue
+                        if kind == "truncated":
+                            nudge_truncated = True
                             continue
                         if ev.get("type") == "event":
                             if ev.get("event") == "client.invoke":
@@ -4927,6 +4997,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                           f"text_len={len(nudge_full)}", flush=True)
                     if len(nudge_full) > len(best):
                         best = nudge_full
+                        best_truncated = nudge_truncated
                     if calls or n_att == 1 or \
                             (not force_call and
                              (nudge_saw_media or
@@ -4966,7 +5037,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     if force_call and modo == "skip":
                         # texto confabulado ja streamado (unsend
                         # impossivel): o aviso chega como evento novo
-                        yield ("text", "\n\n" + REQUIRED_FAIL_WARNING)
+                        aviso = "\n\n" + REQUIRED_FAIL_WARNING
+                        yield ("text", aviso)
+                        full = (full or streamed) + aviso
                         print("[round] required SEM chamada apos nudge "
                               "2/2 — texto confabulado detectado, "
                               "aviso de simulacao emitido; "
@@ -4980,7 +5053,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             emitir += "\n\n" + REQUIRED_FAIL_WARNING
                         if not json_buffer:
                             yield ("text", emitir)
-                        full = best
+                        full = (best + "\n\n" + REQUIRED_FAIL_WARNING) if force_call else best
+                        truncated = best_truncated
                         print(f"[round] nudge estendeu texto "
                               f"streamado (+{len(emitir)} chars); "
                               f"t={time.time():.0f}", flush=True)
@@ -4990,6 +5064,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         if not json_buffer:
                             yield ("text", emitir)
                         full = emitir if force_call else best
+                        truncated = best_truncated
                         print(f"[round] nudge texto ENVIADO ao cliente; "
                               f"t={time.time():.0f}", flush=True)
             if calls and json_buffer and not calls_via_nudge and streamed:
@@ -5021,6 +5096,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     jout.get("input_tokens_extra") or 0)
                 if jout.get("unsatisfied"):
                     result["json_unsatisfied"] = True
+                if jout.get("truncated") is not None:
+                    truncated = bool(jout["truncated"])
         finally:
             # achado 10 do review: texto confabulado streamado ANTES do
             # TOOL_NUDGE produzir calls não vira conteúdo da resposta
@@ -5028,6 +5105,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             # possível depois do unsend impossível)
             result["text"] = "" if calls_via_nudge else full
             result["calls"] = calls
+            result["truncated"] = truncated
 
 
 def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
@@ -5124,14 +5202,11 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             _journal_append({"ev": "end", "id": turn_id, "ts": time.time(),
                              "ok": ok})
             _metrics_turn(turn_id, _t_start, ok, protocol, session, pck)
-            # consumo agregado (/metrics): 1x por rodada CONCLUIDA, sobre
-            # o result final de todos os protocolos (chat/messages/
-            # responses/images, stream e nao-stream). input_tokens ja
-            # inclui o extra do rescate JSON e text e o final validado,
-            # entao o rescate nao e contado em dobro. Rodada com erro/
-            # cancelamento nao entra (usage parcial desconhecido).
-            if ok and (result.get("text") or result.get("calls")
-                       or result.get("input_tokens")):
+            # consumo agregado (/metrics): 1x por rodada CONCLUIDA com
+            # entregavel (text ou calls). Rodada com erro/cancelamento
+            # ou turno vazio (502, mesmo com input_tokens estimado antes
+            # da chamada) nao soma tokens/requests.
+            if ok and (result.get("text") or result.get("calls")):
                 _record_consumption(
                     _result_input_tokens(result),
                     _output_usage_estimate(result.get("text"),
@@ -5390,7 +5465,11 @@ async def oa_chat(request: Request):
         return _oa_err(400, rf_error, "invalid_request_error")
     model = body.get("model") or "muse"
     stream = bool(body.get("stream"))
-    include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+    stream_options = body.get("stream_options")
+    if stream_options is not None and not isinstance(stream_options, dict):
+        return _oa_err(400, "stream_options invalido: esperado objeto ou null",
+                       "invalid_request_error")
+    include_usage = bool((stream_options or {}).get("include_usage"))
 
     if stream:
         gen = _oa_stream(request, body, model, include_usage)
@@ -5447,8 +5526,11 @@ async def oa_chat(request: Request):
     response = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}", "object": "chat.completion",
         "created": int(time.time()), "model": model,
+        # GPT-2: backend nao distingue truncagem; mapeamos para o
+        # valor legal mais proximo do protocolo (length) para o
+        # cliente nao confundir parcial com conclusao limpa.
         "choices": [{"index": 0, "message": message,
-                     "finish_reason": "tool_calls" if calls else "stop"}],
+                     "finish_reason": "tool_calls" if calls else ("length" if result.get("truncated") else "stop")}],
         # usage output = texto final (validado em JSON mode), nunca
         # lixo + rescate somados
         "usage": _usage_openai(result, text, calls),
@@ -5505,7 +5587,10 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
     else:
         extra = ({"metadata": {"gateway_json_unsatisfied": True}}
                  if result.get("json_unsatisfied") else None)
-        yield _sse(_oa_chunk(cid, model, {}, "stop", extra=extra))
+        # GPT-2: backend nao distingue truncagem; length e o valor
+        # legal mais proximo p/ nao parecer conclusao limpa.
+        finish = "length" if result.get("truncated") else "stop"
+        yield _sse(_oa_chunk(cid, model, {}, finish, extra=extra))
     if include_usage:
         # em JSON mode o output e o texto FINAL validado (delta unico
         # bufferizado), nao o lixo pre-rescate somado ao rescate
@@ -5876,6 +5961,17 @@ def _mark_responses_tool_choice_unsatisfied(response: dict, meta: dict,
     response["metadata"] = metadata
 
 
+def _mark_responses_truncated(response: dict, result: dict | None) -> bool:
+    # GPT-2: backend nao expoe o motivo real da truncagem;
+    # max_output_tokens e o motivo legal mais proximo do protocolo
+    # p/ o cliente nao confundir parcial com conclusao limpa.
+    if not (result and result.get("truncated")):
+        return False
+    response["status"] = "incomplete"
+    response["incomplete_details"] = {"reason": "max_output_tokens"}
+    return True
+
+
 def _apply_responses_text_format(response: dict, meta: dict,
                                  result: dict | None = None) -> None:
     """Ecoa text.format pedido e marca JSON nao satisfeito (metadata).
@@ -6069,6 +6165,7 @@ async def responses_api(request: Request):
         text, calls, meta, estimator=estimate_tokens)
     _finalize_responses_usage(response, result)
     _mark_responses_tool_choice_unsatisfied(response, meta, calls)
+    _mark_responses_truncated(response, result)
     _apply_responses_text_format(response, meta, result)
     return response
 
@@ -6126,8 +6223,13 @@ async def _resp_stream(request: Request, chat: dict, meta: dict):
                     _finalize_responses_usage(response, result)
                     _mark_responses_tool_choice_unsatisfied(
                         response, meta, calls)
+                    truncado = _mark_responses_truncated(response, result)
                     _apply_responses_text_format(response, meta, result)
-                    yield ("event: response.completed\ndata: "
+                    if truncado:
+                        payload["type"] = "response.incomplete"
+                    yield (("event: response.incomplete\ndata: "
+                            if truncado else
+                            "event: response.completed\ndata: ")
                            + json.dumps(payload, ensure_ascii=False)
                            + "\n\n")
                 else:
@@ -6216,6 +6318,8 @@ async def anthropic_messages(request: Request):
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
+    if not text and not calls:
+        return _anth_err(502, "resposta vazia do Muse")
 
     content: list = []
     if calls:
@@ -6223,10 +6327,11 @@ async def anthropic_messages(request: Request):
             content.append({"type": "tool_use",
                             "id": c.get("id") or f"toolu_{uuid.uuid4().hex[:24]}",
                             "name": c["name"], "input": c["arguments"]})
-        stop = "tool_use"
     else:
         content.append({"type": "text", "text": text or ""})
-        stop = "end_turn"
+    # GPT-2: backend nao distingue truncagem; max_tokens e o valor
+    # legal mais proximo p/ nao parecer conclusao limpa.
+    stop = "max_tokens" if result.get("truncated") else ("tool_use" if calls else "end_turn")
     return {
         "id": mid, "type": "message", "role": "assistant", "model": model,
         "content": content, "stop_reason": stop, "stop_sequence": None,
@@ -6281,11 +6386,13 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
             return
         yield _msg_start()
 
+    next_idx = 0
     if block_open:
         yield ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+        next_idx = 1
     if calls:
         for i, c in enumerate(calls):
-            idx = i + 1
+            idx = next_idx + i
             yield ev("content_block_start", {
                 "type": "content_block_start", "index": idx,
                 "content_block": {"type": "tool_use",
@@ -6300,7 +6407,9 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
         yield ev("content_block_start", {"type": "content_block_start", "index": 0,
                                          "content_block": {"type": "text", "text": ""}})
         yield ev("content_block_stop", {"type": "content_block_stop", "index": 0})
-    stop_reason = "tool_use" if calls else "end_turn"
+    # GPT-2: backend nao distingue truncagem; max_tokens e o valor
+    # legal mais proximo p/ nao parecer conclusao limpa.
+    stop_reason = "max_tokens" if result.get("truncated") else ("tool_use" if calls else "end_turn")
     yield ev("message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},

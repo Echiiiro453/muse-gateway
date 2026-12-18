@@ -240,9 +240,18 @@ async def watchdog_loop(probe, history: MetricsHistory | None,
     primeiro ok. CancelledError encerra limpo (shutdown do lifespan).
     """
     if interval is None:
-        interval = float(os.environ.get("MUSE_WATCHDOG_S", "120") or 0)
-    if interval <= 0:
-        return
+        # Env invalida/nao-finita/<=0 nao pode matar o watchdog na
+        # partida: cai no default, igual ao probe_timeout abaixo.
+        try:
+            interval = float(os.environ.get("MUSE_WATCHDOG_S", "120"))
+        except (TypeError, ValueError):
+            interval = 120.0
+        if not math.isfinite(interval) or interval <= 0:
+            interval = 120.0
+    elif not math.isfinite(interval):
+        interval = 120.0
+    elif interval <= 0:
+        return  # desligado explicito pelo chamador
     if max_fails is None:
         try:
             max_fails = max(1, int(os.environ.get("MUSE_WATCHDOG_FAILS",

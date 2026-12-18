@@ -301,10 +301,20 @@ flattened by the backend.
 | `MUSE_RATE_LIMIT_RPM` | `60` | Per-API-key token-bucket rate limit (requests/min) on heavy generation routes (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/images/generations`); excess gets `429` + `Retry-After`. `/healthz`, `/metrics`, `/live` are never limited. In-memory, resets on restart. `0` disables |
 | `MUSE_RATE_LIMIT_BURST` | = RPM | Token-bucket capacity (max burst) per API key |
 | `MUSE_API_KEYS` | (empty) | Extra valid API keys, comma-separated, besides the main key (`gateway-api-key.txt`); each key has its own rate-limit bucket. Empty = main key only. `GET /metrics` also reports `rate_limit` counters and in-memory estimated token `consumption` (totals, per-day UTC buckets for 7 days, top 5 sessions; resets on restart) |
+| `MUSE_STATE_DIR` | repo root | Directory for persistent state files (`gateway-api-key.txt`, `sessions.json`, `gateway-nodes.json`, `turns_journal.jsonl`, `responses_store.db`) |
+| `MUSE_RESPONSES_DB` | `<MUSE_STATE_DIR>/responses_store.db` | Path to the SQLite database storing Responses API conversation history |
+| `MUSE_TURNS_JOURNAL` | enabled | Set to `0`, `off`, or `false` to disable appending turns to `turns_journal.jsonl` |
+| `MUSE_DEBUG_ROUTES` | (unset / off) | Set to `1` to enable `GET /debug/tasks` (dumps absolute paths; disabled by default) |
+| `MUSE_TOOLS_LIST` | `0` | Experimental: inject registered tool list into the system prompt (`1` enables; off by default) |
+| `MUSE_CHAT_TIMEOUT` | `300.0` | Total timeout in seconds for a Muse chat turn |
+| `MUSE_CHAT_IDLE` | `90.0` | Idle stream timeout in seconds waiting for the next Muse event |
+| `MUSE_INVOKE_TTL` | `110` | Seconds before an unanswered invoke notifies the backend as expired (phase 1) |
+| `MUSE_INVOKE_TTL_FULL` | `360` | Seconds before an unanswered invoke record is purged completely (phase 2) |
 
 `GET /healthz` (requires the API key) reports VM status, Noise state and pool
-statistics. `GET /debug/tasks` (same API key) dumps suspended asyncio task
-stacks and per-entry pool state — use it to diagnose hung handlers.
+statistics. `GET /debug/tasks` (same API key, disabled by default; enable with
+`MUSE_DEBUG_ROUTES=1`) dumps suspended asyncio task stacks and per-entry pool
+state — use it to diagnose hung handlers.
 
 ## Persistent presence (read-only paired node)
 
@@ -736,7 +746,7 @@ contamination, one transparent turn rescue).
 - A reconnect in the middle of a tool turn invalidates the pending invoke in
   the daemon; the gateway falls back to a fresh round with flattened history.
 - Unanswered invokes expire after 360s (the daemon has its own ~125s timeout).
-- Token usage fields (`prompt_tokens` / `input_tokens`) return `0`.
+- Token usage fields report estimated counts (`ceil(chars/4)`, marked `estimated: true` with a documented margin) when the backend does not report usage; real input counts are used when available.
 - Images in older history messages are not re-sent (the Muse session already
   remembers them; they become placeholders in the flattened prompt).
 - Model name: `muse` (any other name is accepted and mapped).

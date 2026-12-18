@@ -15,12 +15,21 @@ import urllib.error
 from datetime import datetime, timezone
 
 BASE = "http://127.0.0.1:18081"
+# Caminho do deploy local onde o monitor e executado pela automacao.
 KEY_PATH = r"C:\Users\andrey\Documents\Projeto Padrão\muse-gateway\gateway-api-key.txt"
 LOG = os.path.join(os.environ.get("LOCALAPPDATA", "."), "Temp", "opencode",
                    "stability_monitor.log")
 
-KEY = open(KEY_PATH).read().strip()
 out = {"ts": datetime.now(timezone.utc).isoformat(), "ok": True, "checks": {}}
+try:
+    with open(KEY_PATH, encoding="utf-8") as f:
+        KEY = f.read().strip()
+    if not KEY:
+        raise ValueError("empty key file")
+except Exception as e:
+    KEY = ""
+    out["ok"] = False
+    out["checks"]["key"] = {"err": str(e)[:200]}
 
 
 def get(path):
@@ -122,6 +131,7 @@ except Exception as e:
     out["checks"]["chat_json"] = {"err": str(e)[:200]}
 
 try:
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(out, ensure_ascii=True) + "\n")
 except Exception:

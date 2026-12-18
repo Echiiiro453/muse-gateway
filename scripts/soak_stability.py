@@ -15,8 +15,9 @@ medido via /metrics, nunca forcado); (d) pos-carga healthz/metrics 10x.
 A cada 10 chats captura RSS/threads do processo do gateway (PID pelo
 listener da porta via Get-NetTCPConnection; psutil nao e requisito).
 Relatorio JSON em %LOCALAPPDATA%\\Temp\\opencode\\soak_report.json
-(override com --report). A chave e lida de gateway-api-key.txt na raiz
-do repo e nunca e impressa nem gravada no relatorio.
+(override com --report). A chave vem de MUSE_API_KEY ou, se ausente, de
+gateway-api-key.txt na raiz do repo ou em MUSE_STATE_DIR; nunca e impressa
+nem gravada no relatorio.
 """
 
 from __future__ import annotations
@@ -182,8 +183,16 @@ def sample_process(port: int, label: str) -> dict:
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=30)
-        data = json.loads(out.stdout.strip().splitlines()[-1])
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30)
+        if out.returncode != 0:
+            sample["error"] = f"returncode={out.returncode}"
+            return sample
+        lines = (out.stdout or "").strip().splitlines()
+        if not lines:
+            sample["error"] = "empty_stdout"
+            return sample
+        data = json.loads(lines[-1])
         sample.update({
             "pid": data.get("pid"), "name": data.get("name"),
             "rss_mb": round(data["rss_bytes"] / 1048576, 2),
@@ -648,9 +657,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.chats < CYCLE or args.chats % CYCLE != 0:
         print(json.dumps({"error": "--chats must be a multiple of 8"}))
         return 2
-    key_path = Path(__file__).resolve().parent.parent / "gateway-api-key.txt"
+    def _load_key() -> str:
+        env_key = (os.environ.get("MUSE_API_KEY") or "").strip()
+        if env_key:
+            return env_key
+        state_dir = (os.environ.get("MUSE_STATE_DIR") or "").strip()
+        base = Path(state_dir) if state_dir else Path(__file__).resolve().parent.parent
+        return (base / "gateway-api-key.txt").read_text(encoding="utf-8").strip()
+
     try:
-        api_key = key_path.read_text(encoding="utf-8").strip()
+        api_key = _load_key()
     except OSError:
         print(json.dumps({"error": "gateway-api-key.txt not readable"}))
         return 2

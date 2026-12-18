@@ -51,16 +51,17 @@ class RoundResult:
 
 
 def load_api_key(key_file: Path) -> str:
-    env_key = os.environ.get("MUSE_GATEWAY_KEY", "").strip()
-    if env_key:
-        return env_key
+    for var in ("MUSE_API_KEY", "MUSE_GATEWAY_API_KEY", "MUSE_GATEWAY_KEY"):
+        env_key = os.environ.get(var, "").strip()
+        if env_key:
+            return env_key
     if key_file.is_file():
         file_key = key_file.read_text(encoding="utf-8").strip()
         if file_key:
             return file_key
     raise RuntimeError(
-        "API key not found. Set MUSE_GATEWAY_KEY or provide a non-empty key file "
-        f"at {key_file}."
+        "API key not found. Set MUSE_API_KEY (or MUSE_GATEWAY_API_KEY / "
+        f"MUSE_GATEWAY_KEY) or provide a non-empty key file at {key_file}."
     )
 
 
@@ -295,7 +296,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--key-file",
         type=Path,
         default=DEFAULT_KEY_FILE,
-        help=f"Path to API key file if MUSE_GATEWAY_KEY is unset (default: {DEFAULT_KEY_FILE}).",
+        help=f"Path to API key file if MUSE_API_KEY / MUSE_GATEWAY_API_KEY / MUSE_GATEWAY_KEY is unset (default: {DEFAULT_KEY_FILE}).",
     )
     return parser.parse_args(argv)
 
