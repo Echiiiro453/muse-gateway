@@ -1777,6 +1777,58 @@ _RESCUE = {"interrupted_vistos": 0, "nudges": 0, "retry_vazio": 0,
            "nudge_calls": 0, "nudge_vazio": 0, "tc_sem_chamada": 0,
            "json_rescue": 0, "json_unsatisfied": 0}
 
+# ---------- TURN_POLICY-01: decisao centralizada de recuperacao ----------
+# Fonte: guia muse-gateway-guia-de-recuperacao-de-turnos.md (18/12).
+# Sintomas: (a) promessa repetida encerra a recuperacao em 1/2 (best
+# por tamanho + break em completed+texto); (b) promessa no FIM de
+# texto longo escapa do gatilho (250/400 chars no prefixo); (c) texto
+# curto VALIDO pos-tool ganha nudge falso-positivo; (d) parcial longa
+# interrompida vence entrega curta completa. Politica standalone em
+# muse/turn_policy.py (Attempt atomico: nunca mistura status/texto/
+# truncado de tentativas diferentes). Modos via MUSE_TURN_POLICY:
+#   on (default) - politica comanda gatilho/loop/entrega
+#   legacy       - comportamento pre-91 (_deve_nudge por tamanho)
+#   observe      - decide + loga divergencia, AGE legacy (A/B sem custo)
+from muse.turn_policy import (Attempt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
+                              decide as _tp_decide,
+                              pick_best as _tp_pick_best)
+
+
+def _turn_policy_mode() -> str:
+    raw = (os.environ.get("MUSE_TURN_POLICY") or "on").strip().lower()
+    return raw if raw in ("on", "legacy", "observe") else "on"
+
+
+_TURN_POLICY = {"decisoes": {}, "observe_diverge": 0, "incompletos": 0}
+
+
+def _tp_count(action: str) -> None:
+    _TURN_POLICY["decisoes"][action] = \
+        _TURN_POLICY["decisoes"].get(action, 0) + 1
+
+
+def _round_attempt(text: str, status: str, truncated: bool,
+                   tools_available: bool, saw_media: bool = False) -> Attempt:
+    # saw_tool_result False por construcao: o texto do TURNO nao tem
+    # execucao comprovada atras de si (resultado de ferramenta ANTES do
+    # turno e contexto, nao prova da acao prometida DEPOIS dele — guia
+    # passo 2.2). Prova vem de claims_result (nao populado em v1) ou de
+    # calls no proprio attempt.
+    return Attempt(text=text or "", status=status or "completed",
+                   truncated=bool(truncated),
+                   tools_available=bool(tools_available),
+                   saw_media=bool(saw_media))
+
+
+# Passo 6 do guia: orcamento esgotado com promessa pendente — cliente
+# so-com-texto recebe aviso explicito (mesmo padrao do
+# REQUIRED_FAIL_WARNING; pendencia tambem em result["incomplete"]).
+TURN_INCOMPLETE_NOTE = (
+    "[gateway] ATENÇÃO: a ação pendente NÃO foi executada após "
+    "2 tentativas de retomada — o texto acima expressa intenção, não "
+    "resultado de execução real. Re-execute a ação via ferramenta."
+)
+
 
 def _tool_choice_mode(tc, protocol: str = "openai") -> str:
     """Normaliza tool_choice dos 2 protocolos para 'required'|'none'|'auto'.
@@ -4284,6 +4336,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     calls = None
     result["input_tokens"] = 0
     result["saw_commentary"] = False
+    _tp_incomplete = None  # TURN_POLICY-01: pendencia p/ o orquestrador
     # muse B3: dedup de URLs de anexo por REQUEST (nao por rodada) —
     # reemissao da mesma presentation na continuacao/nudge nao duplica o
     # anexo (media_seen era local de cada chat_events)
@@ -4507,8 +4560,40 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             else:
                                 streamed += sup
                                 yield ("text", sup)
+                    # TURN_POLICY-01: gatilho via politica (casos b/c do
+                    # guia) — observe diverge sem mudar comportamento.
+                    tp_mode = _turn_policy_mode()
+                    # policy_enabled: SO o modo "on" comanda selecao/
+                    # break/entrega; observe decide e loga, AGE legacy
+                    # (achado B do review: observe nao pode gerar chamada
+                    # ou nota que o legacy nao geraria)
+                    policy_enabled = tp_mode == "on"
+                    _tp_tools_avail = (bool(body.get("tools"))
+                                       and _tool_choice_mode(
+                                           body.get("tool_choice"),
+                                           protocol) != "none")
+                    _tp_action = "deliver"
+                    _tp_legacy_trig = _deve_nudge(streamed, calls, md_status)
+                    if tp_mode != "legacy":
+                        _tp_att = _round_attempt(
+                            streamed, md_status, truncated,
+                            tools_available=_tp_tools_avail,
+                            saw_media=saw_media)
+                        _tp_action, _tp_reason = _tp_decide(_tp_att, 0)
+                        _tp_count(_tp_action)
+                        if (tp_mode == "observe"
+                                and (_tp_action == "recover")
+                                != _tp_legacy_trig):
+                            _TURN_POLICY["observe_diverge"] += 1
+                            print(f"[turn_policy] observe continuacao: "
+                                  f"politica={_tp_action}"
+                                  f"({_tp_reason}) legacy="
+                                  f"{'nudge' if _tp_legacy_trig else 'sem nudge'}",
+                                  flush=True)
+                    _tp_trigger = (_tp_action == "recover" if tp_mode == "on"
+                                   else _tp_legacy_trig)
                     if not calls and \
-                            _deve_nudge(streamed, calls, md_status) and \
+                            _tp_trigger and \
                             not _json_ok(streamed, json_spec) and \
                             not saw_media and \
                             not (saw_commentary and not md_status) and \
@@ -4526,6 +4611,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         _RESCUE["nudges"] += 1
                         best = ""
                         best_truncated = False
+                        best_att = Attempt()  # TURN_POLICY-01: attempt atomico
                         nudge_status = "?"
                         # muse M2 (validacao): rastreio de media DENTRO do
                         # nudge — presentation entregue ou geracao pendente
@@ -4594,27 +4680,93 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             print(f"[round] nudge tentativa {n_att + 1}/2 "
                                   f"status={nudge_status} "
                                   f"text_len={len(nudge_full)}", flush=True)
-                            if len(nudge_full) > len(best):
-                                best = nudge_full
-                                best_truncated = nudge_truncated
+                            _tp_new = Attempt(
+                                text=nudge_full,
+                                status=nudge_status or "completed",
+                                truncated=nudge_truncated,
+                                tool_calls=len(calls or []),
+                                tools_available=_tp_tools_avail,
+                                saw_media=nudge_saw_media)
+                            if not policy_enabled:
+                                # legacy/observe: selecao por tamanho
+                                # (byte-a-byte do comportamento pre-91)
+                                if len(nudge_full) > len(best):
+                                    best = nudge_full
+                                    best_truncated = nudge_truncated
+                            else:
+                                # TURN_POLICY-01: validade > tamanho; o
+                                # Attempt inteiro viaja (nunca mistura
+                                # status de uma tentativa com texto de
+                                # outra — caso (d) do guia).
+                                best_att = _tp_pick_best(best_att, _tp_new)
+                                best = best_att.text
+                                best_truncated = best_att.truncated
                             if calls or n_att == 1 or \
                                     nudge_saw_media or \
                                     (nudge_saw_commentary
                                      and nudge_status != "completed") or \
-                                    await _client_gone(request) or \
-                                    (nudge_status == "completed" and
-                                     best.strip()):
-                                # completed + texto nao-vazio = entregavel
-                                # aceito na 1a tentativa (residuo do muse:
-                                # resposta curta legitima pagava 2 turnos
-                                # extras); vazio/interrupted = retry 2/2.
-                                # client_gone: nunca abrir turno pra
-                                # cliente que ja desconectou (achado 6).
+                                    await _client_gone(request):
                                 break
+                            if not policy_enabled:
+                                if (nudge_status == "completed"
+                                        and best.strip()):
+                                    # completed + texto nao-vazio = entregavel
+                                    # aceito na 1a tentativa (residuo do muse:
+                                    # resposta curta legitima pagava 2 turnos
+                                    # extras); vazio/interrupted = retry 2/2.
+                                    # client_gone: nunca abrir turno pra
+                                    # cliente que ja desconectou (achado 6).
+                                    break
+                            else:
+                                # politica: para se a acao NAO e recover —
+                                # promessa pendente com texto continua pra
+                                # tentativa 2/2 (caso (a) do guia);
+                                # entrega valida encerra na 1a (caso (c)).
+                                _tp_action, _tp_reason = _tp_decide(
+                                    _tp_new, n_att + 1)
+                                _tp_count(_tp_action)
+                                if _tp_action != "recover":
+                                    break
                         if calls:
                             _RESCUE["nudge_calls"] += 1
                         if not calls and not best.strip():
                             _RESCUE["nudge_vazio"] += 1
+                            if policy_enabled:
+                                # TURN_POLICY-01 achado A1: 2 recuperacoes
+                                # VAZIAS deixavam a promessa inicial
+                                # pendente sem aviso nem metadata (o
+                                # cliente recebia exatamente o falso
+                                # sucesso que o fix elimina). Avalia o
+                                # texto efetivamente entregavel (o que
+                                # streamou; midia entregue = deliver).
+                                _tp_att0 = _round_attempt(
+                                    streamed, md_status, truncated,
+                                    tools_available=_tp_tools_avail,
+                                    saw_media=saw_media) \
+                                    if streamed.strip() else Attempt(
+                                    tools_available=_tp_tools_avail,
+                                    saw_media=saw_media)
+                                _tp_act0, _tp_rsn0 = _tp_decide(_tp_att0, 0)
+                                _tp_count(_tp_act0)
+                                if _tp_act0 == "recover" and _tp_rsn0 in (
+                                        "pending_promise", "missing_proof",
+                                        "empty_delivery"):
+                                    _tp_incomplete = {
+                                        "reason": _tp_rsn0,
+                                        "recovery_attempts": _TP_MAX,
+                                        "pending_tool_calls": 0,
+                                        "side_effect_unknown": False}
+                                    _TURN_POLICY["incompletos"] += 1
+                                    if streamed.strip() and not json_buffer:
+                                        aviso = ("\n\n"
+                                                 + TURN_INCOMPLETE_NOTE)
+                                        yield ("text", aviso)
+                                        full = (full or streamed) + aviso
+                                    print(f"[turn_policy] recuperacoes "
+                                          f"vazias com pendencia "
+                                          f"({_tp_rsn0}) — "
+                                          f"{'nota emitida' if streamed.strip() and not json_buffer else 'metadata registrada'}",
+                                          flush=True)
                         if not calls and best.strip():
                             # o texto do nudge substitui o anuncio curto: o
                             # entregavel final passa a ser o relatorio.
@@ -4634,16 +4786,72 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             # entregue, nao com `full` bruto — se o filtro
                             # suprimiu o 1o turno, o cliente nao viu nada e
                             # o nudge tem que entregar o texto inteiro
+                            _tp_final = None
+                            _tp_pending = False
+                            _tp_freason = ""
+                            if policy_enabled:
+                                # decisao final: decide(best_att, 0) da o
+                                # motivo GRANULAR (decide com orcamento
+                                # esgotado colapsa tudo em "orcamento
+                                # esgotado"). Nota de pendencia SO quando o
+                                # bloqueio e promessa/prova/vazio —
+                                # interrupted/truncated entregaram conteudo
+                                # (nota seria falso alarme; ex. midia ok
+                                # com done interrupted).
+                                _tp_final, _tp_freason = _tp_decide(
+                                    best_att, 0)
+                                _tp_pending = (
+                                    _tp_final == "recover"
+                                    and _tp_freason in (
+                                        "pending_promise", "missing_proof",
+                                        "empty_delivery"))
+                                _tp_count(_tp_final)
                             modo, emitir = _nudge_delivery(streamed, best)
                             if modo == "skip":
-                                print("[round] nudge repetiu o texto ja "
-                                      "streamado — entrega suprimida "
-                                      "(falso-positivo do gatilho por "
-                                      "tamanho)", flush=True)
+                                if _tp_pending:
+                                    # TURN_POLICY-01: promessa repetida ja
+                                    # streamada — skip silencioso parecia
+                                    # queda; nota honesta de pendencia
+                                    # (guia passo 6). Em json_buffer a nota
+                                    # NUNCA entra no texto (corromperia o
+                                    # JSON e o base do _json_finalize —
+                                    # achado H do review): metadata so.
+                                    _tp_incomplete = {
+                                        "reason": _tp_freason,
+                                        "recovery_attempts": _TP_MAX,
+                                        "pending_tool_calls": 0,
+                                        "side_effect_unknown": False}
+                                    _TURN_POLICY["incompletos"] += 1
+                                    if not json_buffer:
+                                        aviso = "\n\n" + TURN_INCOMPLETE_NOTE
+                                        yield ("text", aviso)
+                                        full = (full or streamed) + aviso
+                                    print(f"[turn_policy] orcamento esgotado "
+                                          f"com promessa pendente "
+                                          f"({_tp_freason}) — nota emitida",
+                                          flush=True)
+                                else:
+                                    print("[round] nudge repetiu o texto ja "
+                                          "streamado — entrega suprimida "
+                                          "(falso-positivo do gatilho por "
+                                          "tamanho)", flush=True)
                             elif modo == "suffix":
+                                if _tp_pending:
+                                    _tp_incomplete = {
+                                        "reason": _tp_freason,
+                                        "recovery_attempts": _TP_MAX,
+                                        "pending_tool_calls": 0,
+                                        "side_effect_unknown": False}
+                                    _TURN_POLICY["incompletos"] += 1
+                                    if not json_buffer:
+                                        emitir += ("\n\n"
+                                                   + TURN_INCOMPLETE_NOTE)
                                 if not json_buffer:
                                     yield ("text", emitir)
-                                full = best
+                                full = best + (
+                                    "\n\n" + TURN_INCOMPLETE_NOTE
+                                    if (_tp_pending and not json_buffer)
+                                    else "")
                                 truncated = best_truncated
                                 nudge_entregou = True
                                 print(f"[round] nudge estendeu texto "
@@ -4655,9 +4863,22 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 # entregavel do nudge em vez de colar
                                 # (em json_buffer nada saiu ainda: o
                                 # delta unico vem do _json_finalize)
+                                if _tp_pending:
+                                    _tp_incomplete = {
+                                        "reason": _tp_freason,
+                                        "recovery_attempts": _TP_MAX,
+                                        "pending_tool_calls": 0,
+                                        "side_effect_unknown": False}
+                                    _TURN_POLICY["incompletos"] += 1
+                                    if not json_buffer:
+                                        emitir += ("\n\n"
+                                                   + TURN_INCOMPLETE_NOTE)
                                 if not json_buffer:
                                     yield ("text", emitir)
-                                full = best
+                                full = best + (
+                                    "\n\n" + TURN_INCOMPLETE_NOTE
+                                    if (_tp_pending and not json_buffer)
+                                    else "")
                                 truncated = best_truncated
                                 nudge_entregou = True
                                 print(f"[round] nudge texto ENVIADO ao "
@@ -4707,6 +4928,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                       else full)
                     result["calls"] = calls
                     result["truncated"] = truncated
+                    if _tp_incomplete:
+                        result["incomplete"] = _tp_incomplete
                 return
         # invoke perdido / conn caiu: rodada nova com historico completo
         # (o bridge achata tool calls/results no prompt — sem estado perdido)
@@ -4906,6 +5129,29 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             # sem nudge (regeneraria o anexo / concorreria com a geracao
             # pendente). force_call (tool_choice required) MANTIDO: o
             # cliente exigiu chamada e o modelo desobedeceu — nudge certo.
+            # TURN_POLICY-01: gatilho via politica (casos b/c do guia);
+            # force_call segue rega propria (texto nunca satisfaz).
+            tp_mode = _turn_policy_mode()
+            # policy_enabled: SO o modo "on" comanda selecao/break/
+            # entrega; observe decide e loga, AGE legacy (achado B)
+            policy_enabled = tp_mode == "on"
+            _tp_tools_avail = bool(tools) and tc_mode != "none"
+            if tp_mode != "legacy" and not force_call:
+                _tp_att = _round_attempt(
+                    streamed, md_status, truncated,
+                    tools_available=_tp_tools_avail,
+                    saw_media=saw_media)
+                _tp_action, _tp_reason = _tp_decide(_tp_att, 0)
+                _tp_count(_tp_action)
+                if (tp_mode == "observe"
+                        and (_tp_action == "recover") != motivo_nudge):
+                    _TURN_POLICY["observe_diverge"] += 1
+                    print(f"[turn_policy] observe turno novo: politica="
+                          f"{_tp_action}({_tp_reason}) legacy="
+                          f"{'nudge' if motivo_nudge else 'sem nudge'}",
+                          flush=True)
+                if tp_mode == "on":
+                    motivo_nudge = _tp_action == "recover"
             if tools and not calls and tc_mode != "none" and \
                     ((motivo_nudge and not _json_ok(streamed, json_spec)
                       and not saw_media
@@ -4927,6 +5173,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                       f"(visivel={len(streamed)} bruto={len(full)})", flush=True)
                 best = ""
                 best_truncated = False
+                best_att = Attempt()  # TURN_POLICY-01: attempt atomico
                 nudge_status = "?"
                 # muse M2 (validacao): idem continuacao — media no nudge
                 # barra a tentativa 2 (exceto force_call: cliente EXIGIU
@@ -4999,29 +5246,85 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     print(f"[round] nudge tentativa {n_att + 1}/2 "
                           f"status={nudge_status} "
                           f"text_len={len(nudge_full)}", flush=True)
-                    if len(nudge_full) > len(best):
-                        best = nudge_full
-                        best_truncated = nudge_truncated
+                    _tp_new = Attempt(
+                        text=nudge_full, status=nudge_status or "completed",
+                        truncated=nudge_truncated,
+                        tool_calls=len(calls or []),
+                        tools_available=_tp_tools_avail,
+                        saw_media=nudge_saw_media)
+                    if (not policy_enabled) or force_call:
+                        # legacy/observe (e force_call, regra propria):
+                        # selecao por tamanho, byte-a-byte pre-91
+                        if len(nudge_full) > len(best):
+                            best = nudge_full
+                            best_truncated = nudge_truncated
+                    else:
+                        # TURN_POLICY-01: validade > tamanho, Attempt
+                        # atomico (caso (d) do guia).
+                        best_att = _tp_pick_best(best_att, _tp_new)
+                        best = best_att.text
+                        best_truncated = best_att.truncated
                     if calls or n_att == 1 or \
                             (not force_call and
                              (nudge_saw_media or
                               (nudge_saw_commentary
                                and nudge_status != "completed"))) or \
-                            await _client_gone(request) or \
-                            (not force_call and
-                             nudge_status == "completed" and
-                             best.strip()):
+                            await _client_gone(request):
                         # force_call: texto sozinho NAO e sucesso — a
                         # unica saida aceita e a chamada (achado 3 do
                         # review: retry 2/2 abortava na 1a tentativa
                         # quando a confabulacao tinha >= 50 chars)
                         break
+                    if (not policy_enabled) or force_call:
+                        if (not force_call and
+                                nudge_status == "completed" and
+                                best.strip()):
+                            break
+                    else:
+                        # politica: promessa pendente com texto continua
+                        # pra tentativa 2/2 (caso (a)); entrega valida
+                        # encerra na 1a (caso (c)).
+                        _tp_action, _tp_reason = _tp_decide(_tp_new,
+                                                            n_att + 1)
+                        _tp_count(_tp_action)
+                        if _tp_action != "recover":
+                            break
                 if calls:
                     # 1 nudge = 1 desfecho no contador (P1-1 do review:
                     # por-invoke quebrava a invariante nudge_calls <= nudges)
                     _RESCUE["nudge_calls"] += 1
                 if not calls and not best.strip():
                     _RESCUE["nudge_vazio"] += 1
+                    if policy_enabled:
+                        # TURN_POLICY-01 achado A1: 2 recuperacoes VAZIAS
+                        # deixavam a promessa inicial pendente sem aviso
+                        # nem metadata (ver comentario da continuacao).
+                        _tp_att0 = _round_attempt(
+                            streamed, md_status, truncated,
+                            tools_available=_tp_tools_avail,
+                            saw_media=saw_media) \
+                            if streamed.strip() else Attempt(
+                            tools_available=_tp_tools_avail,
+                            saw_media=saw_media)
+                        _tp_act0, _tp_rsn0 = _tp_decide(_tp_att0, 0)
+                        _tp_count(_tp_act0)
+                        if _tp_act0 == "recover" and _tp_rsn0 in (
+                                "pending_promise", "missing_proof",
+                                "empty_delivery"):
+                            _tp_incomplete = {
+                                "reason": _tp_rsn0,
+                                "recovery_attempts": _TP_MAX,
+                                "pending_tool_calls": 0,
+                                "side_effect_unknown": False}
+                            _TURN_POLICY["incompletos"] += 1
+                            if streamed.strip() and not json_buffer:
+                                aviso = "\n\n" + TURN_INCOMPLETE_NOTE
+                                yield ("text", aviso)
+                                full = (full or streamed) + aviso
+                            print(f"[turn_policy] recuperacoes vazias com "
+                                  f"pendencia ({_tp_rsn0}) — "
+                                  f"{'nota emitida' if streamed.strip() and not json_buffer else 'metadata registrada'}",
+                                  flush=True)
                 if not calls and best.strip():
                     # SEM ToolCallFilter no entregavel do nudge: feed() do
                     # texto inteiro em modo hold pode suprimir tudo se
@@ -5037,6 +5340,20 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         # chamada e o texto sai com marcador explicito
                         # (REQUIRED_FAIL_WARNING) em qualquer modo
                         _RESCUE["tc_sem_chamada"] += 1
+                    _tp_final = None
+                    _tp_pending = False
+                    _tp_freason = ""
+                    if policy_enabled and not force_call:
+                        # decisao final granular — nota SO para
+                        # promessa/prova/vazio (ver comentario da
+                        # continuacao)
+                        _tp_final, _tp_freason = _tp_decide(best_att, 0)
+                        _tp_pending = (
+                            _tp_final == "recover"
+                            and _tp_freason in (
+                                "pending_promise", "missing_proof",
+                                "empty_delivery"))
+                        _tp_count(_tp_final)
                     modo, emitir = _nudge_delivery(streamed, best)
                     if force_call and modo == "skip":
                         # texto confabulado ja streamado (unsend
@@ -5049,15 +5366,48 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                               "aviso de simulacao emitido; "
                               f"t={time.time():.0f}", flush=True)
                     elif modo == "skip":
-                        print("[round] nudge repetiu o texto ja "
-                              "streamado — entrega suprimida "
-                              "(falso-positivo do gatilho)", flush=True)
+                        if _tp_pending:
+                            # TURN_POLICY-01: promessa repetida ja
+                            # streamada — nota honesta em vez de skip
+                            # silencioso (guia passo 6). Em json_buffer:
+                            # metadata so (achado H do review — nota no
+                            # stream corromperia o JSON e o base do
+                            # _json_finalize).
+                            _tp_incomplete = {
+                                "reason": _tp_freason,
+                                "recovery_attempts": _TP_MAX,
+                                "pending_tool_calls": 0,
+                                "side_effect_unknown": False}
+                            _TURN_POLICY["incompletos"] += 1
+                            if not json_buffer:
+                                aviso = "\n\n" + TURN_INCOMPLETE_NOTE
+                                yield ("text", aviso)
+                                full = (full or streamed) + aviso
+                            print(f"[turn_policy] orcamento esgotado com "
+                                  f"promessa pendente ({_tp_freason}) "
+                                  f"— nota emitida", flush=True)
+                        else:
+                            print("[round] nudge repetiu o texto ja "
+                                  "streamado — entrega suprimida "
+                                  "(falso-positivo do gatilho)", flush=True)
                     elif modo == "suffix":
                         if force_call:
                             emitir += "\n\n" + REQUIRED_FAIL_WARNING
+                        if _tp_pending:
+                            _tp_incomplete = {
+                                "reason": _tp_freason,
+                                "recovery_attempts": _TP_MAX,
+                                "pending_tool_calls": 0,
+                                "side_effect_unknown": False}
+                            _TURN_POLICY["incompletos"] += 1
+                            if not json_buffer:
+                                emitir += ("\n\n" + TURN_INCOMPLETE_NOTE)
                         if not json_buffer:
                             yield ("text", emitir)
-                        full = (best + "\n\n" + REQUIRED_FAIL_WARNING) if force_call else best
+                        full = (best + "\n\n" + REQUIRED_FAIL_WARNING) if force_call else (
+                            best + ("\n\n" + TURN_INCOMPLETE_NOTE
+                                    if (_tp_pending and not json_buffer)
+                                    else ""))
                         truncated = best_truncated
                         print(f"[round] nudge estendeu texto "
                               f"streamado (+{len(emitir)} chars); "
@@ -5065,9 +5415,21 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     else:
                         if force_call:
                             emitir += "\n\n" + REQUIRED_FAIL_WARNING
+                        if _tp_pending:
+                            _tp_incomplete = {
+                                "reason": _tp_freason,
+                                "recovery_attempts": _TP_MAX,
+                                "pending_tool_calls": 0,
+                                "side_effect_unknown": False}
+                            _TURN_POLICY["incompletos"] += 1
+                            if not json_buffer:
+                                emitir += ("\n\n" + TURN_INCOMPLETE_NOTE)
                         if not json_buffer:
                             yield ("text", emitir)
-                        full = emitir if force_call else best
+                        full = emitir if force_call else (
+                            best + ("\n\n" + TURN_INCOMPLETE_NOTE
+                                    if (_tp_pending and not json_buffer)
+                                    else ""))
                         truncated = best_truncated
                         print(f"[round] nudge texto ENVIADO ao cliente; "
                               f"t={time.time():.0f}", flush=True)
@@ -5110,6 +5472,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             result["text"] = "" if calls_via_nudge else full
             result["calls"] = calls
             result["truncated"] = truncated
+            if _tp_incomplete:
+                result["incomplete"] = _tp_incomplete
 
 
 def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
@@ -6520,6 +6884,7 @@ async def healthz():
             return {"ok": status == 200, "vm_id": client._vm_id,
                     "noise": client.ws is not None, "version": MUSE_GATEWAY_VERSION,
                     "pool": pool.stats(), "rescue": dict(_RESCUE),
+                    "turn_policy": dict(_TURN_POLICY),
                     "keepalive": _keepalive_info(client),
                     "media": dict(_MEDIA_STATS),
                     "protocol": _metrics.protocol_summary(),
@@ -6531,6 +6896,7 @@ async def healthz():
     except Exception as e:
         return {"ok": False, "error": str(e), "version": "0.5.0",
                 "pool": pool.stats(), "rescue": dict(_RESCUE),
+                "turn_policy": dict(_TURN_POLICY),
                 "keepalive": _keepalive_info(),
                 "media": dict(_MEDIA_STATS),
                 "protocol": _metrics.protocol_summary(),

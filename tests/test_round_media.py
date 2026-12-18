@@ -186,9 +186,11 @@ def test_round_commentary_com_invoke_sem_nudge(round_env, monkeypatch):
 
 
 def test_round_nudge_normal_dispara_sem_media(round_env, monkeypatch):
-    # controle: resposta curta SEM media -> nudge roda normal
+    # controle: promessa SEM media -> politica (MUSE_TURN_POLICY=on,
+    # padrao) aciona o nudge; resposta curta valida sem promessa hoje
+    # entrega direto (caso (c) do guia) e NAO resgata
     c = _install(monkeypatch, FakeClient(script=[
-        [_ta("oi"), _done("completed")],
+        [_ta("Vou verificar o clima agora."), _done("completed")],
         [_ta("relatorio completo do nudge com conteudo suficiente."),
          _done("completed")],
     ]))
@@ -198,11 +200,11 @@ def test_round_nudge_normal_dispara_sem_media(round_env, monkeypatch):
 
 
 def test_round_nudge_media_barram_tentativa2(round_env, monkeypatch):
-    # muse M2 (validacao): nudge dispara (turno curto sem media); na
+    # muse M2 (validacao): nudge dispara (promessa sem media); na
     # tentativa 1 o nudge gera o anexo mas o done vem interrupted —
     # presentation entregue BARRA a tentativa 2 (regerar = duplicar)
     c = _install(monkeypatch, FakeClient(script=[
-        [_ta("oi"), _done("completed")],
+        [_ta("Vou gerar o grafico agora."), _done("completed")],
         [_pres(), _done("interrupted")],
     ]))
     out, result = asyncio.run(_drive(FakeReq(), _body()))

@@ -546,3 +546,65 @@ hold MUSE_COMMENTARY_HOLD_S default 2.5s):
 - 3 testes de test_pool_prewarm.py atualizados ao contrato novo (eles
   esperavam a narracao live - justamente o vazamento).
 - tests/test_commentary.py: 14 regressoes (unitarios do gate + chat()).
+
+### TURN_POLICY-01 (2026-12-18) - recuperacao de turnos por validade
+
+Fonte: guia externo "muse-gateway-guia-de-recuperacao-de-turnos.md"
+(secao 5 com politica de decisao testada). GPT confirmou C1-C7 no HEAD
+906769a; os 4 casos (a)-(d) falhavam em teste de fluxo real.
+
+Sintomas (encerramento prematuro):
+(a) promessa repetida ("vou rodar os testes") encerrava a recuperacao
+    na 1a tentativa - break em `completed and best.strip()` nos 2
+    fluxos (continuacao :4605-4613, turno novo :5002-5018);
+(b) promessa no FIM de texto longo (548 chars) escapava do gatilho
+    `_deve_nudge` (250/400 chars + _PREAMBLE_RE em full[:120]);
+(c) entrega curta VALIDA pos-tool pagava 2 nudges (falso-positivo);
+(d) `best` por tamanho: parcial longa interrompida (494 chars)
+    vencia entrega curta completa; risco de misturar status de uma
+    tentativa com texto de outra.
+
+Fix em 3 camadas:
+- muse/turn_policy.py (NOVO, standalone stdlib): Attempt frozen
+  dataclass (campos atomicos), decide() ordem fixa cancel ->
+  verify_state -> forward -> wait -> blocked -> incomplete ->
+  deliver -> recover (orcamento 2), pick_best() validade > tamanho,
+  detect_promise() na ultima frase fora de fences/quotes (exclui
+  pergunta, resultado, verbos cotidianos). claims_result opcional
+  (falta_prova do guia).
+- server.py: gatilho dos 2 fluxos via decide(); best via pick_best
+  atomico; promessa com texto segue pra tentativa 2/2 (a); entrega
+  curta valida encerra na 1a (c); orcamento esgotado com promessa
+  pendente emite TURN_INCOMPLETE_NOTE (nota honesta, padrao
+  REQUIRED_FAIL_WARNING) + result["incomplete"]={reason,
+  recovery_attempts, pending_tool_calls, side_effect_unknown} -
+  finish_reason das 3 APIs inalterado (nada de length/max_tokens
+  inventado); nota NAO sai para interrupted/truncated (decide(best,0)
+  da motivo granular; midia entregue com done interrupted nao e
+  pendencia). force_call mantem caminho proprio (texto nunca
+  satisfaz; REQUIRED_FAIL_WARNING intacto).
+- Flag MUSE_TURN_POLICY=on|legacy|observe (default on; observe
+  decide/loga divergencia e AGE legacy; legacy = comportamento
+  pre-91). /healthz: "turn_policy" {decisoes, observe_diverge,
+  incompletos}.
+
+Testes: test_turn_policy.py (NOVO, 6 - 15 casos do guia,
+pick_best, detect_promise, imutabilidade, fronteira de orcamento);
+test_turn_policy_repro.py (NOVO, 16 - 15 casos + fluxos (a)-(d)
+reais + contratos tool_choice=none/midia/JSON + regressoes da
+revisao); test_round_media.py (2 atualizados: gatilho agora e
+promessa, nao comprimento); test_vistoria_server.py (assert de
+linha literal). Suite: 892+3 (3.12) / 815+80 (3.11).
+
+Revisao adversarial (GPT-6.3, itens A-J, read-only): 4 bloqueantes
+reproduzidos e corrigidos com regressao comportamental - B observe
+agia politica (deve agir legacy byte-a-byte; so "on" comanda), A1
+recuperacoes vazias sem nota/metadata, D midia pronta perdia
+pick_best pra promessa (saw_media = validade 3), H nota vazava no
+JSON em stream (nunca entra em json_buffer). Melhorias F no
+detect_promise: passado/extensao de arquivo/subordinacao/fence
+aberto.
+
+Pendente: janela de observacao (baseline de metricas mesmas tarefas
+antes/depois, guia secao 7) antes de v0.7.1; nota one-tap dormindo
+(re-export de cookies com __Host-hatch_one_tap ativa).

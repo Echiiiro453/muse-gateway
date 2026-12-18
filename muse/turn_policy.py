@@ -1,0 +1,254 @@
+"""Standalone turn recovery decision policy for muse-gateway.
+
+This module has no dependency on server.py or other muse modules.
+It evaluates a single Attempt at a time and keeps all fields together
+so recovery logic never mixes status from one attempt with text from another.
+"""
+
+from dataclasses import dataclass
+import re
+from typing import Optional
+
+
+MAX_RECOVERY_ATTEMPTS = 2
+
+_VALID_RUN_STATUSES = frozenset({"completed", "interrupted"})
+_CANCELLED_STATUSES = frozenset({"cancelled", "canceled"})
+
+# Remove fenced code blocks, inline code, and quoted spans before scanning.
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`]*`")
+_DOUBLE_QUOTED_RE = re.compile(r'"[^"]*"|\u201c[^\u201d]*\u201d')
+# Match single-quoted spans without eating apostrophes inside contractions like I'll.
+_SINGLE_QUOTED_RE = re.compile(r"(?<!\w)'[^']+'(?!\w)|\u2018[^\u2019]+\u2019")
+
+# Sentence boundary: punctuation followed by whitespace and a capital
+# letter/digit/quote (lowercase continuations like file extensions
+# parser.py do NOT split), or a hard newline. Conservative on purpose.
+_SENT_BOUNDARY_RE = re.compile(
+    r'(?<=[.!?])\s+(?=["\'`\[(]|\d|[A-Z\u00c0-\u00d6\u00d8-\u00de])'
+    r"|\n+"
+)
+
+# Past-tense forms of the promise verbs: a completed check is evidence,
+# not an announcement ("Conferi o arquivo." is a result, not a promise).
+_PAST_TENSE_RE = re.compile(
+    r"^\s*(?:"
+    r"conferi|conferimos|verifiquei|verificamos|checamos|checou|"
+    r"testei|testamos|rodei|rodamos|executei|executamos|"
+    r"apliquei|aplicamos|terminei|finalizei|corrigi|corrigimos|"
+    r"revi|enviei|enviamos|criei|criamos|atualizei|atualizamos|"
+    r"li|leu|fiz|fizemos"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Vocabulary inspired by _PREAMBLE_RE in server.py, applied to the LAST sentence.
+_PROMISE_START_RE = re.compile(
+    r"^\s*(?:"
+    r"vou\s+|vamos\s+|lendo\s+|lerei\s+|"
+    r"verific|confer|checand|checar|"
+    r"let\s+me\s+|i['\u2019]ll\s+|i\s+will\s+|reading\s+|"
+    r"primeiro(?:[,.:]|\s+)|first[,.:]?\s+|"
+    r"iniciando\s+|come[c\u00e7]|agora\s+vou\s+|agora\s+vamos\s+|"
+    r"deixa\s+(?:eu\s+)?(?:vou|ver|ler|confer)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Sentences that describe a completed outcome rather than a pending action.
+_RESULT_RE = re.compile(
+    r"\b(?:"
+    r"passaram|pronto|conclu[i\u00ed]do|finalizado|corrigido|"
+    r"aplicado\s+com\s+sucesso|erros?\s*:?\s*0"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Everyday verbs excluded so casual phrases like "Vou viajar" do not match as tool promises.
+_EVERYDAY_EXCLUSION_RE = re.compile(
+    r"^\s*(?:agora\s+)?(?:vou|vamos|i['\u2019]ll|i\s+will)\s+"
+    r"(?:viajar|dormir|almo[c\u00e7]ar|jantar|sair|chegar|morar)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """Snapshot of a single model attempt evaluated as an atomic unit.
+
+    Note on claims_result (maps to falta_prova in the recovery guide):
+    optional boolean defaulting to False so callers using the base contract
+    are unaffected. When claims_result is True and saw_tool_result is False,
+    decide() requests recovery instead of delivering an unverified claim.
+    """
+
+    text: str = ""
+    status: str = "completed"        # completed|interrupted|failed|cancelled|canceled
+    truncated: bool = False
+    tool_calls: int = 0              # valid new tool calls in this attempt
+    saw_tool_result: bool = False    # confirmed tool result present in round
+    saw_media: bool = False
+    in_progress: bool = False        # tool call forwarded waiting / media generating
+    writing_uncertain: bool = False
+    blocked: bool = False
+    client_gone: bool = False
+    json_mode: bool = False
+    tools_available: bool = False    # request had tools and tool_choice != none
+    claims_result: bool = False      # optional: text claims a result without proof
+
+
+def _strip_non_prose(text: str) -> str:
+    """Remove code fences, inline code, and quoted spans before analysis."""
+    # Unclosed fence: everything after the last ``` is code, not prose
+    # (a promise inside an unterminated block must not fire).
+    if text.count("```") % 2 == 1:
+        text = text[:text.rfind("```")]
+    cleaned = _FENCED_CODE_RE.sub(" ", text)
+    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    cleaned = _DOUBLE_QUOTED_RE.sub(" ", cleaned)
+    cleaned = _SINGLE_QUOTED_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def _last_sentence_with_punct(cleaned: str) -> tuple[str, str]:
+    """Return (sentence_text, trailing_punctuation) for the last non-empty sentence."""
+    parts = _SENT_BOUNDARY_RE.split(cleaned)
+    for candidate in reversed(parts):
+        candidate = candidate.strip()
+        if candidate:
+            punct = candidate[-1] if candidate[-1] in ".!?" else ""
+            return candidate, punct
+    return "", ""
+
+
+def detect_promise(text: str) -> bool:
+    """Return True if the last relevant sentence announces a pending action.
+
+    Conservative decision: inspects ONLY the last non-empty sentence after
+    stripping code fences, inline code, and quoted spans. Interrogatives,
+    result claims, and everyday-life verbs are excluded.
+    """
+    if not text or not text.strip():
+        return False
+    cleaned = _strip_non_prose(text)
+    last, punct = _last_sentence_with_punct(cleaned)
+    if not last:
+        return False
+    if "?" in punct or last.endswith("?"):
+        return False
+    if _PAST_TENSE_RE.match(last):
+        # completed check is evidence of the result, not an announcement
+        return False
+    if _EVERYDAY_EXCLUSION_RE.search(last):
+        return False
+    if _PROMISE_START_RE.search(last):
+        # promise-start wins over embedded result words: "Vou verificar
+        # se os testes passaram." announces a pending verification
+        tail = last.rsplit(":", 1)[-1].strip()
+        if ":" in last and _RESULT_RE.search(tail):
+            # "Vou te explicar o resultado: os 12 testes passaram."
+            # - the pending part after the colon is a completed outcome
+            return False
+        return True
+    # result claims and neutral sentences are not promises
+    return False
+
+
+def _is_pending_promise(a: Attempt) -> bool:
+    return (
+        a.tools_available
+        and detect_promise(a.text)
+        and not a.saw_tool_result
+        and not a.in_progress
+    )
+
+
+def _is_missing_proof(a: Attempt) -> bool:
+    return a.claims_result and not a.saw_tool_result
+
+
+def _has_delivery_content(a: Attempt) -> bool:
+    return bool(a.text.strip()) or a.saw_media
+
+
+def decide(a: Attempt, attempts_used: int) -> tuple[str, str]:
+    """Decide the next action for an attempt in fixed priority order.
+
+    Returns (action, reason) where action is one of:
+    cancel, verify_state, forward, wait, blocked, incomplete, deliver, recover.
+
+    Trade-off note: when tools_available is True, a sentence that matches
+    detect_promise without saw_tool_result triggers recover (accepted residual
+    if a user asks a non-tool question while tools are enabled).
+    """
+    if a.client_gone or a.status in _CANCELLED_STATUSES:
+        return ("cancel", "client_gone_or_cancelled")
+    if a.writing_uncertain:
+        return ("verify_state", "writing_uncertain")
+    if a.tool_calls > 0:
+        return ("forward", "tool_calls")
+    if a.in_progress:
+        return ("wait", "in_progress")
+    if a.blocked:
+        return ("blocked", "blocked")
+    if a.truncated or a.status not in _VALID_RUN_STATUSES:
+        return ("incomplete", "truncated_or_failed")
+
+    has_content = _has_delivery_content(a)
+    pending_promise = _is_pending_promise(a)
+    missing_proof = _is_missing_proof(a)
+
+    if a.status == "completed" and has_content and not pending_promise and not missing_proof:
+        return ("deliver", "valid_delivery")
+
+    if attempts_used < MAX_RECOVERY_ATTEMPTS:
+        if pending_promise:
+            return ("recover", "pending_promise")
+        if missing_proof:
+            return ("recover", "missing_proof")
+        if a.status == "interrupted":
+            return ("recover", "interrupted")
+        return ("recover", "empty_delivery")
+
+    return ("incomplete", "orcamento esgotado")
+
+
+def _validity_score(a: Attempt) -> int:
+    """Rank attempt validity from 3 (best) to 0 (empty).
+
+    3: complete valid deliverable (deliver-able) or ready media
+    2: complete with pending promise or missing proof
+    1: truncated, interrupted, or non-completed with content
+    0: empty
+    """
+    has_content = _has_delivery_content(a)
+    if not has_content:
+        return 0
+    if a.saw_media:
+        # ready media is a real deliverable (guide: deliver without
+        # rescue) even with done interrupted - it must not lose to a
+        # competing promise attempt (regression D of the review)
+        return 3
+    if a.truncated or a.status != "completed":
+        return 1
+    if _is_pending_promise(a) or _is_missing_proof(a):
+        return 2
+    return 3
+
+
+def pick_best(cur: Optional[Attempt], new: Attempt) -> Attempt:
+    """Select the better Attempt by validity score, then text length.
+
+    Always returns a whole Attempt instance without mixing fields.
+    On equal validity score, replaces cur only if len(new.text) > len(cur.text).
+    """
+    if cur is None:
+        return new
+    cur_score = _validity_score(cur)
+    new_score = _validity_score(new)
+    if new_score > cur_score:
+        return new
+    if new_score == cur_score and len(new.text) > len(cur.text):
+        return new
+    return cur

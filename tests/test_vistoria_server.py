@@ -222,7 +222,10 @@ def test_m8_anthropic_messages_nao_stream_vazio_retorna_502(monkeypatch):
 def test_menor10_required_fail_warning_anexado_no_full_skip_e_suffix():
     src = inspect.getsource(server._run_chat_round_impl)
     assert 'full = (full or streamed) + aviso' in src
-    assert r'full = (best + "\n\n" + REQUIRED_FAIL_WARNING) if force_call else best' in src
+    assert (r'full = (best + "\n\n" + REQUIRED_FAIL_WARNING) if force_call else ('
+            in src)
+    # TURN_POLICY-01: nota de pendencia anexada nos mesmos pontos
+    assert 'TURN_INCOMPLETE_NOTE' in src
 
 
 # ---------- MENOR 11 ----------
