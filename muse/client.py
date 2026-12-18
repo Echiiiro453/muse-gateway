@@ -21,6 +21,7 @@ import requests
 import websockets
 
 from . import metrics
+from .turn_policy import detect_promise
 
 from .noise import NoiseXX
 from .transport import NoiseTransport, Response
@@ -143,6 +144,11 @@ class _CommentaryGate:
     def pending(self) -> bool:
         return bool(self.comm_buf or self.comm_stash)
 
+    def _await_action_edge(self) -> bool:
+        # A timeout is not evidence that an announced action is a delivery.
+        # Keep promises until invoke/commentary/done resolves the segment.
+        return detect_promise("".join(self.comm_buf))
+
     def offer(self, ev: dict, text: str) -> list[dict]:
         self.comm_got = True
         if not self.enabled or self.comm_flushed:
@@ -151,7 +157,8 @@ class _CommentaryGate:
         if not self.comm_buf:
             self.comm_since = time.monotonic()
         self.comm_buf.append(text)
-        if time.monotonic() - (self.comm_since or 0) >= self.hold_s:
+        if (time.monotonic() - (self.comm_since or 0) >= self.hold_s
+                and not self._await_action_edge()):
             return self.flush()
         return []
 
@@ -250,7 +257,8 @@ class _CommentaryGate:
         return self.flush()
 
     def cap_wait(self, wait_t: float) -> float:
-        if self.enabled and self.comm_buf and self.comm_since is not None:
+        if (self.enabled and self.comm_buf and self.comm_since is not None
+                and not self._await_action_edge()):
             rem = self.comm_since + self.hold_s - time.monotonic()
             return min(wait_t, max(0.001, rem))
         return wait_t
@@ -258,6 +266,7 @@ class _CommentaryGate:
     def safety_flush(self) -> list[dict]:
         if (self.enabled and self.comm_buf
                 and self.comm_since is not None
+                and not self._await_action_edge()
                 and time.monotonic() - self.comm_since >= self.hold_s):
             return self.flush()
         return []

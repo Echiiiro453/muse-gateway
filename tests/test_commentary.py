@@ -136,6 +136,40 @@ def test_cap_wait_encurta_wait(monkeypatch):
     assert 0 < w <= 1.0
 
 
+def test_delayed_invoke_does_not_leak_promise(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("muse.client.time.monotonic", lambda: clock[0])
+    g = gate(monkeypatch, hold="0.05")
+    assert offer(g, "Vou testar") == []
+    clock[0] += 1
+    assert g.safety_flush() == []
+    assert g.cap_wait(5) == 5  # No expired-deadline busy loop.
+    assert offer(g, " agora.") == []
+    g.invoke_edge()
+    assert g.end_flush(got_text=False) == []
+    assert not g.emitted_txt
+
+
+def test_held_promise_final_done_preserves_literal_reply(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("muse.client.time.monotonic", lambda: clock[0])
+    g = gate(monkeypatch, hold="0.05")
+    offer(g, "Vou verificar os dados.")
+    clock[0] += 1
+    assert g.safety_flush() == []
+    assert texts(g.final_done()) == "Vou verificar os dados."
+
+
+def test_useful_result_after_held_promise_can_flush(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("muse.client.time.monotonic", lambda: clock[0])
+    g = gate(monkeypatch, hold="0.05")
+    offer(g, "Vou testar.")
+    clock[0] += 1
+    assert texts(offer(g, "\n12 testes passaram.")) == (
+        "Vou testar.\n12 testes passaram.")
+
+
 def test_already_emitted_dedupe(monkeypatch):
     g = gate(monkeypatch, hold="0.01")
     offer(g, "ja saiu")
@@ -306,6 +340,34 @@ def test_chat_safety_flush_salva_texto_sem_borda(monkeypatch):
         txts = "".join(e["payload"].get("text", "") for e in got
                        if e.get("event") == "delta.text_append")
         assert "texto sem borda nenhuma" in txts
+    asyncio.run(go())
+
+
+def test_chat_delayed_invoke_after_hold_drops_promise(monkeypatch):
+    async def go():
+        monkeypatch.setenv("MUSE_DROP_COMMENTARY", "1")
+        monkeypatch.setenv("MUSE_COMMENTARY_HOLD_S", "0.05")
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat(SID, "teste"):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _text_line("Vou testar agora.")))
+        await asyncio.sleep(0.15)
+        leaked = [e for e in got if e.get("event") == "delta.text_append"]
+        await w.queue.put(_chunk(7, json.dumps({
+            "type": "event", "event": "client.invoke",
+            "payload": {"invoke_id": "delayed-1", "command_id": "run_tests",
+                        "params_json": "{}"}})))
+        await asyncio.wait_for(task, timeout=5)
+        assert leaked == []
+        assert not [e for e in got if e.get("event") == "delta.text_append"]
+        assert len([e for e in got if e.get("event") == "client.invoke"]) == 1
     asyncio.run(go())
 
 

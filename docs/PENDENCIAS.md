@@ -634,9 +634,24 @@ as pressas - sao trade-offs da politica, guia secao 7):
    do best aparece literal na mensagem do usuario -> eco, nao promessa.
 2. NARRATIVA NO NAO-STREAM: caso uma/duas em modo JSON (nao-stream)
    entregou 53-92 chars de preambulo antes da tool call; em SSE o
-   CommentaryGate derruba (0 chars). O stash do gate nao e aplicado
-   no caminho nao-stream (nao ha borda flush). Verificar integracao
-   do gate no path non-stream antes de qualquer fix.
+   CommentaryGate derrubou (0 chars) nessa amostra. A atribuicao ao
+   stash/non-stream era hipotese, nao uma causa demonstrada.
+   Regressao posterior reproduziu vazamento pelo safety flush:
+   promessa sai quando hold_s expira antes de client.invoke.
 Falso positivo citacao (frase-parecida-com-promessa pedida pelo
 usuario) e o trade-off assumido no docstring do decide(); o fix de
 eco acima cobriria os 2 casos da sonda.
+
+## PREAMBLE-02: promessa retida ate borda real
+
+O gate agora usa detect_promise para impedir flush por tempo de
+anuncio de acao pendente. offer/safety_flush/cap_wait concordam:
+nao vaza texto nem entra em loop com deadline vencido. Invoke
+descarta a narracao; done final preserva resposta literal; texto
+util continua com safety flush. Aplica-se ao cliente compartilhado
+pelos modos stream e nao-stream.
+
+Quatro regressoes novas: relogio controlado para invoke atrasado,
+done literal e resultado util; integracao MuseClient.chat com
+invoke apos hold_s. Suite: 937+5 (3.12), 860+82 (3.11).
+Eco-promessa na politica de recuperacao continua pendente.
