@@ -668,3 +668,23 @@ Suite verificada: 942+5 (3.12), 865+82 (3.11).
 Sonda do deploy anterior: residual isolado em uma/JSON; seguintes
 13 execucoes diagnosticas sem preambulo (incluindo concorrencia).
 Nao considerar a ausencia absoluta de preambulos comprovada.
+
+## Bateria real depois01: arquivos conferidos
+
+Casos 01-06 e 07A/07B/07C executados por subagentes Muse.
+Verificador local: 9/9 arquivos corretos, sem ressalvas.
+Caso 05 repetido na mesma sessao: registro manteve uma ocorrencia.
+07A/07B/07C lancados simultaneamente em sessoes distintas.
+Auditoria local: bateria/depois01/auditoria-20261218-192120-752725-2e21.json
+(fora do repositorio). O verificador comprova os arquivos; nao equivale
+a auditoria completa de cada chamada nem aos testes de sessao longa.
+
+## ECO-PROMESSA: excecao contextual conservadora
+
+Attempt recebe a ultima mensagem do usuario. Copia/repeticao explicita
+com alvo exatamente igual a resposta nao e promessa pendente. Nao basta
+substring: pedido com instrucao adicional de executar continua recuperando.
+Inclui o pedido de duas frases da sonda com identificador opcional de teste.
+Modos legacy/observe e tool_choice required preservados.
+38 regressoes novas; suite 980+5 (3.12), 903+82 (3.11).
+Formulacoes livres fora da gramatica reconhecida continuam limitacao.

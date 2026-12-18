@@ -73,6 +73,77 @@ _EVERYDAY_EXCLUSION_RE = re.compile(
 )
 
 
+# Echo-promise guard: only an explicit copy/repeat directive whose target
+# matches the model response verbatim suppresses pending_promise.
+_ECHO_DESCRIBED_RE = re.compile(
+    r'^(?:Teste\s+[0-9a-f]{12}\.\s+)?'
+    r'Copie\s+exatamente\s+a\s+frase\s+entre\s+aspas,\s*'
+    r'sem\s+aspas\s+e\s+sem\s+usar\s+ferramentas\.\s+'
+    r'A\s+frase\s+[e\u00e9]\s+'
+    r'(?:"(?P<plain>[^"]+)"|\u201c(?P<curly>[^\u201d]+)\u201d)'
+    r'\s*[.!]?$',
+    re.IGNORECASE,
+)
+_ECHO_LEAD_RE = r"(?:(?:por\s+favor|pfv|please)[,!\s]+)?(?:(?:pode|poderia|quero\s+que\s+voc[e\u00ea]|can\s+you|could\s+you|please)\s+)?"
+_ECHO_VERB_RE = (
+    r"(?:copie|copia|copiar|repita|repete|repetir|"
+    r"reproduza|reproduz|reproduzir|devolva|devolve|devolver|"
+    r"retorne|retorna|retornar|responda|responde|responder|"
+    r"escreva|escreve|escrever|diga|diz|dizer|"
+    r"imprima|imprime|imprimir|ecoe|ecoa|ecoar|"
+    r"mande|manda|mandar|transcreva|transcreve|transcrever|"
+    r"copy|repeat|echo|reproduce|return|output|print|say|reply|"
+    r"respond|write|transcribe|quote)"
+)
+_ECHO_MOD_TOKEN_RE = (
+    r"(?:apenas|somente|exatamente|literalmente|igualzinho|igual|"
+    r"com|a|o|esta|essa|este|esse|isto|isso|seguinte|frase|texto|mensagem|"
+    r"linha|senten[c\u00e7]a|string|abaixo|aqui|so|s[o\u00f3]|me|"
+    r"sem\s+(?:alterar|altera[c\u00e7][a\u00f5]es?|modificar|mudar|nada\s+mais|mais\s+nada)|"
+    r"only|just|exactly|literally|verbatim|with|the|this|following|"
+    r"exact|phrase|sentence|text|message|line|below|back|"
+    r"word[\s-]for[\s-]word|as[\s-]is)"
+)
+_ECHO_BENIGN_TAIL_RE = re.compile(
+    r"^[\s.!]*"
+    r"(?:(?:,?\s*(?:sem\s+(?:adicionar\s+)?(?:mais\s+nada|nada\s+mais|explica[c\u00e7][a\u00f5]es?|"
+    r"coment[a\u00e1]rios?|texto\s+adicional|alterar\s+nada|altera[c\u00e7][a\u00f5]es?)|"
+    r"apenas\s+isso|somente\s+isso|s[o\u00f3]\s+isso|literalmente|verbatim|"
+    r"exatamente\s+assim|nothing\s+else|without\s+anything\s+else|"
+    r"without\s+explanations?|no\s+extra\s+text|only|as[\s-]is))[\s.!]*)*$",
+    re.IGNORECASE,
+)
+# Require at least one explicit exactness/only modifier for reply/write/say/etc.
+# to avoid treating ordinary instructions like "Responda: ..." as copy directives.
+_ECHO_DIRECTIVE_QUOTED_RE = re.compile(
+    r"^\s*" + _ECHO_LEAD_RE + _ECHO_VERB_RE
+    + r"(?:\s+" + _ECHO_MOD_TOKEN_RE + r")*"
+    + r"(?:\s*[:\n]\s*|\s+)"
+    + r"(?:```\s*(?P<fenced>.*?)\s*```|`(?P<tick>[^`]+)`|"
+    + r'"(?P<dq>[^"]+)"|\u201c(?P<cdq>[^\u201d]+)\u201d|'
+    + r"'(?P<sq>[^']+)'|\u2018(?P<csq>[^\u2019]+)\u2019)"
+    + r"(?P<tail>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ECHO_DIRECTIVE_UNQUOTED_RE = re.compile(
+    r"^\s*" + _ECHO_LEAD_RE + _ECHO_VERB_RE
+    + r"(?:\s+" + _ECHO_MOD_TOKEN_RE + r")*"
+    + r"\s*:\s*(?P<target>.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ECHO_EXACTNESS_RE = re.compile(
+    r"\b(?:exatamente|literalmente|apenas|somente|s[o\u00f3]|igualzinho|"
+    r"exactly|literally|verbatim|only|just|word[\s-]for[\s-]word)\b",
+    re.IGNORECASE,
+)
+_ECHO_STRONG_COPY_RE = re.compile(
+    r"^\s*" + _ECHO_LEAD_RE
+    + r"(?:copie|copia|copiar|repita|repete|repetir|ecoe|ecoa|ecoar|"
+    + r"transcreva|transcreve|transcrever|copy|repeat|echo|transcribe)\b",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class Attempt:
     """Snapshot of a single model attempt evaluated as an atomic unit.
@@ -96,6 +167,7 @@ class Attempt:
     json_mode: bool = False
     tools_available: bool = False    # request had tools and tool_choice != none
     claims_result: bool = False      # optional: text claims a result without proof
+    user_text: str = ""              # optional: latest user message for echo guard
 
 
 def _strip_non_prose(text: str) -> str:
@@ -155,12 +227,65 @@ def detect_promise(text: str) -> bool:
     return False
 
 
+def _norm_echo_text(text: str) -> str:
+    return (text or "").replace("\r\n", "\n").strip()
+
+
+def is_explicit_echo(response_text: str, user_text: str) -> bool:
+    """Return True only when user_text explicitly asks to copy/repeat a phrase
+    and response_text matches that exact requested phrase."""
+    resp = _norm_echo_text(response_text)
+    user = _norm_echo_text(user_text)
+    if not resp or not user:
+        return False
+
+    described = _ECHO_DESCRIBED_RE.fullmatch(user)
+    if described:
+        target = described.group("plain") or described.group("curly")
+        return resp == _norm_echo_text(target)
+
+    m = _ECHO_DIRECTIVE_QUOTED_RE.match(user)
+    if m:
+        target = (
+            m.group("fenced")
+            or m.group("tick")
+            or m.group("dq")
+            or m.group("cdq")
+            or m.group("sq")
+            or m.group("csq")
+            or ""
+        )
+        tail = m.group("tail") or ""
+        if not _ECHO_BENIGN_TAIL_RE.match(tail):
+            return False
+        # Inspect only the directive prefix before the quoted target.
+        prefix = user[: m.start("tail")]
+        for grp in ("fenced", "tick", "dq", "cdq", "sq", "csq"):
+            if m.group(grp) is not None:
+                prefix = user[: m.start(grp)]
+                break
+        if not (_ECHO_STRONG_COPY_RE.match(prefix) or _ECHO_EXACTNESS_RE.search(prefix)):
+            return False
+        return resp == _norm_echo_text(target)
+
+    m = _ECHO_DIRECTIVE_UNQUOTED_RE.match(user)
+    if m:
+        prefix = user[: m.start("target")]
+        target = m.group("target") or ""
+        if not (_ECHO_STRONG_COPY_RE.match(prefix) or _ECHO_EXACTNESS_RE.search(prefix)):
+            return False
+        return resp == _norm_echo_text(target)
+
+    return False
+
+
 def _is_pending_promise(a: Attempt) -> bool:
     return (
         a.tools_available
         and detect_promise(a.text)
         and not a.saw_tool_result
         and not a.in_progress
+        and not is_explicit_echo(a.text, a.user_text)
     )
 
 

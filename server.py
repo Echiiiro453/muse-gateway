@@ -1807,8 +1807,28 @@ def _tp_count(action: str) -> None:
         _TURN_POLICY["decisoes"].get(action, 0) + 1
 
 
+def _last_user_text(body: dict, protocol: str) -> str:
+    """Return the latest non-empty user message text from the request body."""
+    try:
+        if protocol == "openai":
+            norm = bridge.openai_messages_to_norm(body.get("messages", []))
+        else:
+            norm = bridge.anthropic_messages_to_norm(
+                body.get("system"), body.get("messages", []))
+    except Exception:
+        return ""
+    for entry in reversed(norm or []):
+        if entry.get("role") != "user":
+            continue
+        text = entry.get("text") or ""
+        if isinstance(text, str) and text.strip():
+            return text
+    return ""
+
+
 def _round_attempt(text: str, status: str, truncated: bool,
-                   tools_available: bool, saw_media: bool = False) -> Attempt:
+                   tools_available: bool, saw_media: bool = False,
+                   user_text: str = "") -> Attempt:
     # saw_tool_result False por construcao: o texto do TURNO nao tem
     # execucao comprovada atras de si (resultado de ferramenta ANTES do
     # turno e contexto, nao prova da acao prometida DEPOIS dele — guia
@@ -1817,7 +1837,8 @@ def _round_attempt(text: str, status: str, truncated: bool,
     return Attempt(text=text or "", status=status or "completed",
                    truncated=bool(truncated),
                    tools_available=bool(tools_available),
-                   saw_media=bool(saw_media))
+                   saw_media=bool(saw_media),
+                   user_text=user_text or "")
 
 
 # Passo 6 do guia: orcamento esgotado com promessa pendente — cliente
@@ -4337,6 +4358,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     result["input_tokens"] = 0
     result["saw_commentary"] = False
     _tp_incomplete = None  # TURN_POLICY-01: pendencia p/ o orquestrador
+    _tp_user_text = _last_user_text(body, protocol)
     # muse B3: dedup de URLs de anexo por REQUEST (nao por rodada) —
     # reemissao da mesma presentation na continuacao/nudge nao duplica o
     # anexo (media_seen era local de cada chat_events)
@@ -4578,7 +4600,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         _tp_att = _round_attempt(
                             streamed, md_status, truncated,
                             tools_available=_tp_tools_avail,
-                            saw_media=saw_media)
+                            saw_media=saw_media,
+                            user_text=_tp_user_text)
                         _tp_action, _tp_reason = _tp_decide(_tp_att, 0)
                         _tp_count(_tp_action)
                         if (tp_mode == "observe"
@@ -4686,7 +4709,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 truncated=nudge_truncated,
                                 tool_calls=len(calls or []),
                                 tools_available=_tp_tools_avail,
-                                saw_media=nudge_saw_media)
+                                saw_media=nudge_saw_media,
+                                user_text=_tp_user_text)
                             if not policy_enabled:
                                 # legacy/observe: selecao por tamanho
                                 # (byte-a-byte do comportamento pre-91)
@@ -4742,7 +4766,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 _tp_att0 = _round_attempt(
                                     streamed, md_status, truncated,
                                     tools_available=_tp_tools_avail,
-                                    saw_media=saw_media) \
+                                    saw_media=saw_media,
+                                    user_text=_tp_user_text) \
                                     if streamed.strip() else Attempt(
                                     tools_available=_tp_tools_avail,
                                     saw_media=saw_media)
@@ -5140,7 +5165,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 _tp_att = _round_attempt(
                     streamed, md_status, truncated,
                     tools_available=_tp_tools_avail,
-                    saw_media=saw_media)
+                    saw_media=saw_media,
+                    user_text=_tp_user_text)
                 _tp_action, _tp_reason = _tp_decide(_tp_att, 0)
                 _tp_count(_tp_action)
                 if (tp_mode == "observe"
@@ -5251,7 +5277,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         truncated=nudge_truncated,
                         tool_calls=len(calls or []),
                         tools_available=_tp_tools_avail,
-                        saw_media=nudge_saw_media)
+                        saw_media=nudge_saw_media,
+                        user_text=_tp_user_text)
                     if (not policy_enabled) or force_call:
                         # legacy/observe (e force_call, regra propria):
                         # selecao por tamanho, byte-a-byte pre-91
@@ -5302,7 +5329,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         _tp_att0 = _round_attempt(
                             streamed, md_status, truncated,
                             tools_available=_tp_tools_avail,
-                            saw_media=saw_media) \
+                            saw_media=saw_media,
+                            user_text=_tp_user_text) \
                             if streamed.strip() else Attempt(
                             tools_available=_tp_tools_avail,
                             saw_media=saw_media)
