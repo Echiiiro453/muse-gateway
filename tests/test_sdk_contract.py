@@ -1454,3 +1454,411 @@ def test_empty_messages_rejected_anthropic(gateway_env):
             assert gateway_env.recorded_chats == []
 
     asyncio.run(run())
+
+
+# ======================================================================
+# response_format (JSON mode / structured outputs)
+# ======================================================================
+
+_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {"nome": {"type": "string"},
+                   "preco": {"type": "number"}},
+    "required": ["nome", "preco"],
+    "additionalProperties": False,
+}
+
+
+def _chat_json(client, response_format, stream=False):
+    return client.chat.completions.create(
+        model="muse",
+        messages=[{"role": "user", "content": "produto ABC em JSON"}],
+        response_format=response_format,
+        stream=stream,
+    )
+
+
+def test_json_object_limpo_parseia_e_injeta_instrucao(gateway_env):
+    gateway_env.chat_script.append(
+        _text_events('{"nome": "ABC", "preco": 49.9}'))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await _chat_json(client, {"type": "json_object"})
+            choice = resp.choices[0]
+            assert choice.finish_reason == "stop"
+            assert json.loads(choice.message.content) == {
+                "nome": "ABC", "preco": 49.9}
+            # instrucao de formato entrou no prompt efetivo (usage)
+            assert "SOMENTE com JSON valido" in \
+                gateway_env.recorded_chats[0]["prompt"]
+            assert len(gateway_env.recorded_chats) == 1
+
+    asyncio.run(run())
+
+
+def test_json_object_texto_cercado_extraido(gateway_env):
+    gateway_env.chat_script.append(_text_events(
+        'Claro!\n```json\n{"nome": "ABC", "preco": 49.9}\n```\npronto'))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await _chat_json(client, {"type": "json_object"})
+            assert json.loads(resp.choices[0].message.content) == {
+                "nome": "ABC", "preco": 49.9}
+            assert len(gateway_env.recorded_chats) == 1  # sem rescate
+
+    asyncio.run(run())
+
+
+def test_json_object_lixo_rescate_emite_json(gateway_env):
+    gateway_env.chat_script.append(_text_events("desculpe, sem JSON"))
+    gateway_env.chat_script.append(
+        _text_events('{"nome": "ABC", "preco": 49.9}'))
+    _, client = _make_openai()
+    before = dict(server._RESCUE)
+
+    async def run():
+        async with client:
+            resp = await _chat_json(client, {"type": "json_object"})
+            assert resp.choices[0].finish_reason == "stop"
+            assert json.loads(resp.choices[0].message.content) == {
+                "nome": "ABC", "preco": 49.9}
+            # rescate = turno extra na mesma sessao pedindo reemissao
+            assert len(gateway_env.recorded_chats) == 2
+            assert "Reemita" in gateway_env.recorded_chats[1]["prompt"]
+            assert server._RESCUE["json_rescue"] == \
+                before["json_rescue"] + 1
+            assert server._RESCUE["json_unsatisfied"] == \
+                before["json_unsatisfied"]
+
+    asyncio.run(run())
+
+
+def test_json_object_lixo_sempre_unsatisfied_finish_stop(gateway_env):
+    gateway_env.chat_script.append(_text_events("lixo original"))
+    gateway_env.chat_script.append(_text_events("mais lixo"))
+    _, client = _make_openai()
+    before = dict(server._RESCUE)
+
+    async def run():
+        async with client:
+            resp = await _chat_json(client, {"type": "json_object"})
+            choice = resp.choices[0]
+            assert choice.finish_reason == "stop"
+            # entrega como veio; JSON nunca e fabricado
+            assert choice.message.content == "lixo original"
+            # marcador unsatisfied no objeto (SDK real parseia)
+            assert resp.metadata == {"gateway_json_unsatisfied": True}
+            assert server._RESCUE["json_rescue"] == \
+                before["json_rescue"] + 1
+            assert server._RESCUE["json_unsatisfied"] == \
+                before["json_unsatisfied"] + 1
+
+    asyncio.run(run())
+
+
+def test_json_schema_required_satisfeito(gateway_env):
+    gateway_env.chat_script.append(
+        _text_events('{"nome": "ABC", "preco": 49.9}'))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await _chat_json(client, {
+                "type": "json_schema",
+                "json_schema": {"name": "produto", "strict": True,
+                                "schema": _JSON_SCHEMA}})
+            assert json.loads(resp.choices[0].message.content) == {
+                "nome": "ABC", "preco": 49.9}
+            # schema compacto entrou na instrucao do prompt efetivo
+            assert '"required":["nome","preco"]' in \
+                gateway_env.recorded_chats[0]["prompt"]
+            assert len(gateway_env.recorded_chats) == 1
+
+    asyncio.run(run())
+
+
+def test_json_schema_required_violado_unsatisfied(gateway_env):
+    gateway_env.chat_script.append(_text_events('{"nome": "ABC"}'))
+    gateway_env.chat_script.append(_text_events('{"nome": "ABC"}'))
+    _, client = _make_openai()
+    before = dict(server._RESCUE)
+
+    async def run():
+        async with client:
+            resp = await _chat_json(client, {
+                "type": "json_schema",
+                "json_schema": {"name": "produto", "strict": True,
+                                "schema": _JSON_SCHEMA}})
+            choice = resp.choices[0]
+            assert choice.finish_reason == "stop"
+            assert choice.message.content == '{"nome": "ABC"}'
+            assert len(gateway_env.recorded_chats) == 2  # 1 rescate
+            assert server._RESCUE["json_unsatisfied"] == \
+                before["json_unsatisfied"] + 1
+
+    asyncio.run(run())
+
+
+def test_json_object_stream_cercado_delta_unico(gateway_env):
+    # texto cercado em varios chunks: stream bufferizado entrega UM
+    # unico delta com o JSON validado (nada do lixo/cerca vaza)
+    gateway_env.chat_script.append(_text_events(
+        'Claro!\n```json\n{"nome": ', '"ABC", "preco": 49.9}\n```\npronto'))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            stream = await _chat_json(
+                client, {"type": "json_object"}, stream=True)
+            pieces, finishes = [], []
+            async for chunk in stream:
+                if chunk.choices:
+                    c = chunk.choices[0]
+                    if c.delta.content:
+                        pieces.append(c.delta.content)
+                    if c.finish_reason:
+                        finishes.append(c.finish_reason)
+            assert pieces == ['{"nome": "ABC", "preco": 49.9}']
+            assert json.loads(pieces[0]) == {
+                "nome": "ABC", "preco": 49.9}
+            assert finishes == ["stop"]
+            assert len(gateway_env.recorded_chats) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("response_format", [
+    {"type": "bogus"},
+    {"type": "json_schema", "json_schema": {"name": "produto"}},
+])
+def test_response_format_invalido_400_antes_do_backend(
+        gateway_env, response_format):
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.APIStatusError) as exc:
+                await _chat_json(client, response_format)
+            assert exc.value.status_code == 400
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
+
+
+def test_responses_text_format_json_object(gateway_env):
+    gateway_env.chat_script.append(_text_events(
+        'segue: ```json\n{"nome": "ABC", "preco": 49.9}\n```'))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await client.responses.create(
+                model="muse", input="produto ABC em JSON",
+                text={"format": {"type": "json_object"}})
+            assert json.loads(resp.output_text) == {
+                "nome": "ABC", "preco": 49.9}
+            assert "SOMENTE com JSON valido" in \
+                gateway_env.recorded_chats[0]["prompt"]
+
+    asyncio.run(run())
+
+
+def test_responses_text_format_json_schema_achatado(gateway_env):
+    gateway_env.chat_script.append(
+        _text_events('{"nome": "ABC", "preco": 49.9}'))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await client.responses.create(
+                model="muse", input="produto ABC em JSON",
+                text={"format": {"type": "json_schema",
+                                 "name": "produto", "strict": True,
+                                 "schema": _JSON_SCHEMA}})
+            assert json.loads(resp.output_text) == {
+                "nome": "ABC", "preco": 49.9}
+            assert len(gateway_env.recorded_chats) == 1
+
+    asyncio.run(run())
+
+
+def test_responses_text_format_invalido_400(gateway_env):
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.APIStatusError) as exc:
+                await client.responses.create(
+                    model="muse", input="oi",
+                    text={"format": {"type": "bogus"}})
+            assert exc.value.status_code == 400
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
+
+
+_JSON_TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Consulta o clima de uma cidade",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+}]
+
+
+def test_tools_json_object_modelo_chama_tool(gateway_env):
+    # tools + json_object: tool call e legitima, JSON nao forca texto
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-json-1", command_id="get_weather",
+        params={"city": "Belem"}, pre_text="consultando"))
+    _, client = _make_openai()
+    before = dict(server._RESCUE)
+
+    async def run():
+        async with client:
+            resp = await client.chat.completions.create(
+                model="muse",
+                messages=[{"role": "user",
+                           "content": "clima em Belem em JSON"}],
+                tools=_JSON_TOOLS,
+                response_format={"type": "json_object"})
+            choice = resp.choices[0]
+            assert choice.finish_reason == "tool_calls"
+            assert choice.message.tool_calls[0].function.name == \
+                "get_weather"
+            assert len(gateway_env.recorded_chats) == 1  # sem rescate
+            assert server._RESCUE["json_unsatisfied"] == \
+                before["json_unsatisfied"]
+            # instrucao condicional entrou (tool calls permitidas)
+            prompt = gateway_env.recorded_chats[0]["prompt"]
+            assert "tool calls" in prompt and "permitidas" in prompt
+
+    asyncio.run(run())
+
+
+def test_force_call_nao_injeta_instrucao_json(gateway_env):
+    gateway_env.chat_script.append(_invoke_events(
+        invoke_id="inv-json-2", command_id="get_weather",
+        params={"city": "Belem"}))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await client.chat.completions.create(
+                model="muse",
+                messages=[{"role": "user", "content": "clima"}],
+                tools=_JSON_TOOLS, tool_choice="required",
+                response_format={"type": "json_object"})
+            assert resp.choices[0].finish_reason == "tool_calls"
+            prompt = gateway_env.recorded_chats[0]["prompt"]
+            assert "SOMENTE com JSON valido" not in prompt
+
+    asyncio.run(run())
+
+
+def test_json_stream_include_usage(gateway_env):
+    gateway_env.chat_script.append(_text_events(
+        'lixo ', '{"nome": "ABC", "preco": 49.9}', ' fim'))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            stream = await client.chat.completions.create(
+                model="muse",
+                messages=[{"role": "user", "content": "produto"}],
+                response_format={"type": "json_object"},
+                stream=True, stream_options={"include_usage": True})
+            pieces, usage = [], None
+            async for chunk in stream:
+                if chunk.usage is not None:
+                    usage = chunk.usage
+                if chunk.choices and chunk.choices[0].delta.content:
+                    pieces.append(chunk.choices[0].delta.content)
+            assert pieces == ['{"nome": "ABC", "preco": 49.9}']
+            assert usage is not None and usage.prompt_tokens > 0
+            # output = texto final validado, nao lixo + JSON
+            assert usage.completion_tokens == server.estimate_tokens(
+                '{"nome": "ABC", "preco": 49.9}')
+
+    asyncio.run(run())
+
+
+def test_json_object_array_vai_pro_rescate(gateway_env):
+    gateway_env.chat_script.append(_text_events('[{"nome": "ABC"}]'))
+    gateway_env.chat_script.append(
+        _text_events('{"nome": "ABC", "preco": 49.9}'))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await _chat_json(client, {"type": "json_object"})
+            assert json.loads(resp.choices[0].message.content) == {
+                "nome": "ABC", "preco": 49.9}
+            assert len(gateway_env.recorded_chats) == 2  # rescate
+
+    asyncio.run(run())
+
+
+def test_json_schema_hostil_grande_400(gateway_env):
+    openai, client = _make_openai()
+    big = {"type": "object", "properties": {
+        f"campo_{i}": {"type": "string", "description": "x" * 200}
+        for i in range(300)}}
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.APIStatusError) as exc:
+                await _chat_json(client, {
+                    "type": "json_schema",
+                    "json_schema": {"name": "big", "schema": big}})
+            assert exc.value.status_code == 400
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
+
+
+def test_json_schema_ref_400(gateway_env):
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            with pytest.raises(openai.APIStatusError) as exc:
+                await _chat_json(client, {
+                    "type": "json_schema",
+                    "json_schema": {"name": "x", "schema": {
+                        "type": "object",
+                        "properties": {"a": {"$ref": "#/$defs/a"}}}}})
+            assert exc.value.status_code == 400
+            assert "$ref" in str(exc.value)
+            assert gateway_env.recorded_chats == []
+
+    asyncio.run(run())
+
+
+def test_responses_text_verbosity_preservada(gateway_env):
+    gateway_env.chat_script.append(
+        _text_events('{"nome": "ABC", "preco": 49.9}'))
+    _, client = _make_openai()
+
+    async def run():
+        async with client:
+            resp = await client.responses.create(
+                model="muse", input="produto ABC em JSON",
+                text={"format": {"type": "json_object"},
+                      "verbosity": "low"})
+            assert json.loads(resp.output_text) == {
+                "nome": "ABC", "preco": 49.9}
+            assert resp.text.verbosity == "low"
+            assert resp.text.format.type == "json_object"
+
+    asyncio.run(run())
+

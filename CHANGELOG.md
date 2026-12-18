@@ -3,6 +3,18 @@
 Formato: [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) (adaptado),
 versionamento SemVer.
 
+## [0.6.0] — 2026-12-18
+
+### Adicionado
+- **JSON mode / structured outputs**: `response_format` (`json_object` e
+  `json_schema`) no Chat Completions e `text.format` no Responses API.
+  Extração/validação no gateway com um rescate automático; nunca fabrica
+  JSON (unsatisfied marcado com `metadata.gateway_json_unsatisfied`).
+  Schema sanitizado (tetos de 32KB/profundidade/nós, anotações removidas,
+  keywords não suportadas → 400); stream agrupado no fim do turno em json
+  mode (preço da garantia de parseabilidade); tool calls continuam
+  permitidos; `usage` inclui a instrução injetada e o turno de rescate.
+
 ## [0.5.0] — 2026-12-18
 
 Primeira release oficial. O gateway expõe a sessão do browser Muse como API
