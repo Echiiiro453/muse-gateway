@@ -688,3 +688,10 @@ Inclui o pedido de duas frases da sonda com identificador opcional de teste.
 Modos legacy/observe e tool_choice required preservados.
 38 regressoes novas; suite 980+5 (3.12), 903+82 (3.11).
 Formulacoes livres fora da gramatica reconhecida continuam limitacao.
+
+Sonda apos deploy ea02874: 9/10; citacao JSON/SSE passou.
+Residual duas/SSE capturado em /live/data: "Acessando a ficha de
+teste pelo dispositivo pareado para seguir a referencia ate a segunda
+ficha." Ampliada somente a retencao local do gate para acessando/
+consultando e outros gerundios de operacao; frase adicionada a regressao.
+Suite permanece 980+5 / 903+82.

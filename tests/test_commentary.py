@@ -169,6 +169,9 @@ def test_tool_gerund_announcements_wait_for_invoke(monkeypatch):
         "Chamando ler_ficha_teste para ref=ABC e seguindo a cadeia.",
         "Escrevendo agora o arquivo completo.",
         "Executando os testes.",
+        "Acessando a ficha de teste pelo dispositivo pareado para seguir "
+        "a referencia ate a segunda ficha.",
+        "Consultando o arquivo solicitado.",
     ):
         g = gate(monkeypatch, hold="0.05")
         offer(g, text)

@@ -31,7 +31,9 @@ from .turn_policy import (
 # streaming until a real boundary without triggering turn_policy recover().
 _GATE_ACTION_GERUND_RE = re.compile(
     r"^\s*(?:chamando|executando|rodando|testando|"
-    r"escrevendo|gravando|salvando)\s+",
+    r"escrevendo|gravando|salvando|acessando|consultando|"
+    r"abrindo|buscando|pesquisando|preparando|analisando|"
+    r"editando|criando|validando)\s+",
     re.IGNORECASE,
 )
 
