@@ -10,6 +10,7 @@ import io
 import json
 import os
 import sys
+import threading
 import time
 import types
 from contextlib import asynccontextmanager
@@ -834,3 +835,207 @@ def test_fallback_set_cookie_unido_dois_headers(capsys):
     assert pares == {"sess": "", "fresh": "X"}
     assert expirados == {"sess"}
     assert "Set-Cookie unido no fallback" in capsys.readouterr().out
+
+
+# ---------- H. concorrencia de threads (COOKIE-02) ----------
+
+def test_write_concorrente_dois_updates_sem_perda(tmp_path, monkeypatch):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    real_replace = os.replace
+    barreira = threading.Barrier(2)
+
+    def replace_sincronizado(src, dst):
+        # Forca o overlap do ciclo leitura-merge-escrita: sem lock, os
+        # dois escritores leem o mesmo snapshot e chegam juntos aqui;
+        # o ultimo replace apagaria o update do outro (last-writer-
+        # wins). Com o lock por arquivo, o segundo nunca chega ao
+        # replace enquanto o primeiro espera: a barreira quebra por
+        # timeout e a escrita segue serializada.
+        try:
+            barreira.wait(timeout=1)
+        except threading.BrokenBarrierError:
+            pass
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(client_mod.os, "replace", replace_sincronizado)
+    resultados, erros = {}, []
+
+    def escrever(nome, updates):
+        try:
+            resultados[nome] = write_cookies_atomic(str(f), updates)
+        except Exception as e:  # noqa: BLE001 - assertado abaixo
+            erros.append(e)
+
+    threads = [
+        threading.Thread(target=escrever, args=("a", {"sess": "NEW_A"})),
+        threading.Thread(target=escrever, args=("b", {"fresh": "B"})),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not any(t.is_alive() for t in threads)
+    assert erros == [] and resultados == {"a": True, "b": True}
+    # AMBOS os updates sobrevivem, sem perda por snapshot stale
+    assert load_cookies(str(f)) == {
+        "sess": "NEW_A", "other": "KEEP", "fresh": "B"}
+    # lock e por arquivo (caminho real normalizado), nao global
+    assert client_mod._cookie_file_lock(str(f)) is \
+        client_mod._cookie_file_lock(str(tmp_path / "." / "cookies.txt"))
+    assert client_mod._cookie_file_lock(str(f)) is not \
+        client_mod._cookie_file_lock(str(tmp_path / "outro.txt"))
+
+
+def test_renew_e_write_concorrentes_preservam_ambos(tmp_path):
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    entrou, libera = threading.Event(), threading.Event()
+
+    class HTTPLento(FakeHTTP):
+        def get(self, url, timeout=None):
+            entrou.set()
+            assert libera.wait(timeout=10)
+            return super().get(url, timeout=timeout)
+
+    client = MuseClient(str(f))
+    client._http = HTTPLento(FakeResp(200, {"sess": "NEW"}))
+    resultado = {}
+    t = threading.Thread(
+        target=lambda: resultado.update(
+            renew=client.renew_session_cookies()))
+    t.start()
+    assert entrou.wait(timeout=10)  # renew preso no GET
+    try:
+        # write concorrente nao espera a rede (lock do arquivo nao e
+        # segurado durante o GET) e grava no meio do renew
+        assert write_cookies_atomic(str(f), {"extra": "X"}) is True
+    finally:
+        libera.set()
+    t.join(timeout=10)
+    assert not t.is_alive()
+    assert resultado == {"renew": (200, True)}
+    # merge final do renew preserva o update concorrente e vice-versa
+    assert load_cookies(str(f)) == {
+        "sess": "NEW", "other": "KEEP", "extra": "X"}
+    # hot-reload seguinte enxerga o update concorrente nesta instancia
+    client._ensure_http()
+    assert client._cookies["extra"] == "X"
+    assert client._http.cookies.get_dict()["extra"] == "X"
+
+
+def _renew_preso_no_get(client, resultado):
+    """Thread de renew presa no GET; devolve (thread, entrou, libera)."""
+    entrou, libera = threading.Event(), threading.Event()
+    get_original = client._http.get
+
+    def get_lento(url, timeout=None):
+        entrou.set()
+        assert libera.wait(timeout=10)
+        return get_original(url, timeout=timeout)
+
+    client._http.get = get_lento
+    t = threading.Thread(
+        target=lambda: resultado.update(
+            renew=client.renew_session_cookies()))
+    t.start()
+    assert entrou.wait(timeout=10)
+    return t, libera
+
+
+def test_renew_write_concorrente_mesmo_cookie_sobrevive(tmp_path, capsys):
+    # CAS: write no MESMO cookie durante o GET nao e sobrescrito pelo
+    # merge final do renew; update disjunto (fresh) aplica normal
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    client = MuseClient(str(f))
+    client._http = FakeHTTP(FakeResp(200, {"sess": "NEW", "fresh": "X"}))
+    resultado = {}
+    t, libera = _renew_preso_no_get(client, resultado)
+    try:
+        assert write_cookies_atomic(
+            str(f), {"sess": "CONCORRENTE"}) is True
+    finally:
+        libera.set()
+    t.join(timeout=10)
+    assert not t.is_alive()
+    assert resultado == {"renew": (200, True)}  # fresh mudou o arquivo
+    assert load_cookies(str(f)) == {
+        "sess": "CONCORRENTE", "other": "KEEP", "fresh": "X"}
+    assert "cookie alterado durante renovacao, preservado" in \
+        capsys.readouterr().out
+    client._ensure_http()  # hot-reload enxerga o valor preservado
+    assert client._cookies["sess"] == "CONCORRENTE"
+
+
+def test_renew_remocao_concorrente_preserva_cookie(tmp_path, capsys):
+    # Backend expira sess (rotacionado vazio = remocao), mas write
+    # concorrente gravou valor novo durante o GET: remocao pulada
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    client = MuseClient(str(f))
+    client._http = FakeHTTP(FakeResp(200, {"sess": ""}))
+    resultado = {}
+    t, libera = _renew_preso_no_get(client, resultado)
+    try:
+        assert write_cookies_atomic(
+            str(f), {"sess": "CONCORRENTE"}) is True
+    finally:
+        libera.set()
+    t.join(timeout=10)
+    assert not t.is_alive()
+    assert resultado == {"renew": (200, False)}
+    assert load_cookies(str(f)) == {"sess": "CONCORRENTE", "other": "KEEP"}
+    assert "cookie alterado durante renovacao, preservado" in \
+        capsys.readouterr().out
+    client._ensure_http()
+    assert client._cookies["sess"] == "CONCORRENTE"
+
+
+def test_renew_renew_concorrentes_preserva_o_que_gravou(tmp_path):
+    # Dois clients (instancias) no mesmo arquivo: B completa o renew
+    # enquanto A esta preso no GET; o merge de A (snapshot OLD) nao
+    # sobrescreve o sess que B gravou
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    client_a = MuseClient(str(f))
+    client_a._http = FakeHTTP(FakeResp(200, {"sess": "A_NEW"}))
+    resultado = {}
+    t, libera = _renew_preso_no_get(client_a, resultado)
+    try:
+        client_b = MuseClient(str(f))
+        client_b._http = FakeHTTP(FakeResp(200, {"sess": "B_NEW"}))
+        assert client_b.renew_session_cookies() == (200, True)
+    finally:
+        libera.set()
+    t.join(timeout=10)
+    assert not t.is_alive()
+    assert resultado == {"renew": (200, False)}
+    assert load_cookies(str(f)) == {"sess": "B_NEW", "other": "KEEP"}
+
+
+def test_ensure_http_mtime_muda_durante_load_recarrega(
+        tmp_path, monkeypatch):
+    # stat->load->stat: write durante o load invalida o snapshot;
+    # _ensure_http recarrega em vez de instalar jar/_cookies stale
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    client = MuseClient(str(f))
+    load_real = client_mod.load_cookies
+    chamadas = []
+
+    def load_com_write_no_meio(path, domain=None):
+        snapshot = load_real(path, domain)
+        chamadas.append(snapshot)
+        if len(chamadas) == 1:
+            write_cookies_atomic(str(f), {"extra": "X"})
+            ns = f.stat().st_mtime_ns + 1_000_000
+            os.utime(f, ns=(ns, ns))  # mtime muda garantido
+            return snapshot  # stale: sem o extra
+        return snapshot
+
+    monkeypatch.setattr(client_mod, "load_cookies", load_com_write_no_meio)
+    client._ensure_http()
+    assert len(chamadas) == 2  # recarregou
+    assert client._cookies["extra"] == "X"
+    assert client._http.cookies.get_dict()["extra"] == "X"

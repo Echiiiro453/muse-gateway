@@ -69,6 +69,26 @@ _COOKIE_DOMAIN = "muse.ai"
 _HTTPONLY_PREFIX = "#HttpOnly_"
 _COOKIE_NAME_SEPS = set('()<>@,;:\"/[]?={}')
 
+# COOKIE-02 (concorrencia): lock de THREADS por arquivo de cookies,
+# serializando o ciclo leitura-merge-escrita de write_cookies_atomic
+# entre instancias/threads do MESMO processo (sem ele, dois escritores
+# leem o mesmo snapshot e o ultimo replace apaga o update do outro:
+# last-writer-wins). Chave = caminho real normalizado, entao clients
+# distintos apontando pro mesmo arquivo compartilham o lock e arquivos
+# distintos nao se bloqueiam. NAO resolve cross-process nem alias por
+# hardlink (caminhos reais distintos) — limitacao registrada em
+# docs/PENDENCIAS.md. O registro cresce 1 entrada por caminho distinto
+# ja visto (na pratica, o unico cookie file do gateway). RLock: load
+# dentro de um trecho ja travado nao deadlocka.
+_COOKIE_FILE_LOCKS: dict[str, threading.RLock] = {}
+_COOKIE_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def _cookie_file_lock(path) -> threading.RLock:
+    chave = os.path.normcase(os.path.realpath(str(path)))
+    with _COOKIE_FILE_LOCKS_GUARD:
+        return _COOKIE_FILE_LOCKS.setdefault(chave, threading.RLock())
+
 
 def _motivo_cookie_invalido(name, value) -> str | None:
     """COOKIE-01: validador compartilhado (load/write/renew).
@@ -170,6 +190,15 @@ def _dominio_corresponde(campo: str, domain: str | None) -> bool:
 
 
 def load_cookies(path: str, domain: str | None = None) -> dict:
+    # Entra no lock por arquivo (COOKIE-02): a leitura e curta e assim
+    # nenhum os.replace acontece com o arquivo aberto (no Windows,
+    # replace sobre arquivo aberto pode falhar) e o snapshot lido e
+    # sempre uma versao completa, nunca o meio de um merge.
+    with _cookie_file_lock(path):
+        return _load_cookies_locked(path, domain)
+
+
+def _load_cookies_locked(path: str, domain: str | None = None) -> dict:
     cookies = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -399,7 +428,8 @@ def _parse_set_cookies(resp, domain: str | None = None) -> tuple[dict, set]:
 
 
 def write_cookies_atomic(path: str, updates: dict, removals=None,
-                         domain: str | None = None) -> bool:
+                         domain: str | None = None,
+                         expected: dict | None = None) -> bool:
     """Merge de cookies rotacionados no arquivo Netscape, atomicamente.
 
     Preserva comentarios, ordem e os 7 campos de cada linha existente
@@ -413,7 +443,27 @@ def write_cookies_atomic(path: str, updates: dict, removals=None,
     no mesmo diretorio + fsync + os.replace (COOKIE-02): leitor
     concorrente (hot-reload por mtime) nunca ve arquivo parcial.
     Retorna True se algo mudou (e o arquivo foi regravado).
+
+    O ciclo leitura-merge-escrita inteiro roda sob o lock de threads
+    do arquivo (_cookie_file_lock): escritores concorrentes do mesmo
+    processo serializam e nenhum update se perde; cross-process segue
+    last-writer-wins (docs/PENDENCIAS.md, LIMITACOES).
+
+    ``expected`` (CAS do renew): snapshot nome->valor de antes do GET
+    (sem o lock do arquivo durante a rede). Update/removal cujo valor
+    ATUAL no arquivo divergir do esperado e pulado e logado: write
+    concorrente no MESMO cookie durante o GET sobrevive ao merge
+    final. Nome ausente no expected = esperado ausente (criacao
+    concorrente do mesmo nome tambem e preservada).
     """
+    with _cookie_file_lock(path):
+        return _write_cookies_atomic_locked(path, updates, removals,
+                                            domain, expected)
+
+
+def _write_cookies_atomic_locked(path: str, updates: dict, removals=None,
+                                 domain: str | None = None,
+                                 expected: dict | None = None) -> bool:
     updates = _filtrar_cookies_validos(updates, "write")
     remover: set[str] = set()
     for name in removals or []:
@@ -430,6 +480,30 @@ def write_cookies_atomic(path: str, updates: dict, removals=None,
         raw = f.read()
     newline = "\r\n" if "\r\n" in raw else "\n"
     lines = raw.splitlines()
+    if expected is not None:
+        # CAS: valor atual (linhas do dominio, ultima vence como no
+        # load) vs snapshot de antes do GET do renew
+        atual: dict[str, str] = {}
+        for line in lines:
+            parts = line.split("\t")
+            if len(parts) == 7 and (not line.startswith("#")
+                                    or line.startswith(_HTTPONLY_PREFIX)) \
+                    and _dominio_corresponde(parts[0], domain):
+                atual[parts[5]] = parts[6]
+        for name in list(updates):
+            if atual.get(name) != expected.get(name):
+                print("[cookies] cookie alterado durante renovacao, "
+                      f"preservado: nome={_nome_seguro(name)}",
+                      flush=True)
+                del updates[name]
+        for name in list(remover):
+            if atual.get(name) != expected.get(name):
+                print("[cookies] cookie alterado durante renovacao, "
+                      f"preservado: nome={_nome_seguro(name)}",
+                      flush=True)
+                remover.discard(name)
+        if not updates and not remover:
+            return False
     seen: set[str] = set()
     changed = False
     out_lines = []
@@ -694,6 +768,12 @@ class MuseClient:
         self._last_reg_args: tuple | None = None
         self._reg_inflight = False
         self._cookies_mtime: int = 0
+        # COOKIE-02: serializa renew_session_cookies DESTA instancia
+        # (jar/_cookies/_cookies_mtime sao estado dela); o arquivo em
+        # si e protegido pelo lock por caminho (_cookie_file_lock),
+        # adquirido dentro do renew — ordem fixa instancia -> arquivo,
+        # nunca o inverso, sem deadlock com load/write avulsos.
+        self._renew_lock = threading.RLock()
         self._heartbeat_task: asyncio.Task | None = None
         self._reader_task: asyncio.Task | None = None
         self._closed = False
@@ -701,32 +781,59 @@ class MuseClient:
     # ---------- HTTPS (autenticacao) ----------
 
     def _ensure_http(self) -> None:
+        # Sob o lock da instancia (RLock: renew ja o segura e reentra
+        # na mesma thread): stat->load->stat em loop. Se o mtime mudou
+        # durante o load, o snapshot lido ja nasceu stale (write
+        # concorrente no meio) e recarrega em vez de instalar
+        # jar/_cookies velhos com o mtime novo escondendo o update.
+        with self._renew_lock:
+            self._ensure_http_locked()
+
+    def _ensure_http_locked(self) -> None:
+        domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
+        cookies = self._cookies
         mtime = self._cookies_mtime
-        try:
-            mtime = os.stat(self._cookies_file).st_mtime_ns
-            hot = mtime != self._cookies_mtime
-        except OSError:
-            hot = False
-        if not self._cookies or hot:
-            domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
-            self._cookies = load_cookies(self._cookies_file, domain)
-            self._cookies_mtime = mtime
-            # COOKIE-04: arquivo e a fonte — jar NOVO com dominio/path
-            # reais, trocado de uma vez (swap atomico da referencia):
-            # cookie removido no hot-reload nao segue no jar HTTP e
-            # request concorrente nunca ve jar vazio/parcial.
-            secure = urlparse(self._origin).scheme == "https"
-            self._http.cookies = _jar_canonico(self._cookies, domain,
-                                               secure=secure)
-            self._http.headers.update({
-                "User-Agent": UA,
-                "Accept": "application/json, text/plain, */*",
-                "Referer": f"{self._origin}/",
-                "Origin": self._origin,
-                "sec-fetch-dest": "empty", "sec-fetch-mode": "cors",
-                "sec-fetch-site": "same-origin",
-                "Accept-Language": "pt-BR,pt;q=0.9",
-            })
+        for _ in range(10):
+            try:
+                mtime = os.stat(self._cookies_file).st_mtime_ns
+                hot = mtime != self._cookies_mtime
+            except OSError:
+                mtime = self._cookies_mtime
+                hot = False
+            if self._cookies and not hot:
+                return
+            cookies = load_cookies(self._cookies_file, domain)
+            try:
+                mtime_depois = os.stat(self._cookies_file).st_mtime_ns
+            except OSError:
+                mtime_depois = mtime
+            if mtime_depois == mtime:
+                break
+            mtime = mtime_depois
+        else:
+            # arquivo mudando sem parar: instala o ultimo snapshot mas
+            # zera o mtime p/ a proxima chamada recarregar (nunca
+            # esconde update atras de mtime sincronizado c/ snapshot
+            # stale)
+            mtime = 0
+        self._cookies = cookies
+        self._cookies_mtime = mtime
+        # COOKIE-04: arquivo e a fonte — jar NOVO com dominio/path
+        # reais, trocado de uma vez (swap atomico da referencia):
+        # cookie removido no hot-reload nao segue no jar HTTP e
+        # request concorrente nunca ve jar vazio/parcial.
+        secure = urlparse(self._origin).scheme == "https"
+        self._http.cookies = _jar_canonico(self._cookies, domain,
+                                           secure=secure)
+        self._http.headers.update({
+            "User-Agent": UA,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"{self._origin}/",
+            "Origin": self._origin,
+            "sec-fetch-dest": "empty", "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin",
+            "Accept-Language": "pt-BR,pt;q=0.9",
+        })
 
     def renew_session_cookies(self) -> tuple[int, bool]:
         """Keepalive da sessao logada: GET /api/session rotaciona os
@@ -740,7 +847,18 @@ class MuseClient:
         retorna o status sem levantar, quem chama loga/conta.
         Retorna (status_http, cookies_mudaram). Sincrono (requests):
         chamar via asyncio.to_thread.
+
+        Serializado por instancia (_renew_lock, COOKIE-02): dois
+        renews concorrentes do mesmo client nao intercalam jar/
+        _cookies. O lock do ARQUIVO so e tomado no load inicial e no
+        write final (nao durante o GET): um write_cookies_atomic
+        concorrente nao espera a rede e o merge final, sob o lock por
+        caminho, preserva o update dele.
         """
+        with self._renew_lock:
+            return self._renew_session_cookies_locked()
+
+    def _renew_session_cookies_locked(self) -> tuple[int, bool]:
         self._ensure_http()
         before = dict(self._cookies)
         resp = self._http.get(f"{self._origin}/api/session", timeout=20)
@@ -808,14 +926,17 @@ class MuseClient:
         for name in removals:
             self._cookies.pop(name, None)
         self._cookies.update(updates)
+        # CAS com o snapshot `before`: write concorrente no MESMO
+        # cookie durante o GET nao e sobrescrito/removido pelo merge
         changed = write_cookies_atomic(self._cookies_file, updates,
-                                       removals=removals, domain=domain)
-        if changed:
-            try:
-                self._cookies_mtime = os.stat(
-                    self._cookies_file).st_mtime_ns
-            except OSError:
-                pass
+                                       removals=removals, domain=domain,
+                                       expected=before)
+        # NAO sincroniza _cookies_mtime com o arquivo regravado: o
+        # proximo _ensure_http faz hot-reload e pega tambem um update
+        # concorrente gravado durante o GET (o merge sob lock o
+        # preservou no arquivo, mas _cookies/jar desta instancia nao
+        # o conhecem; sincronizar o mtime o esconderia ate a proxima
+        # escrita externa).
         return status, changed
 
     def _api(self, method: str, path: str, json_body=None, retries: int = 5):

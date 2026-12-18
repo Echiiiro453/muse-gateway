@@ -25,7 +25,13 @@ neste lote — sem encoder stdlib simples e sem marcador textual, cada um
 pediria fixture visual própria; não inferir suporte a partir do png2.
 Caso inconclusivo/suspeito: repetir com `--only <cenario> --repeat N`
 (marcador novo a cada repetição) e registrar o JSONL (amostra, formato,
-resultado) — INCONCLUSIVE_* aborta a rodada, então a repetição é manual.
+resultado). Semântica de parada/exit (TEST-04): AUTH/NETWORK/TIMEOUT e
+INCONCLUSIVE_HTTP (429/5xx transitório) / INCONCLUSIVE_PARTIAL (queda
+pós-emissão) abortam os cenários seguintes com exit 2 — sinal sistêmico,
+continuar só martelaria o backend. INCONCLUSIVE_TOOL / INCONCLUSIVE
+puros são do cenário isolado (sessão nova por cenário, turno encerrado):
+os seguintes rodam, mas a rodada não é conclusiva e o exit é 2 mesmo
+assim. Exit 0 = rodada conclusiva, rejeições (REJECTED_*) incluídas.
 
 Uso:
     python scripts/probe_attachment_acceptance.py --only all
@@ -500,6 +506,7 @@ def classify(error: Exception | None, events: list[str], text: str,
     ACCEPTED_INGESTED 200 + done + marcador no texto (única prova real)
     ACCEPTED_IGNORED  conclusão sem marcador (leitura não comprovada)
     INCONCLUSIVE_TOOL veio client.invoke (sessão nova não deveria)
+    INCONCLUSIVE      message_done com status desconhecido/ausente
     INCONCLUSIVE_PARTIAL texto/eventos sem message_done (queda pós-emissão:
                       marker_found é preservado, mas turno incompleto
                       nunca é sucesso)
@@ -687,6 +694,8 @@ async def main_async(args) -> int:
         out_f = open(args.json_out, "x", encoding="utf-8")
     client = MuseClient(cookies)
     blocked = False
+    inconclusive = False  # INCONCLUSIVE_TOOL/INCONCLUSIVE: nao aborta,
+    # mas a rodada nao e conclusiva (exit 2) — ver docstring do modulo
     exit_code = 0
     json_close_failed = False
     try:
@@ -716,6 +725,12 @@ async def main_async(args) -> int:
                 if out_f:
                     out_f.write(line + "\n")
                     out_f.flush()
+                if rec["classification"] in ("INCONCLUSIVE_TOOL",
+                                              "INCONCLUSIVE"):
+                    # Cenario isolado (sessao nova, turno encerrado):
+                    # nao invalida os seguintes, que continuam rodando;
+                    # so marca a rodada como nao conclusiva (exit 2).
+                    inconclusive = True
                 if rec["classification"] in ("AUTH", "NETWORK", "TIMEOUT",
                                               "INCONCLUSIVE_HTTP",
                                               "INCONCLUSIVE_PARTIAL"):
@@ -725,7 +740,7 @@ async def main_async(args) -> int:
                     break
             if blocked:
                 break
-        exit_code = 2 if blocked else 0
+        exit_code = 2 if blocked or inconclusive else 0
     finally:
         # Fechamento nunca derruba o probe nem vaza: só o tipo da exceção,
         # sem mensagem/traceback (pode embutir token/texto bruto). Falha

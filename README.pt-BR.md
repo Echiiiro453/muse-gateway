@@ -301,6 +301,9 @@ schemas de funcao achatados pelo backend.
 | `MUSE_PRESENCE_ROOTS` | seu `Downloads` | Allowlist de raizes (separadas por `;`) para os comandos de arquivo do node de presenca |
 | `MUSE_WATCHDOG_S` | `120` | Segundos entre probes `identity` do watchdog interno e snapshots de metricas. `0` desliga |
 | `MUSE_WATCHDOG_FAILS` | `3` | Falhas consecutivas do watchdog interno antes de emitir `watchdog_alerta` |
+| `MUSE_RATE_LIMIT_RPM` | `60` | Rate limit por chave API (token bucket, requests/min) nas rotas pesadas de geracao (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/images/generations`); excesso recebe `429` + `Retry-After`. `/healthz`, `/metrics` e `/live` nunca sao limitados. In-memory, reseta no restart. `0` desliga |
+| `MUSE_RATE_LIMIT_BURST` | = RPM | Capacidade do token bucket (burst maximo) por chave API |
+| `MUSE_API_KEYS` | (vazia) | Chaves API extras validas, separadas por virgula, alem da principal (`gateway-api-key.txt`); cada chave tem bucket proprio. Vazia = so a principal. `GET /metrics` tambem expoe contadores `rate_limit` e o consumo estimado de tokens `consumption` in-memory (totais, buckets por dia UTC de 7 dias, top 5 sessoes; reseta no restart) |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
 estatisticas do pool. `GET /debug/tasks` (mesma API key) despeja as stacks
@@ -438,6 +441,14 @@ um marcador presente apenas no anexo. `ACCEPTED_INGESTED` comprova recuperacao
 do marcador; `ACCEPTED_IGNORED` indica leitura nao comprovada, nao descarte
 comprovado. `file_ref` fica `NOT_TESTED`. `--json-out probe-results.json`
 cria arquivo JSONL novo; arquivos existentes nunca sao sobrescritos.
+
+Status do probe: `ACCEPTED_INGESTED`/`ACCEPTED_IGNORED`, `REJECTED_HTTP`/
+`REJECTED_EVENT`, `INCONCLUSIVE_*` (429/5xx e `INCONCLUSIVE_HTTP`, exceto
+5xx no malformed = `REJECTED_HTTP`), `AUTH`/`NETWORK`/`TIMEOUT`, `NOT_TESTED`.
+Exit `0` = rodada conclusiva (rejeicoes incluidas); exit `2` = inconclusivo/
+erro: `AUTH`/`NETWORK`/`TIMEOUT`/`INCONCLUSIVE_HTTP`/`INCONCLUSIVE_PARTIAL`
+abortam os cenarios seguintes, `INCONCLUSIVE_TOOL`/`INCONCLUSIVE` deixam
+rodar mas ainda saem `2`.
 
 Probe do backend (2026-12-17): TXT e PDF valido de uma pagina recuperaram
 os marcadores ocultos. ZIP enviado diretamente pelo client de diagnostico

@@ -36,6 +36,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -282,6 +283,136 @@ def _watchdog_snapshot() -> dict:
     }
 
 
+# ---------- rate limiting por chave API (token bucket in-memory) ----------
+# Single-process: buckets vivem em state["rate_limit_buckets"] e resetam
+# no restart (documentado nos READMEs). Chave do bucket = sha256(token)
+# truncado: a chave crua nunca e guardada nem exposta no /metrics.
+# So rotas pesadas de geracao sao limitadas; /healthz, /metrics, /live,
+# /media/*, GET /v1/models e count_tokens nunca sao.
+_RATE_LIMIT_PATHS = frozenset({
+    "/v1/chat/completions", "/v1/responses", "/v1/messages",
+    "/v1/images/generations",
+})
+_RATE_LIMIT_LOCK = threading.Lock()
+
+
+def _rate_limit_env_int(name: str, default: int,
+                        zero_ok: bool = False) -> int:
+    """Inteiro >= 0 do env p/ rate limit. Fracionario/negativo/
+    invalido NAO vira 0 silencioso (desligaria o limite sem aviso):
+    loga ASCII e cai no default."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        val = math.nan
+    if not math.isfinite(val) or not val.is_integer() or val < 0 \
+            or (val == 0 and not zero_ok):
+        print(f"[rate-limit] {name} invalido ({ascii(raw)}); "
+              f"usando default {default}", flush=True)
+        return default
+    return int(val)
+
+
+def _rate_limit_config() -> tuple[int, int]:
+    """(rpm, burst) do env. MUSE_RATE_LIMIT_RPM default 60, 0 desliga;
+    MUSE_RATE_LIMIT_BURST default = rpm, clampado ao rpm (burst maior
+    que o rpm so afrouxaria o limite alem do configurado)."""
+    rpm = _rate_limit_env_int("MUSE_RATE_LIMIT_RPM", 60, zero_ok=True)
+    if rpm == 0:
+        return 0, 0
+    burst = _rate_limit_env_int("MUSE_RATE_LIMIT_BURST", rpm)
+    return rpm, min(burst, rpm)
+
+
+def _prune_rate_limit_buckets(buckets: dict, burst: int,
+                              mono: float) -> None:
+    """Poda so bucket CHEIO e ocioso ha > 1h. Bucket parcial nunca e
+    podado: request em voo / capacidade consumida nao se perde (a
+    chave removida do env com bucket cheio nao fica ativa p/ sempre)."""
+    if burst < 1:
+        return
+    for old_id in [k for k, b in buckets.items()
+                   if mono - b.get("seen", mono) > 3600
+                   and b.get("tokens", 0) >= float(burst)]:
+        buckets.pop(old_id, None)
+
+
+def _valid_api_keys(state_dict: dict) -> list[str]:
+    """Chave principal (arquivo/--api-key) + extras de MUSE_API_KEYS
+    (csv). Vazia = so a principal: comportamento historico preservado."""
+    keys: list[str] = []
+    main_key = (state_dict.get("api_key") or "").strip()
+    if main_key:
+        keys.append(main_key)
+    for extra in (os.environ.get("MUSE_API_KEYS") or "").split(","):
+        extra = extra.strip()
+        if extra and extra not in keys:
+            keys.append(extra)
+    return keys
+
+
+def _rate_limit_key_id(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def _rate_limit_check(state_dict: dict, token: str,
+                      now: float | None = None) -> int | None:
+    """Consome 1 token do bucket da chave. None = permitido; int =
+    Retry-After em segundos (>= 1) ate o bucket reabrir."""
+    rpm, burst = _rate_limit_config()
+    if rpm <= 0:
+        return None
+    mono = time.monotonic() if now is None else now
+    key_id = _rate_limit_key_id(token)
+    with _RATE_LIMIT_LOCK:
+        buckets: dict = state_dict.setdefault("rate_limit_buckets", {})
+        _prune_rate_limit_buckets(buckets, burst, mono)
+        bucket = buckets.get(key_id)
+        if bucket is None:
+            bucket = {"tokens": float(burst), "updated": mono,
+                      "seen": mono, "rejected": 0}
+            buckets[key_id] = bucket
+        elapsed = max(0.0, mono - bucket["updated"])
+        bucket["tokens"] = min(float(burst),
+                                bucket["tokens"] + elapsed * rpm / 60.0)
+        bucket["updated"] = mono
+        bucket["seen"] = mono
+        if bucket["tokens"] >= 1.0:
+            bucket["tokens"] -= 1.0
+            return None
+        bucket["rejected"] += 1
+        wait = (1.0 - bucket["tokens"]) * 60.0 / rpm
+        return max(1, math.ceil(wait))
+
+
+def _rate_limit_summary(state_dict: dict | None = None,
+                        now: float | None = None) -> dict:
+    """Contadores pro /metrics: sem chave crua, so hash truncado
+    (64 bits). Poda bucket cheio ocioso antes de contar active_keys
+    e AGREGA rejeicoes na colisao do truncamento (+=, nao sobrescreve)."""
+    rpm, burst = _rate_limit_config()
+    buckets = (state_dict if state_dict is not None else state) \
+        .get("rate_limit_buckets") or {}
+    mono = time.monotonic() if now is None else now
+    with _RATE_LIMIT_LOCK:
+        _prune_rate_limit_buckets(buckets, burst, mono)
+        rejected: dict[str, int] = {}
+        for k, b in buckets.items():
+            if b.get("rejected"):
+                rejected[k[:16]] = rejected.get(k[:16], 0) + b["rejected"]
+        return {
+            "enabled": rpm > 0,
+            "rpm": rpm,
+            "burst": burst,
+            "active_keys": len(buckets),
+            "rejected_total": sum(rejected.values()),
+            "rejected_by_key": rejected,
+        }
+
+
 class _BodyTooLarge(Exception):
     """Body excedeu 64MB lendo em chunks (S2 do review seguranca)."""
 
@@ -349,8 +480,8 @@ class GatewayGuard:
         #    muse (validacao fase 2): isencao SO em GET/HEAD com path
         #    exatamente /media/<token de 24 chars urlsafe> — subpath,
         #    metodo estranho ou token malformado caem na checagem de key
-        expected = self.state.get("api_key") or ""
-        if not expected:
+        valid_keys = _valid_api_keys(self.state)
+        if not valid_keys:
             # fail-closed: sem api key configurada, nenhuma requisicao passa
             await self._deny(send, 503,
                              "auth nao inicializada (execute via python server.py)",
@@ -371,9 +502,32 @@ class GatewayGuard:
                 # /live/data caía no access log do uvicorn a cada 1s
                 token = (parse_qs(scope.get("query_string", b"").decode("latin-1"))
                          .get("key") or [""])[0]
-            if not token or not hmac.compare_digest(token, expected):
+            # compara contra TODAS as chaves validas (principal +
+            # MUSE_API_KEYS) acumulando o OR: sem early-exit, o timing
+            # nao vaza qual chave (nem se alguma) bateu
+            matched = False
+            for key in valid_keys:
+                matched |= hmac.compare_digest(token, key)
+            if not token or not matched:
                 await self._deny(send, 401, "api key invalida ou ausente")
                 return
+            # 2b. Rate limiting por chave (token bucket): so POST de
+            # geracao pesada; /healthz, /metrics, /live e /media/*
+            # nunca. Metodo diferente segue p/ o roteador (405) sem
+            # consumir bucket.
+            if scope.get("method") == "POST" \
+                    and path_scope in _RATE_LIMIT_PATHS:
+                retry_after = _rate_limit_check(self.state, token)
+                if retry_after is not None:
+                    await self._deny(
+                        send, 429,
+                        "rate limit excedido para esta api key; "
+                        f"tente novamente em {retry_after}s",
+                        etype="rate_limit_error",
+                        headers=[(b"retry-after",
+                                  str(retry_after).encode())],
+                        extra={"retry_after": retry_after})
+                    return
 
         # 3. Limite de tamanho do body: Content-Length direto; chunked NAO
         #    tem header — conta bytes no receive (achado S2 do review:
@@ -412,12 +566,16 @@ class GatewayGuard:
 
     @staticmethod
     async def _deny(send, code: int, msg: str,
-                    etype: str = "auth_error") -> None:
-        body = json.dumps({"error": {"message": msg, "type": etype,
-                                     "code": code}}).encode()
+                    etype: str = "auth_error", headers: list | None = None,
+                    extra: dict | None = None) -> None:
+        error = {"message": msg, "type": etype, "code": code}
+        if extra:
+            error.update(extra)
+        body = json.dumps({"error": error}).encode()
         await send({"type": "http.response.start", "status": code,
                     "headers": [(b"content-type", b"application/json"),
-                                (b"content-length", str(len(body)).encode())]})
+                                (b"content-length", str(len(body)).encode())]
+                    + list(headers or [])})
         await send({"type": "http.response.body", "body": body})
 
 
@@ -705,6 +863,117 @@ def _usage_anthropic(result: dict | None, text: str | None, calls) -> dict:
         "output_tokens": _output_usage_estimate(text, calls),
         "estimated": True,
     }
+
+
+# ---------- consumo de tokens agregado (in-memory, /metrics) ----------
+# Totais + buckets por dia (UTC, ultimos 7 dias) + top 5 sessoes.
+# In-memory em state["consumption"]: reseta no restart (documentado).
+# Contabilizado 1x por rodada concluida no finally do run_chat_round,
+# sobre o result final (input ja inclui o extra do rescate JSON e o
+# output e o texto final validado: sem dupla contagem do rescate).
+_CONSUMPTION_LOCK = threading.Lock()
+_CONSUMPTION_DAYS = 7
+_CONSUMPTION_MAX_SESSIONS = 500
+
+
+def _consumption_store(state_dict: dict | None = None) -> dict:
+    store = (state_dict if state_dict is not None else state) \
+        .setdefault("consumption", {})
+    store.setdefault("input_tokens", 0)
+    store.setdefault("output_tokens", 0)
+    store.setdefault("requests", 0)
+    store.setdefault("days", {})
+    store.setdefault("sessions", {})
+    return store
+
+
+def _consumption_prune_days(store: dict, today) -> None:
+    cutoff = (today - timedelta(days=_CONSUMPTION_DAYS - 1)).isoformat()
+    for day in [d for d in store["days"] if d < cutoff]:
+        store["days"].pop(day, None)
+
+
+def _record_consumption(input_tokens: int, output_tokens: int,
+                        session_id: str | None = None,
+                        now: float | None = None,
+                        state_dict: dict | None = None) -> None:
+    """Soma uma rodada ao agregado. Nunca levanta: metrica nao pode
+    derrubar turno."""
+    try:
+        inp = max(0, int(input_tokens or 0))
+        out = max(0, int(output_tokens or 0))
+        if not inp and not out:
+            return
+        ts = time.time() if now is None else now
+        today = datetime.fromtimestamp(ts, tz=timezone.utc).date()
+        with _CONSUMPTION_LOCK:
+            store = _consumption_store(state_dict)
+            store["input_tokens"] += inp
+            store["output_tokens"] += out
+            store["requests"] += 1
+            day = store["days"].setdefault(today.isoformat(), {
+                "input_tokens": 0, "output_tokens": 0, "requests": 0})
+            day["input_tokens"] += inp
+            day["output_tokens"] += out
+            day["requests"] += 1
+            _consumption_prune_days(store, today)
+            if session_id:
+                sess = store["sessions"].setdefault(str(session_id), {
+                    "input_tokens": 0, "output_tokens": 0, "requests": 0})
+                sess["input_tokens"] += inp
+                sess["output_tokens"] += out
+                sess["requests"] += 1
+                if len(store["sessions"]) > _CONSUMPTION_MAX_SESSIONS:
+                    # teto de memoria: fica so com as 200 maiores sessoes
+                    top = sorted(
+                        store["sessions"].items(),
+                        key=lambda kv: kv[1]["input_tokens"]
+                        + kv[1]["output_tokens"], reverse=True)[:200]
+                    store["sessions"] = dict(top)
+    except Exception as e:
+        print(f"[metrics] falha no registro de consumo: {e!r}",
+              flush=True)
+
+
+def _consumption_summary(state_dict: dict | None = None,
+                         now: float | None = None) -> dict:
+    """Snapshot pro /metrics: session_id truncado em 8 chars, sem
+    conteudo de conversa."""
+    ts = time.time() if now is None else now
+    today = datetime.fromtimestamp(ts, tz=timezone.utc).date()
+    with _CONSUMPTION_LOCK:
+        store = _consumption_store(state_dict)
+        _consumption_prune_days(store, today)
+        days = {
+            day: {**vals,
+                  "total_tokens": vals["input_tokens"]
+                  + vals["output_tokens"]}
+            for day, vals in sorted(store["days"].items())
+        }
+        top_sessions = [
+            {"session_id": sid[:8],
+             "input_tokens": vals["input_tokens"],
+             "output_tokens": vals["output_tokens"],
+             "total_tokens": vals["input_tokens"]
+             + vals["output_tokens"],
+             "requests": vals["requests"]}
+            for sid, vals in sorted(
+                store["sessions"].items(),
+                key=lambda kv: kv[1]["input_tokens"]
+                + kv[1]["output_tokens"], reverse=True)[:5]
+        ]
+        return {
+            "estimated": True,
+            "total": {
+                "input_tokens": store["input_tokens"],
+                "output_tokens": store["output_tokens"],
+                "total_tokens": store["input_tokens"]
+                + store["output_tokens"],
+                "requests": store["requests"],
+            },
+            "days": days,
+            "top_sessions": top_sessions,
+        }
 
 
 # ---------------- sessao / client ----------------
@@ -4742,6 +5011,19 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             _journal_append({"ev": "end", "id": turn_id, "ts": time.time(),
                              "ok": ok})
             _metrics_turn(turn_id, _t_start, ok, protocol, session, pck)
+            # consumo agregado (/metrics): 1x por rodada CONCLUIDA, sobre
+            # o result final de todos os protocolos (chat/messages/
+            # responses/images, stream e nao-stream). input_tokens ja
+            # inclui o extra do rescate JSON e text e o final validado,
+            # entao o rescate nao e contado em dobro. Rodada com erro/
+            # cancelamento nao entra (usage parcial desconhecido).
+            if ok and (result.get("text") or result.get("calls")
+                       or result.get("input_tokens")):
+                _record_consumption(
+                    _result_input_tokens(result),
+                    _output_usage_estimate(result.get("text"),
+                                           result.get("calls")),
+                    session_id=session)
 
 
 def _parse_params(params_json) -> dict:
@@ -6087,7 +6369,9 @@ async def metrics_endpoint(tail: int = 100):
     mais antigos fora do calculo)."""
     hist = state.get("metrics_history")
     if hist is None:
-        return {"error": "historico nao inicializado"}
+        return {"error": "historico nao inicializado",
+                "rate_limit": _rate_limit_summary(),
+                "consumption": _consumption_summary()}
     try:
         tail = int(tail)  # chamada direta (HTTP valida antes com 422)
     except (TypeError, ValueError):
@@ -6115,6 +6399,8 @@ async def metrics_endpoint(tail: int = 100):
 
     return {"now": now, "tail": len(recs), "truncado": truncado,
             "agregados": {"5min": _agg(300), "1h": _agg(3600)},
+            "rate_limit": _rate_limit_summary(),
+            "consumption": _consumption_summary(),
             "registros": recs}
 
 

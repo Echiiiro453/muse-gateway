@@ -533,3 +533,56 @@ def test_falha_no_close_do_json_out_exit_2(tmp_path, monkeypatch, capsys):
     assert "OSError" in output.err
     assert "segredo" not in output.out + output.err
     assert "Traceback" not in output.err
+
+
+# ---------- semantica INCONCLUSIVE: parada vs continuacao (TEST-04) ----------
+# INCONCLUSIVE_HTTP aborta: coberto por
+# test_500_fora_do_malformed_inconclusivo_e_aborta. Abaixo, PARTIAL
+# aborta e TOOL/INCONCLUSIVE puros continuam com exit 2.
+
+def _fake_primeiro_cenario(monkeypatch, eventos_primeiro):
+    class Fake(_FakeClient):
+        def __init__(self, cookies):
+            super().__init__()
+            self.n = 0
+
+        async def chat(self, sid, prompt, items=None, timeout=None,
+                       idle_timeout=None, _retries=2):
+            self.n += 1
+            self.chats.append({"items": items})
+            eventos = eventos_primeiro if self.n == 1 else [
+                _ev("delta.message_done", {"status": "completed"})]
+            for ev in eventos:
+                yield ev
+
+        async def close(self):
+            pass
+    monkeypatch.setattr(probe, "MuseClient", Fake)
+
+
+def test_inconclusive_partial_aborta_cenarios_seguintes(monkeypatch, capsys):
+    _fake_primeiro_cenario(monkeypatch, [
+        _ev("delta.text_append", {"text": "parcial sem done"})])
+    assert asyncio.run(probe.main_async(_args(only="all"))) == 2
+    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(recs) == 1  # abortou no primeiro cenario (txt)
+    assert recs[0]["scenario"] == "txt"
+    assert recs[0]["classification"] == "INCONCLUSIVE_PARTIAL"
+
+
+@pytest.mark.parametrize("eventos_primeiro,esperado", [
+    ([_ev("client.invoke", {}),
+      _ev("delta.message_done", {"status": "completed"})],
+     "INCONCLUSIVE_TOOL"),
+    ([_ev("delta.message_done", {"status": None})], "INCONCLUSIVE"),
+])
+def test_inconclusive_isolado_continua_mas_exit_2(
+        monkeypatch, capsys, eventos_primeiro, esperado):
+    _fake_primeiro_cenario(monkeypatch, eventos_primeiro)
+    # cenarios seguintes rodam (sessao nova por cenario), mas a rodada
+    # nao e conclusiva: exit 2, nao 0
+    assert asyncio.run(probe.main_async(_args(only="all"))) == 2
+    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["scenario"] for r in recs] == list(probe._SCENARIOS)
+    assert recs[0]["classification"] == esperado
+    assert recs[1]["classification"] == "ACCEPTED_IGNORED"

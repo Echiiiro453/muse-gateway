@@ -81,9 +81,19 @@ nome inválido, tipos não string e preservação do arquivo após rejeição.
   (Windows herda a ACL do diretório — documentado na seção LIMITACOES)
 - [x] Manter `fsync`, substituição atômica e limpeza em falha (cleanup em
   `finally` só do tmp criado por esta chamada).
-- [ ] Reproduzir atualização concorrente antes de escolher lock ou outro
+- [x] Reproduzir atualização concorrente antes de escolher lock ou outro
   mecanismo contra perda de updates.
-  **Deferido:** single-process; last-writer-wins registrado em LIMITACOES.
+  **Feito:** lock de threads por arquivo (`_cookie_file_lock`, chave =
+  caminho real normalizado) serializa o ciclo leitura–merge–escrita de
+  `write_cookies_atomic` entre instâncias do mesmo processo e cobre a
+  leitura de `load_cookies`; `renew_session_cookies` serializa por
+  instância (`_renew_lock`, ordem instância → arquivo) sem segurar o
+  lock do arquivo durante o GET, e não sincroniza mais o mtime após
+  gravar (hot-reload seguinte enxerga update concorrente). Testes
+  determinísticos `test_write_concorrente_dois_updates_sem_perda`
+  (barreira no `os.replace` força o overlap) e
+  `test_renew_e_write_concorrentes_preservam_ambos` (Event no GET).
+  Cross-process segue last-writer-wins — ver LIMITACOES.
 
 **Base:** `muse/client.py::write_cookies_atomic`: usa `open(tmp, "w")`
 e `os.replace`; atomicidade da substituição não garante permissões nem
@@ -250,6 +260,16 @@ comprovada. Não ampliar a allowlist só porque um formato passou direto no back
   da conclusão sobre suporte ao formato.
   (novo status `INCONCLUSIVE_HTTP`; 400 segue `REJECTED_HTTP`; `http_status`
   é campo próprio do registro)
+- [x] Semântica de parada/exit dos `INCONCLUSIVE_*` travada em teste:
+  `INCONCLUSIVE_HTTP`/`INCONCLUSIVE_PARTIAL` (sinal sistêmico) abortam os
+  cenários seguintes com exit 2; `INCONCLUSIVE_TOOL`/`INCONCLUSIVE` puros
+  (cenário isolado, sessão nova, turno encerrado) deixam os seguintes
+  rodarem, mas a rodada sai 2 — antes saía 0, como se conclusiva fosse.
+  (`test_inconclusive_partial_aborta_cenarios_seguintes`,
+  `test_inconclusive_isolado_continua_mas_exit_2`; HTTP já coberto por
+  `test_500_fora_do_malformed_inconclusivo_e_aborta`.) Contrato externo
+  (status + exit 0 conclusivo / 2 inconclusivo-erro, incl. a quebra
+  429/5xx exit 0 → exit 2 + parada) documentado nos READMEs EN/PT-BR.
 
 **Já coberto:** malformed enviado de verdade, erro/setup/auth/timeout,
 precedência de erros, PDF/xref, output sem segredo, arquivo existente preservado,
@@ -321,20 +341,26 @@ aparecer em produção:
   não pendura (o gateway sintetiza finish/`[DONE]`), mas truncamento é
   tratado como resposta completa e a geração órfã pode continuar no
   backend por um tempo. Mesmo trade-off já aceito em grace/media tail.
-- **`write_cookies_atomic` não tem lock cross-process.** Dois escritores
-  concorrentes fazem last-writer-wins; remoção pode ser ressuscitada por
-  escritor com snapshot stale. O gateway roda single-process; risco real
-  só se o operador editar o arquivo durante um renew.
+- **`write_cookies_atomic` tem lock de threads, não cross-process.**
+  Dentro do processo, o lock por arquivo (`_cookie_file_lock`) serializa
+  leitura–merge–escrita e nenhum update se perde (COOKIE-02, com teste
+  determinístico). Entre processos — ou alias por hardlink, cujo caminho
+  real difere — dois escritores ainda fazem last-writer-wins e remoção
+  pode ser ressuscitada por escritor com snapshot stale. O gateway roda
+  single-process; risco real só se o operador editar o arquivo durante
+  um renew ou um segundo processo escrever no mesmo cookie file.
 - **Windows ignora `0o600`.** O `os.replace` troca a ACL do arquivo pela
   herdada do diretório; diretório com ACL frouxa pode alargar acesso ao
   segredo. Manter o diretório de cookies com ACL restrita.
-- **Client de keepalive sem lock de concorrência (REVIEW-01 menor 5).**
-  `_ensure_http`/`_http.get`/`_purgar_do_jar`/escrita de `_cookies` em
-  `renew_session_cookies` não têm lock entre si. Sem impacto hoje: o
-  client é dedicado ao keepalive (`server.py:209`, renew a cada 600s,
-  um por vez via `to_thread`). Revisitar — com lock em torno do renew
-  — se esse client passar a ser compartilhado entre threads/`to_thread`
-  concorrentes (ex.: renew simultâneo com `_api` no mesmo client).
+- **Renew serializado por instância; jar compartilhado segue sem lock
+  (REVIEW-01 menor 5, parcial).** `renew_session_cookies` roda sob
+  `_renew_lock` da instância e o arquivo sob o lock por caminho, então
+  renew×renew e renew×write concorrentes não perdem update. O que segue
+  sem lock é compartilhar o MESMO client entre renew e `_api`/`_ensure_http`
+  em threads concorrentes: o swap de jar do hot-reload pode intercalar
+  com a purga do renew. Sem impacto hoje: o client de keepalive é
+  dedicado (`server.py:209`, renew a cada 600s, um por vez via
+  `to_thread`). Revisitar se esse client passar a ser compartilhado.
 - **Comentário "sem DNS" impreciso no `e2e_smoke` (REVIEW-01 menor 4).**
   `_is_loopback_base` aceita `localhost`, que resolve via hosts/DNS —
   o comentário em `scripts/e2e_smoke.py` ("só loopback literal (sem
@@ -343,6 +369,18 @@ aparecer em produção:
   bloqueado). Não corrigido neste ciclo: mudança só de comentário não
   justifica tocar o arquivo; corrigir o comentário (e avaliar remover
   `localhost`) na próxima mexida nele.
+- **Estimativa de tokens sem margem medida contra o backend.** O usage
+  reportado é heurística `ceil(chars/4)` (`server.estimate_tokens` e o
+  fallback em `muse/responses_bridge.py`); o backend não reporta tokens
+  reais, então não há margem de erro medida — nem sinal (sub/superestima)
+  nem magnitude, e ela varia com idioma/código/JSON. Não tratar o usage
+  como medição. Como medir quando houver dado real: se algum dia o
+  backend expuser contagem (evento/usage no stream) ou houver tokenizer
+  equivalente ao do modelo, coletar pares (texto, tokens reais) de
+  prompts/respostas representativos, comparar com `ceil(chars/4)`
+  (razão estimado/real: mediana e p95 por tipo de conteúdo) e só então
+  calibrar o divisor ou registrar a margem. Sem esse dado, qualquer
+  ajuste do divisor é chute.
 
 ## 5. Ordem sugerida e verificação
 
