@@ -825,13 +825,13 @@ def test_fallback_set_cookie_unido_dois_headers(capsys):
     # expiraria o cookie errado), e a virgula do Expires nao divide.
     resp = types.SimpleNamespace(headers={
         "Set-Cookie": "sess=NEW; Path=/, other=; Path=/; Max-Age=0"})
-    pares, expirados = client_mod._parse_set_cookies(resp)
+    pares, expirados, _expiries = client_mod._parse_set_cookies(resp)
     assert pares == {"sess": "NEW", "other": ""}
     assert expirados == {"other"}
     resp = types.SimpleNamespace(headers={"Set-Cookie": (
         "sess=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/, "
         "fresh=X; Path=/")})
-    pares, expirados = client_mod._parse_set_cookies(resp)
+    pares, expirados, _expiries = client_mod._parse_set_cookies(resp)
     assert pares == {"sess": "", "fresh": "X"}
     assert expirados == {"sess"}
     assert "Set-Cookie unido no fallback" in capsys.readouterr().out

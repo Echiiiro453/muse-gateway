@@ -69,6 +69,81 @@ _COOKIE_DOMAIN = "muse.ai"
 _HTTPONLY_PREFIX = "#HttpOnly_"
 _COOKIE_NAME_SEPS = set('()<>@,;:\"/[]?={}')
 
+# ONETAP-01 (roubo muse2api, MIT czg86389-hub/muse2api): renovacao
+# silenciosa via One-Tap nativo. hatch_sess vive ~30d (o GET
+# /api/session so rotaciona o hatch_vml de ~48h), device ~30d e o
+# __Host-hatch_one_tap ~90d; os thresholds abaixo abrem a janela de
+# renovacao antes do vencimento. Cookies efemeros do handshake
+# /api/auth/native/* nunca sao persistidos (janela de ~10min; no
+# arquivo virariam residuo expirado). Gate: MUSE_ONETAP_RENEW=0
+# desativa tudo, incluindo o retry apos 401 do keepalive.
+ONE_TAP_COOKIE = "__Host-hatch_one_tap"
+DEVICE_COOKIE = "hatch_native_auth_device"
+EPHEMERAL_AUTH_COOKIES = frozenset({
+    "hatch_native_auth_csrf",
+    "hatch_native_auth_state",
+    "hatch_native_auth_temp",
+    "hatch_native_auth_save_login",
+    "hatch_native_auth_provider_sso",
+    "hatch_native_auth_provider_disclosure",
+    "hatch_native_auth_provider_completion",
+    "oauth_csrf_token",
+    "hatch_post_login_oauth_url",
+})
+SESS_RENEW_THRESHOLD = 15 * 86400
+DEVICE_RENEW_THRESHOLD = 15 * 86400
+ONETAP_RENEW_THRESHOLD = 30 * 86400
+
+
+def _onetap_enabled() -> bool:
+    return (os.environ.get("MUSE_ONETAP_RENEW") or "1").strip() != "0"
+
+
+def _expiry_pos(valor) -> float | None:
+    try:
+        exp = float(valor)
+    except (TypeError, ValueError):
+        return None
+    return exp if exp > 0 else None
+
+
+def needs_one_tap_renewal(expires: dict | None, now=None,
+                          cookies: dict | None = None) -> bool:
+    """True se o One-Tap deve renovar agora (logica do store.py do
+    muse2api). Requer o cookie one-tap presente e nao expirado;
+    dispara sem hatch_sess, ou com hatch_sess/device a <15d do fim,
+    ou one-tap a <30d. `expires` e nome->expiry unix (so >0, ver
+    cookies_expiry); `cookies`, quando dado, e a fonte da PRESENCA
+    (cookie de sessao com expiry 0 nao aparece em `expires` e nao
+    pode ser confundido com ausente). Sem `cookies`, a presenca e
+    inferida das chaves de `expires`."""
+    exp = expires or {}
+    if cookies is not None:
+        if not cookies.get(ONE_TAP_COOKIE):
+            return False
+    elif ONE_TAP_COOKIE not in exp:
+        return False
+    agora = time.time() if now is None else float(now)
+    ot_exp = _expiry_pos(exp.get(ONE_TAP_COOKIE))
+    if ot_exp is not None and ot_exp <= agora:
+        return False  # one-tap morto: renovar nao adianta
+    if cookies is not None:
+        if not cookies.get("hatch_sess"):
+            return True
+    elif "hatch_sess" not in exp:
+        return True
+    sess_exp = _expiry_pos(exp.get("hatch_sess"))
+    if sess_exp is not None and sess_exp - agora < SESS_RENEW_THRESHOLD:
+        return True
+    if cookies is None or cookies.get(DEVICE_COOKIE):
+        dev_exp = _expiry_pos(exp.get(DEVICE_COOKIE))
+        if dev_exp is not None \
+                and dev_exp - agora < DEVICE_RENEW_THRESHOLD:
+            return True
+    if ot_exp is not None and ot_exp - agora < ONETAP_RENEW_THRESHOLD:
+        return True
+    return False
+
 # COOKIE-02 (concorrencia): lock de THREADS por arquivo de cookies,
 # serializando o ciclo leitura-merge-escrita de write_cookies_atomic
 # entre instancias/threads do MESMO processo (sem ele, dois escritores
@@ -367,8 +442,9 @@ _SET_COOKIE_UNIDO_RE = re.compile(
     r", (?=[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)")
 
 
-def _parse_set_cookies(resp, domain: str | None = None) -> tuple[dict, set]:
-    """(pares nome->valor, nomes expirados) dos Set-Cookie crus.
+def _parse_set_cookies(resp, domain: str | None = None) -> tuple[dict, set, dict]:
+    """(pares nome->valor, nomes expirados, expiries nome->unix) dos
+    Set-Cookie crus.
 
     Max-Age <= 0 ou Expires no passado = expirado (remocao). Valor
     entre aspas e desembrulhado. Domain= que nao casa com o host
@@ -378,11 +454,16 @@ def _parse_set_cookies(resp, domain: str | None = None) -> tuple[dict, set]:
     Path explicito != "/" idem (RFC 6265 expira so o trio
     nome/dominio/caminho; o jar canonico e Path=/): loga e ignora
     o par, sem tratar como remocao global. Sem header (fake de
-    teste): ({}, set())."""
+    teste): ({}, set(), {}). O terceiro retorno carrega o vencimento
+    futuro de cada cookie (Max-Age ou Expires) — o write usa para
+    gravar o campo Netscape certo (o campo velho ficava obsoleto e
+    o load descartava cookie vivo)."""
     from email.utils import parsedate_to_datetime
     pares: dict = {}
     expirados: set = set()
+    expiries: dict = {}
     for header in _set_cookie_headers(resp):
+        expira_ts = None
         partes = header.split(";")
         primeiro = partes[0].strip() if partes else ""
         if "=" not in primeiro:
@@ -404,16 +485,23 @@ def _parse_set_cookies(resp, domain: str | None = None) -> tuple[dict, set]:
                 caminho_attr = attr_valor
             elif chave == "max-age":
                 try:
-                    expirado = expirado or int(attr_valor) <= 0
+                    ma = int(attr_valor)
                 except ValueError:
-                    pass
+                    ma = 0
+                if ma <= 0:
+                    expirado = True
+                else:
+                    expira_ts = time.time() + ma
             elif chave == "expires" and attr_valor:
                 try:
                     quando = parsedate_to_datetime(attr_valor)
                 except (TypeError, ValueError):
                     quando = None
-                if quando is not None and quando.timestamp() <= time.time():
-                    expirado = True
+                if quando is not None:
+                    if quando.timestamp() <= time.time():
+                        expirado = True
+                    else:
+                        expira_ts = quando.timestamp()
         if dominio_attr is not None:
             campo = dominio_attr.strip().lower().lstrip(".")
             host = (domain or _COOKIE_DOMAIN).strip().lower().lstrip(".")
@@ -434,14 +522,18 @@ def _parse_set_cookies(resp, domain: str | None = None) -> tuple[dict, set]:
         # expiracao anterior na mesma resposta)
         if expirado:
             expirados.add(name)
+            expiries.pop(name, None)  # morto nao carrega expiry
         else:
             expirados.discard(name)
-    return pares, expirados
+            if expira_ts is not None:
+                expiries[name] = expira_ts
+    return pares, expirados, expiries
 
 
 def write_cookies_atomic(path: str, updates: dict, removals=None,
                          domain: str | None = None,
-                         expected: dict | None = None) -> bool:
+                         expected: dict | None = None,
+                         expiries: dict | None = None) -> bool:
     """Merge de cookies rotacionados no arquivo Netscape, atomicamente.
 
     Preserva comentarios, ordem e os 7 campos de cada linha existente
@@ -470,12 +562,13 @@ def write_cookies_atomic(path: str, updates: dict, removals=None,
     """
     with _cookie_file_lock(path):
         return _write_cookies_atomic_locked(path, updates, removals,
-                                            domain, expected)
+                                            domain, expected, expiries)
 
 
 def _write_cookies_atomic_locked(path: str, updates: dict, removals=None,
                                  domain: str | None = None,
-                                 expected: dict | None = None) -> bool:
+                                 expected: dict | None = None,
+                                 expiries: dict | None = None) -> bool:
     updates = _filtrar_cookies_validos(updates, "write")
     remover: set[str] = set()
     for name in removals or []:
@@ -537,9 +630,22 @@ def _write_cookies_atomic_locked(path: str, updates: dict, removals=None,
                 continue  # COOKIE-04: linha some junto com o jar
             if name in updates:
                 seen.add(name)
+                mudou_linha = False
                 if parts[6] != updates[name]:
                     parts[6] = updates[name]
                     changed = True
+                    mudou_linha = True
+                # ONETAP-01: expiry do update substitui o campo velho —
+                # sem isso o arquivo acumula vencimento obsoleto e o
+                # load descarta cookie vivo (hatch_vml ficava "morto"
+                # no disco enquanto vivo no jar).
+                nova_exp = _expiry_pos((expiries or {}).get(name))
+                if nova_exp is not None \
+                        and _expiry_pos(parts[4]) != nova_exp:
+                    parts[4] = str(int(nova_exp))
+                    changed = True
+                    mudou_linha = True
+                if mudou_linha:
                     line = "\t".join(parts)
         out_lines.append(line)
     alvo = _dominio_seguro(_COOKIE_DOMAIN if domain is None else domain)
@@ -554,8 +660,11 @@ def _write_cookies_atomic_locked(path: str, updates: dict, removals=None,
                 continue
             # IP nao leva ponto inicial (linha invalida p/ origem IP)
             prefixo = "" if _eh_ip(alvo) else "."
+            exp_nova = _expiry_pos((expiries or {}).get(name))
             out_lines.append(
-                f"{prefixo}{alvo}\tTRUE\t/\tTRUE\t0\t{name}\t{value}")
+                f"{prefixo}{alvo}\tTRUE\t/\tTRUE\t"
+                f"{int(exp_nova) if exp_nova is not None else 0}"
+                f"\t{name}\t{value}")
             changed = True
     if not changed:
         return False
@@ -846,6 +955,11 @@ class MuseClient:
         # adquirido dentro do renew — ordem fixa instancia -> arquivo,
         # nunca o inverso, sem deadlock com load/write avulsos.
         self._renew_lock = threading.RLock()
+        # ONETAP-01: ultimo resultado do One-Tap e ultimo corpo
+        # assigned do /api/session (expostos no /healthz via
+        # keepalive_client). None ate a primeira tentativa/resposta.
+        self.last_one_tap: dict | None = None
+        self.last_session_info: dict | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._reader_task: asyncio.Task | None = None
         self._closed = False
@@ -948,18 +1062,60 @@ class MuseClient:
 
     def _renew_session_cookies_locked(self) -> tuple[int, bool]:
         self._ensure_http()
+        # ONETAP-01 (roubo muse2api): renovacao proativa do One-Tap
+        # quando hatch_sess/device <15d ou one_tap <30d do fim. Sem
+        # __Host-hatch_one_tap no jar isso e no-op (False rapido).
+        if _onetap_enabled():
+            try:
+                if needs_one_tap_renewal(self.cookies_expiry(),
+                                         cookies=self._cookies):
+                    self.renew_one_tap()
+            except Exception:
+                pass
         before = dict(self._cookies)
-        resp = self._http.get(f"{self._origin}/api/session", timeout=20)
+        resp = self._renew_get()
         status = int(resp.status_code)
+        # 401 com one_tap disponivel = hatch_sess venceu sem threshold
+        # ter pegado (arquivo antigo, relogin externo): uma chance de
+        # renovar via One-Tap e repetir o GET. muse2api renew_session.
+        if (status == 401 and _onetap_enabled()
+                and ONE_TAP_COOKIE in self._cookies):
+            ot = self.renew_one_tap()
+            if ot.get("ok"):
+                resp = self._renew_get()
+                status = int(resp.status_code)
         if status != 200:
             return status, False
+        # ONETAP-01: corpo assigned -> vm_state/wake (parse antes do
+        # early-return de merge vazio: renew sem rotacao de cookies
+        # ainda deve acordar VM adormecida e expor session_info).
+        try:
+            sj = resp.json()
+        except Exception:
+            sj = None
+        if isinstance(sj, dict) and sj.get("status") == "assigned":
+            vm_id = sj.get("vm_id")
+            vm_state = sj.get("vm_state")
+            self.last_session_info = {"vm_id": vm_id,
+                                      "vm_state": vm_state,
+                                      "at": time.time()}
+            if (vm_state and vm_state != "RUNNING"
+                    and vm_state != "DISABLED" and vm_id):
+                try:
+                    self._api("POST", "/api/hatch/vm/wake",
+                              {"vm_id": vm_id, "retry_count": 0,
+                               "connect_attempt_id": uuid.uuid4().hex},
+                              retries=1)
+                except Exception:
+                    pass
         # O requests JA mergeou o Set-Cookie em self._http.cookies
         # durante o get() — validar so arquivo/_cookies nao basta:
         # invalido/expirado tem que sair do jar real (todas as
         # variantes dominio/path) antes de computar removals.
         domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
         secure = urlparse(self._origin).scheme == "https"
-        pares_header, expirados = _parse_set_cookies(resp, domain)
+        pares_header, expirados, expiries = \
+            _parse_set_cookies(resp, domain)
         raw_rotated = _response_cookies(resp)
         # header cru cobre o que resp.cookies perde (expirado some do
         # jar da resposta; invalido pode nem entrar nele)
@@ -1018,7 +1174,8 @@ class MuseClient:
         # cookie durante o GET nao e sobrescrito/removido pelo merge
         changed = write_cookies_atomic(self._cookies_file, updates,
                                        removals=removals, domain=domain,
-                                       expected=before)
+                                       expected=before,
+                                       expiries=expiries)
         # Resync FORCADO do disco (sob _renew_lock), mudou ou nao:
         # o CAS pode ter pulado tudo (update vazio + removal
         # divergente do expected => sem regravar, mtime intacto) e
@@ -1033,6 +1190,210 @@ class MuseClient:
         # fica o pos-load.
         self._install_cookies_from_disk_locked()
         return status, changed
+
+    def _renew_get(self):
+        """GET /api/session do ciclo de renew (helper p/ o retry pos
+        One-Tap). Mesmo contrato do GET anterior: timeout 20."""
+        return self._http.get(f"{self._origin}/api/session", timeout=20)
+
+    def cookies_expiry(self) -> dict:
+        """Expiry unix por cookie (so >0) direto do arquivo Netscape
+        (fonte da verdade), sob o lock de arquivo. O load normal
+        descarta expirados e nao expõe vencimento; o One-Tap precisa
+        dos dias restantes de hatch_sess/device/one_tap."""
+        out: dict = {}
+        try:
+            with _cookie_file_lock(self._cookies_file):
+                with open(self._cookies_file, encoding="utf-8") as f:
+                    for line in f:
+                        if not line.strip():
+                            continue
+                        if line.startswith("#") and not line.startswith(
+                                _HTTPONLY_PREFIX):
+                            continue
+                        parts = line.rstrip("\r\n").split("\t")
+                        if len(parts) != 7:
+                            continue
+                        if not _dominio_corresponde(parts[0],
+                                                    _COOKIE_DOMAIN):
+                            continue
+                        exp = _expiry_pos(parts[4])
+                        if exp is None:
+                            continue
+                        # ultima linha do nome vence (como no load)
+                        out[parts[5]] = exp
+        except OSError:
+            pass
+        return out
+
+    def _onetap_prune(self, motivo: str) -> dict:
+        """Falha de auth do One-Tap (2FA/unavailable/sem candidato):
+        o cookie one_tap nao serve mais pra renovar (muse2api faz o
+        mesmo prune p/ nao loopar). Remove de jar/_cookies/arquivo e
+        segue sem levantar."""
+        print(f"[onetap] cookie one_tap podado: {motivo}", flush=True)
+        try:
+            jar = getattr(self._http, "cookies", None)
+            _purgar_do_jar(jar, {ONE_TAP_COOKIE})
+        except Exception:
+            pass
+        antes = dict(self._cookies)
+        self._cookies.pop(ONE_TAP_COOKIE, None)
+        try:
+            write_cookies_atomic(self._cookies_file, {},
+                                 removals=[ONE_TAP_COOKIE],
+                                 domain=_COOKIE_DOMAIN, expected=antes)
+        except Exception:
+            pass
+        resultado = {"ok": False, "reason": motivo, "pruned": True}
+        self.last_one_tap = resultado
+        return resultado
+
+    def renew_one_tap(self) -> dict:
+        """ONETAP-01 (roubo muse2api, MIT): renovacao silenciosa da
+        sessao via /api/auth/native/{restart,saved-accounts,
+        one-tap-login} — reemite hatch_sess (+30d),
+        __Host-hatch_one_tap (+90d) e device (+30d) sem relogin.
+        Requer o cookie one_tap no jar; sem ele e no-op dormente.
+        Nunca levanta; registra self.last_one_tap."""
+        info = {"ok": False, "reason": None}
+        self.last_one_tap = info
+        if not _onetap_enabled():
+            info["reason"] = "desativado (MUSE_ONETAP_RENEW=0)"
+            return info
+        self._ensure_http()
+        if not self._cookies.get(ONE_TAP_COOKIE):
+            info["reason"] = "sem __Host-hatch_one_tap no jar"
+            return info
+        flow = {k: v for k, v in self._cookies.items()
+                if v and k not in ("hatch_sess", "hatch_vml")}
+        # Sessao requests FRESCA com so o flow jar: os POSTs nativos
+        # conflitam com hatch_sess/hatch_vml (muse2api limpa antes);
+        # mandar pelo jar da instancia enviaria os dois de volta.
+        s = requests.Session()
+        s.headers.update({
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/135.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+            "Origin": "https://muse.ai",
+            "Referer": "https://muse.ai/login",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        })
+        domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
+        expiries: dict = {}
+
+        def _harvest(resp) -> dict:
+            """Set-Cookie da resposta -> (validos, expiries novos)."""
+            pares, expirados, exps = _parse_set_cookies(resp, domain)
+            expiries.update(exps)
+            return _filtrar_cookies_validos(pares, "onetap")
+
+        try:
+            r1 = s.post(f"{self._origin}/api/auth/native/restart",
+                        json={}, cookies=dict(flow), timeout=15,
+                        allow_redirects=False)
+            if r1.status_code not in (200, 201):
+                info["reason"] = f"restart HTTP {r1.status_code}"
+                return info
+            try:
+                j1 = r1.json()
+            except ValueError:
+                info["reason"] = "restart sem JSON"
+                return info
+            csrf = j1.get("csrf_token")
+            saved = j1.get("saved_accounts")
+            if not (isinstance(csrf, str) and csrf):
+                info["reason"] = "restart sem csrf_token"
+                return info
+            if not isinstance(saved, list) or not saved:
+                r2 = s.post(f"{self._origin}/api/auth/native/saved-accounts",
+                            json={}, cookies=dict(flow),
+                            headers={"X-Hatch-CSRF-Token": csrf},
+                            timeout=15, allow_redirects=False)
+                if r2.status_code != 200:
+                    info["reason"] = \
+                        f"saved-accounts HTTP {r2.status_code}"
+                    return info
+                try:
+                    j2 = r2.json()
+                except ValueError:
+                    info["reason"] = "saved-accounts sem JSON"
+                    return info
+                saved = j2.get("saved_accounts")
+            cand = None
+            for item in saved if isinstance(saved, list) else []:
+                if (isinstance(item, dict)
+                        and isinstance(item.get("saved_account_id"), str)
+                        and item["saved_account_id"]
+                        and item.get("one_tap_available", True) is not False):
+                    cand = item
+                    break
+            if not cand:
+                return self._onetap_prune("sem saved_account candidato")
+            r3 = s.post(f"{self._origin}/api/auth/native/one-tap-login",
+                        json={"saved_account_id": cand["saved_account_id"],
+                              "security_key_related_origins": False},
+                        cookies=dict(flow),
+                        headers={"X-Hatch-CSRF-Token": csrf},
+                        timeout=20, allow_redirects=False)
+            if r3.status_code not in (200, 201, 302, 303):
+                return self._onetap_prune(
+                    f"one-tap-login HTTP {r3.status_code}")
+            try:
+                j3 = r3.json()
+            except ValueError:
+                j3 = {}
+            if isinstance(j3, dict):
+                if j3.get("one_tap") == "unavailable":
+                    return self._onetap_prune(
+                        f"unavailable ({j3.get('reason') or 'sem motivo'})")
+                if j3.get("registration_state") == "two_factor_required":
+                    return self._onetap_prune("two_factor_required")
+                if j3.get("reactivation_required") is True:
+                    return self._onetap_prune("reactivation_required")
+            # harvest de TODAS as respostas (restart pode trazer cookie)
+            r2_local = r2 if "r2" in locals() else None
+            novos = {}
+            for resp in (r1, r2_local, r3):
+                if resp is None:
+                    continue
+                novos.update(_harvest(resp))
+            novos = {k: v for k, v in novos.items()
+                     if k not in EPHEMERAL_AUTH_COOKIES}
+            if not novos.get("hatch_sess"):
+                return self._onetap_prune(
+                    "one-tap ok mas hatch_sess nao voltou")
+            antes = dict(self._cookies)
+            updates = {k: v for k, v in novos.items()
+                       if antes.get(k) != v}
+            removidos = [k for k in EPHEMERAL_AUTH_COOKIES
+                         if k in antes]
+            if not updates and not removidos:
+                info["ok"] = True
+                info["reason"] = "cookies inalterados"
+                return info
+            self._cookies.update(updates)
+            for k in removidos:
+                self._cookies.pop(k, None)
+            mudou = write_cookies_atomic(
+                self._cookies_file, updates, removals=removidos,
+                domain=domain, expected=antes,
+                expiries={k: expiries[k] for k in updates
+                          if k in expiries})
+            self._install_cookies_from_disk_locked()
+            info["ok"] = True
+            info["rotated"] = sorted(updates)
+            info["arquivo"] = mudou
+            print(f"[onetap] renovado: {', '.join(sorted(updates))}",
+                  flush=True)
+            return info
+        except Exception as exc:
+            info["reason"] = f"{type(exc).__name__}: {exc}"[:120]
+            return info
 
     @staticmethod
     def _retry_after_s(headers) -> float | None:

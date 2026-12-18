@@ -6482,6 +6482,9 @@ async def healthz():
                     "noise": client.ws is not None, "version": MUSE_GATEWAY_VERSION,
                     "pool": pool.stats(), "rescue": dict(_RESCUE),
                     "keepalive": dict(_KEEPALIVE),
+                    "onetap": getattr(client, "last_one_tap", None),
+                    "session_info":
+                        getattr(client, "last_session_info", None),
                     "media": dict(_MEDIA_STATS),
                     "protocol": _metrics.protocol_summary(),
                     "watchdog": dict(_metrics.WATCHDOG),

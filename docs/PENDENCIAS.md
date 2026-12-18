@@ -485,3 +485,31 @@ PENDENTE (aceito, com motivo):
 
 Provas: tests/test_vistoria_{server,client,muse,wave2}.py; suite 3.12:
 825+3 (pre-onda-2), 3.11: 748+80. Todos os fixes disk-verified.
+
+### ROUBO-MUSE2API (2026-12-18) - features roubadas do muse2api
+
+Credito: czg86389-hub/muse2api (MIT) e JohnWangggg/magpie-muse-web (MIT).
+Protocolo capturado dos fontes deles (engine.py store.py) e reimplementado
+nativamente no client (sem browser/CDP).
+
+- One-Tap silencioso (renew_one_tap, muse/client.py): /api/auth/native/
+  {restart,saved-accounts,one-tap-login} reemite hatch_sess (+30d),
+  __Host-hatch_one_tap (+90d) e device (+30d) sem relogin. Proativo
+  quando hatch_sess/device <15d ou one_tap <30d (needs_one_tap_renewal),
+  e reativo em 401 do /api/session com retry unico. Gate:
+  MUSE_ONETAP_RENEW=0. Falha de auth (2FA/unavailable/sem candidato)
+  poda o cookie one_tap (evita loop). DORMENTE hoje: nosso jar nao tem
+  __Host-hatch_one_tap (so ativa apos export que o inclua).
+- Expiry por cookie (write_cookies_atomic expiries=): campo Netscape 5
+  agora e atualizado com Max-Age/Expires do Set-Cookie (antes o campo
+  velho ficava obsoleto e o load descartava cookie vivo). _parse_set_cookies
+  retorna (pares, expirados, expiries). cookies_expiry() expoe o vencimento.
+- Wake proativo: /api/session assigned com vm_state != RUNNING acorda a
+  VM (vm/wake com retry_count 0 + connect_attempt_id) em vez de penalizar
+  o proximo turno com 10-20s. Sem verify-GET extra (proximo keepalive
+  re-verifica). last_session_info em self.
+- /healthz: onetap (ultimo resultado) e session_info (vm_id/vm_state).
+
+NAO roubado (fora de alcance sem browser): quota/usage do muse.ai nao
+tem REST - muse2api le via UI automation. Tool calling via prompt ja
+temos equivalente (nudge/required).
