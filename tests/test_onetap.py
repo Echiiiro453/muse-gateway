@@ -62,14 +62,14 @@ class FakeSession:
 
     def __init__(self, respostas):
         self.respostas = list(respostas)
-        self.calls = []  # (path, json, headers)
+        self.calls = []  # (path, json, headers, cookies)
         self.headers = {}
 
     def post(self, url, json=None, headers=None, timeout=None,
              allow_redirects=False, cookies=None):
         from urllib.parse import urlparse
         path = urlparse(url).path
-        self.calls.append((path, json, headers or {}))
+        self.calls.append((path, json, headers or {}, cookies or {}))
         return self.respostas.pop(0)
 
 
@@ -178,6 +178,20 @@ def test_onetap_happy_path(tmp_path, monkeypatch):
     for e in EPHEMERAL_AUTH_COOKIES:
         assert f"\t{e}\t" not in disco
     assert c.last_one_tap["ok"] is True
+    assert c.last_one_tap["at"] > 0
+    # flow jar dos POSTs nativos: sem hatch_sess/hatch_vml, com
+    # one_tap; login leva csrf + payload do protocolo
+    assert [call[0] for call in sess.calls] == [
+        "/api/auth/native/restart",
+        "/api/auth/native/one-tap-login"]
+    for _path, _json, _headers, flow in sess.calls:
+        assert "hatch_sess" not in flow
+        assert "hatch_vml" not in flow
+        assert flow[ONE_TAP_COOKIE] == "OT1"
+    _path, payload, headers, _flow = sess.calls[1]
+    assert headers["X-Hatch-CSRF-Token"] == "csrf-1"
+    assert payload == {"saved_account_id": "acct-1",
+                       "security_key_related_origins": False}
 
 
 def test_onetap_sem_cookie_dormente(tmp_path):
@@ -302,3 +316,175 @@ def test_write_expiras_atualiza_campo(tmp_path):
     assert linha.split("\t")[4] == str(exp_novo)
     # e o load mantem o cookie vivo (nao descarta)
     assert client_mod.load_cookies(str(p), "muse.ai") == {"sess": "NEW"}
+
+
+# ---------- gaps da spec: fallback, prune estreito, integracao ----------
+
+def test_needs_sem_sess_e_sess_sem_expiry():
+    agora = time.time()
+    exp = {ONE_TAP_COOKIE: agora + 60 * DIA}
+    # sem hatch_sess (nem expiry nem presenca): dispara
+    assert needs_one_tap_renewal(exp, now=agora) is True
+    # hatch_sess presente mas expiry 0 (fora de exp): nao confunde
+    # com ausente e nao dispara so por isso
+    ck = {ONE_TAP_COOKIE: "ot", "hatch_sess": "s"}
+    assert needs_one_tap_renewal(exp, now=agora, cookies=ck) is False
+
+
+def test_onetap_saved_accounts_fallback_e_efemero(tmp_path, monkeypatch):
+    c = make_client(tmp_path)
+    setc = f"hatch_sess=S2; Max-Age={30 * DIA}; Path=/; Secure"
+    sess = FakeSession([
+        FakeResp(200, body={"csrf_token": "csrf-9",
+                            "saved_accounts": []},
+                 headers={"Set-Cookie":
+                          "hatch_native_auth_csrf=EPH1; Path=/; Secure"}),
+        FakeResp(200, body={"saved_accounts": [
+            {"saved_account_id": "morta", "one_tap_available": False},
+            {"saved_account_id": "acct-2"}]},
+            cookies={"hatch_native_auth_temp": "EPH2"}),
+        FakeResp(200, body={"ok": True}, headers={"Set-Cookie": setc}),
+    ])
+    monkeypatch.setattr(client_mod.requests, "Session", lambda: sess)
+    r = c.renew_one_tap()
+    assert r["ok"] is True, r
+    assert [call[0] for call in sess.calls] == [
+        "/api/auth/native/restart",
+        "/api/auth/native/saved-accounts",
+        "/api/auth/native/one-tap-login"]
+    # efemero colhido entra no flow do handshake seguinte...
+    assert sess.calls[1][3]["hatch_native_auth_csrf"] == "EPH1"
+    assert sess.calls[2][1]["saved_account_id"] == "acct-2"
+    # ...mas nunca persiste no arquivo
+    disco = (tmp_path / "cookies.txt").read_text(encoding="utf-8")
+    assert "hatch_sess\tS2" in disco
+    assert "hatch_vml\tV1" in disco
+    for e in EPHEMERAL_AUTH_COOKIES:
+        assert f"\t{e}\t" not in disco
+
+
+@pytest.mark.parametrize("login", [
+    {"one_tap": "unavailable", "reason": "nonce"},
+    {"reactivation_required": True},
+])
+def test_onetap_auth_definitiva_poda(tmp_path, monkeypatch, login):
+    c = make_client(tmp_path)
+    sess = nativa(login=login)
+    monkeypatch.setattr(client_mod.requests, "Session", lambda: sess)
+    r = c.renew_one_tap()
+    assert r["ok"] is False and r.get("pruned") is True
+    assert r["at"] > 0
+    assert ONE_TAP_COOKIE not in c._cookies
+    disco = (tmp_path / "cookies.txt").read_text(encoding="utf-8")
+    assert ONE_TAP_COOKIE not in disco
+    assert "hatch_sess\tS1" in disco  # sess atual intacto
+    assert "hatch_vml\tV1" in disco
+
+
+def test_onetap_sem_candidato_e_http500_nao_podam(tmp_path, monkeypatch):
+    c = make_client(tmp_path)
+    sess = nativa(saved=[{"saved_account_id": "morta",
+                          "one_tap_available": False}])
+    monkeypatch.setattr(client_mod.requests, "Session", lambda: sess)
+    r = c.renew_one_tap()
+    assert r["ok"] is False and not r.get("pruned")
+    assert c._cookies[ONE_TAP_COOKIE] == "OT1"
+    # login HTTP 500 (transitorio) tambem nao poda
+    sess2 = FakeSession([
+        FakeResp(200, body={"csrf_token": "c",
+                            "saved_accounts": [
+                                {"saved_account_id": "a"}]}),
+        FakeResp(500, body=b"erro"),
+    ])
+    monkeypatch.setattr(client_mod.requests, "Session", lambda: sess2)
+    r = c.renew_one_tap()
+    assert r["ok"] is False and not r.get("pruned")
+    assert c._cookies[ONE_TAP_COOKIE] == "OT1"
+    disco = (tmp_path / "cookies.txt").read_text(encoding="utf-8")
+    assert f"{ONE_TAP_COOKIE}\tOT1" in disco
+
+
+def _client_sess_curto(tmp_path):
+    agora = int(time.time())
+    return make_client(tmp_path, (
+        f".muse.ai\tTRUE\t/\tTRUE\t{agora + 10 * DIA}"
+        "\thatch_sess\tS1\n"
+        f".muse.ai\tTRUE\t/\tTRUE\t{agora + 80 * DIA}"
+        f"\t{ONE_TAP_COOKIE}\tOT1\n"
+        ".muse.ai\tTRUE\t/\tTRUE\t0\thatch_vml\tV1\n"))
+
+
+def test_renew_proativo_antes_do_get(tmp_path, monkeypatch):
+    c = _client_sess_curto(tmp_path)
+    c._http = FakeHTTP(FakeResp(200, cookies={}))
+    ordem = []
+    monkeypatch.setattr(c, "renew_one_tap",
+                        lambda: ordem.append("onetap") or {"ok": True})
+    status, _ = c.renew_session_cookies()
+    assert status == 200
+    assert ordem == ["onetap"]
+
+
+def test_renew_proativo_falhou_401_nao_repete(tmp_path, monkeypatch):
+    c = _client_sess_curto(tmp_path)
+    c._http = FakeHTTP(FakeResp(401))
+    tentativas = []
+    monkeypatch.setattr(c, "renew_one_tap",
+                        lambda: tentativas.append(1) or {"ok": False})
+    status, _ = c.renew_session_cookies()
+    assert status == 401
+    assert len(tentativas) == 1  # uma tentativa por keepalive
+
+
+def test_renew_gate_zero_sem_onetap_no_401(tmp_path, monkeypatch):
+    c = _client_sess_curto(tmp_path)
+    c._http = FakeHTTP(FakeResp(401))
+    monkeypatch.setenv("MUSE_ONETAP_RENEW", "0")
+    tentativas = []
+    monkeypatch.setattr(c, "renew_one_tap",
+                        lambda: tentativas.append(1) or {"ok": True})
+    status, _ = c.renew_session_cookies()
+    assert status == 401
+    assert tentativas == []
+
+
+def test_healthz_keepalive_onetap_e_session(monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+    import server
+
+    class PoolClient:
+        _vm_id = "vm-pool"
+        ws = None
+        last_one_tap = None
+        last_session_info = None
+
+        async def request(self, method, path, timeout=None):
+            return 200, b"{}"
+
+    class KeepaliveClient:
+        last_one_tap = {"at": 123.0, "ok": True, "reason": None}
+        last_session_info = {"vm_id": "vm-123456789",
+                             "vm_state": "RUNNING", "at": 124.0}
+
+    entry = server.PoolEntry("__control__", PoolClient(), None, None,
+                             sticky=True)
+
+    class FakePool:
+        def stats(self):
+            return {"entries": 1}
+
+        @asynccontextmanager
+        async def acquire(self, key):
+            yield entry
+
+    monkeypatch.setitem(server.state, "pool", FakePool())
+    monkeypatch.setitem(server.state, "session", "auto")
+    monkeypatch.setitem(server.state, "keepalive_client",
+                        KeepaliveClient())
+    out = asyncio.run(server.healthz())
+    assert out["ok"] is True
+    # fonte e o keepalive_client dedicado, nao o client do pool
+    assert out["keepalive"]["onetap"]["ok"] is True
+    assert out["keepalive"]["session"] == {
+        "vm_state": "RUNNING", "vm_id": "vm-12345"}

@@ -743,10 +743,11 @@ def test_chat_media_tail_entrega_anexo_e_done_final():
         assert "Pronto" in final["payload"]["transcript"]["messages"][0]["content"][0]["text"]
         # o anexo passou
         assert "delta.presentation" in names
-        # texto final streamou
+        # texto final streamou; a narracao "Vou gerar" foi DROPADA pelo
+        # commentary done (MUSE_DROP_COMMENTARY)
         texts = "".join(e["payload"].get("text", "") for e in got
                         if e.get("event") == "delta.text_append")
-        assert "Vou gerar" in texts and "Pronto" in texts
+        assert "Pronto" in texts and "Vou gerar" not in texts
         # NAO reenviou o turno
         assert c.send_calls.count("/chat/stream") == 1
         assert c.cancel_calls == []
@@ -803,10 +804,11 @@ def test_chat_done_comentario_sem_task_running_fecha_normal():
             _done_msg("completed", "resposta.", "commentary")))
         # nada mais chega: grace 0.3s esgota
         await asyncio.wait_for(task, timeout=5)
-        # texto entregue; done de comentario NAO (pode ser preambulo);
-        # marcador media.commentary sinaliza o round (muse A1: sem nudge)
-        assert [e.get("event") for e in got] == ["delta.text_append",
-                                                 "media.commentary"]
+        # narracao descartada no commentary done (MUSE_DROP_COMMENTARY);
+        # done de comentario NAO entregue; marcador media.commentary
+        # sinaliza o round (muse A1: sem nudge) — server decide
+        # continuacao/resgate
+        assert [e.get("event") for e in got] == ["media.commentary"]
         assert c.send_calls.count("/chat/stream") == 1
         assert c.cancel_calls == []
     asyncio.run(go())
@@ -1011,10 +1013,10 @@ def test_chat_task_status_de_outra_sessao_nao_liga_tail():
                            "payload": {"text": "resposta."}}),
             _done_msg("completed", "resposta.", "commentary")))
         await asyncio.wait_for(task, timeout=5)
-        # texto entregue; done de comentario NAO (pode ser preambulo);
-        # marcador media.commentary sinaliza o round
-        assert [e.get("event") for e in got] == ["delta.text_append",
-                                                 "media.commentary"]
+        # narracao descartada no commentary done (MUSE_DROP_COMMENTARY);
+        # done de comentario NAO entregue; marcador media.commentary
+        # sinaliza o round
+        assert [e.get("event") for e in got] == ["media.commentary"]
         assert c.send_calls.count("/chat/stream") == 1
         assert c.cancel_calls == []
     asyncio.run(go())

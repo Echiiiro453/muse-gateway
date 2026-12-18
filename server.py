@@ -43,7 +43,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 
-from muse.client import MuseClient, MuseError, _ws_alive
+from muse.client import (MuseClient, MuseError, _ws_alive,
+                         _drop_commentary_enabled)
 from muse import bridge, presence, responses_bridge
 from muse import __version__ as MUSE_GATEWAY_VERSION
 from muse import metrics as _metrics
@@ -4282,6 +4283,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     tool_results = extract_tool_results(body, protocol)
     calls = None
     result["input_tokens"] = 0
+    result["saw_commentary"] = False
     # muse B3: dedup de URLs de anexo por REQUEST (nao por rodada) —
     # reemissao da mesma presentation na continuacao/nudge nao duplica o
     # anexo (media_seen era local de cada chat_events)
@@ -4464,6 +4466,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                              .get("status") or "")
                             if ev.get("event") == "media.commentary":
                                 saw_commentary = True
+                                result["saw_commentary"] = True
                         t = extract_text(ev)
                         if t:
                             if (ev.get("payload") or {}).get("media"):
@@ -4834,6 +4837,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     if ev.get("type") == "event" and \
                             ev.get("event") == "media.commentary":
                         saw_commentary = True
+                        result["saw_commentary"] = True
                     t = extract_text(ev)
                     if t:
                         if (ev.get("payload") or {}).get("media"):
@@ -5206,6 +5210,14 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             # entregavel (text ou calls). Rodada com erro/cancelamento
             # ou turno vazio (502, mesmo com input_tokens estimado antes
             # da chamada) nao soma tokens/requests.
+            if (_drop_commentary_enabled()
+                    and result.get("saw_commentary")
+                    and result.get("text")):
+                # Defesa em profundidade: o client ja dropou os chunks
+                # de commentary; sem marcador no texto agregado nao ha
+                # strip retroativo seguro, so registro p/ auditoria.
+                print("[round] commentary visto; texto final "
+                      f"len={len(result['text'])}", flush=True)
             if ok and (result.get("text") or result.get("calls")):
                 _record_consumption(
                     _result_input_tokens(result),
@@ -6469,6 +6481,33 @@ async def count_tokens(request: Request):
 # ---------------- infra ----------------
 
 
+def _keepalive_info(client=None) -> dict:
+    """Dict do keepalive p/ /healthz + ONETAP-01: onetap/session
+    do keepalive_client dedicado (quem renova; o client do pool
+    nunca chama renew e ficaria sempre None), com fallback pro
+    client do pool. vm_id so prefixo de 8 chars. Sem attrs na
+    fonte, devolve so os contadores (contrato antigo)."""
+    info = dict(_KEEPALIVE)
+    try:
+        fonte = state.get("keepalive_client") or client
+        if fonte is not None and (hasattr(fonte, "last_one_tap")
+                                  or hasattr(fonte,
+                                             "last_session_info")):
+            info["onetap"] = getattr(fonte, "last_one_tap", None)
+            sessao = getattr(fonte, "last_session_info", None)
+            if isinstance(sessao, dict):
+                vm_id = sessao.get("vm_id")
+                info["session"] = {
+                    "vm_state": sessao.get("vm_state"),
+                    "vm_id": str(vm_id)[:8] if vm_id else None,
+                }
+            else:
+                info["session"] = None
+    except Exception:
+        pass
+    return info
+
+
 @app.get("/healthz")
 async def healthz():
     pool: ConnPool = state["pool"]
@@ -6481,10 +6520,7 @@ async def healthz():
             return {"ok": status == 200, "vm_id": client._vm_id,
                     "noise": client.ws is not None, "version": MUSE_GATEWAY_VERSION,
                     "pool": pool.stats(), "rescue": dict(_RESCUE),
-                    "keepalive": dict(_KEEPALIVE),
-                    "onetap": getattr(client, "last_one_tap", None),
-                    "session_info":
-                        getattr(client, "last_session_info", None),
+                    "keepalive": _keepalive_info(client),
                     "media": dict(_MEDIA_STATS),
                     "protocol": _metrics.protocol_summary(),
                     "watchdog": dict(_metrics.WATCHDOG),
@@ -6495,7 +6531,7 @@ async def healthz():
     except Exception as e:
         return {"ok": False, "error": str(e), "version": "0.5.0",
                 "pool": pool.stats(), "rescue": dict(_RESCUE),
-                "keepalive": dict(_KEEPALIVE),
+                "keepalive": _keepalive_info(),
                 "media": dict(_MEDIA_STATS),
                 "protocol": _metrics.protocol_summary(),
                 "watchdog": dict(_metrics.WATCHDOG),

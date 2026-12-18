@@ -99,6 +99,184 @@ def _onetap_enabled() -> bool:
     return (os.environ.get("MUSE_ONETAP_RENEW") or "1").strip() != "0"
 
 
+def _drop_commentary_enabled() -> bool:
+    return (os.environ.get("MUSE_DROP_COMMENTARY") or "1").strip() != "0"
+
+
+def _commentary_hold_s() -> float:
+    import math
+    raw = (os.environ.get("MUSE_COMMENTARY_HOLD_S") or "").strip()
+    if not raw:
+        return 2.5
+    try:
+        val = float(raw)
+    except ValueError:
+        return 2.5
+    return val if math.isfinite(val) and val >= 0 else 2.5
+
+
+class _CommentaryGate:
+    # Buffer por segmento: chunks iniciais podem ser commentary
+    # (preambulo antes de tool/media). So uma borda decide o destino:
+    # invoke/commentary done/task running descartam o segmento;
+    # done real/presentation/task completed flusham; safety flush
+    # por tempo evita segurar texto real. O stash so volta no fim
+    # se o turno foi commentary-only (sem entregavel real).
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.enabled = _drop_commentary_enabled()
+        self.hold_s = _commentary_hold_s()
+        self.comm_buf: list[str] = []
+        self.comm_stash: list[str] = []
+        self.comm_hold = self.enabled
+        self.comm_flushed = not self.enabled
+        self.comm_got = False
+        self.comm_since: float | None = None
+        self.emitted_txt: list[str] = []
+        self._task_edge_seen = False
+
+    def _event(self, text: str) -> dict:
+        return {"type": "event", "event": "delta.text_append",
+                "payload": {"session_id": self.session_id,
+                            "text": text}}
+
+    def pending(self) -> bool:
+        return bool(self.comm_buf or self.comm_stash)
+
+    def offer(self, ev: dict, text: str) -> list[dict]:
+        self.comm_got = True
+        if not self.enabled or self.comm_flushed:
+            self.emitted_txt.append(text)
+            return [ev]
+        if not self.comm_buf:
+            self.comm_since = time.monotonic()
+        self.comm_buf.append(text)
+        if time.monotonic() - (self.comm_since or 0) >= self.hold_s:
+            return self.flush()
+        return []
+
+    def already_emitted(self, txt: str) -> bool:
+        """True se o texto do transcript ja saiu (chunks streamados ou
+        safety flush). Bloqueador GPT-1: narracao safety-flushed NAO
+        pode bloquear o texto REAL que chega so no transcript do done."""
+        norm = (txt or "").strip()
+        if not norm:
+            return True  # nada novo a entregar
+        joined = "".join(self.emitted_txt)
+        return norm in joined
+
+    def flush(self) -> list[dict]:
+        if not self.enabled:
+            return []
+        if not self.comm_buf:
+            # Bloqueador GPT-2: flush com buffer vazio NAO desarma o
+            # gate nem apaga o stash (o stash e a recuperacao de texto
+            # real stashed na borda running; apaga-lo aqui perdia o
+            # texto definitivamente).
+            return []
+        events = [self._event(t) for t in self.comm_buf]
+        self.emitted_txt.append("".join(self.comm_buf))
+        self.comm_buf = []
+        self.comm_stash = []
+        self.comm_since = None
+        self.comm_hold = False
+        self.comm_flushed = True
+        return events
+
+    def _discard(self, *, stash: bool, rearm: bool,
+                 clear_stash: bool = False) -> None:
+        if stash:
+            self.comm_stash.extend(self.comm_buf)
+        elif clear_stash:
+            # So quem TEM evidencia de narracao apaga o stash (invoke):
+            # discard neutro preserva o stash — texto real guardado na
+            # borda running de rodada mista nao pode morrer aqui.
+            self.comm_stash = []
+        self.comm_buf = []
+        self.comm_since = None
+        self.comm_hold = bool(rearm and self.enabled)
+        self.comm_flushed = not self.comm_hold
+
+    def commentary_done(self, transcript_text: str | None = None) -> None:
+        if self.enabled:
+            # Narracao confirmada (transcript recipient=commentary):
+            # DESCARTA o buffer — e o preambulo que o usuario quer ver
+            # sumir. Se o stash existente casa com ESTE transcript,
+            # ele tambem era narracao: apaga. Stash divergente e
+            # resposta real de rodada mista (texto antes do 1o
+            # running): preserva, o end_flush devolve se nada real
+            # sair depois.
+            stashed = "".join(self.comm_stash).strip()
+            if (transcript_text and stashed
+                    and stashed in transcript_text.strip()):
+                self.comm_stash = []
+            self._discard(stash=False, rearm=True)
+
+    def invoke_edge(self) -> None:
+        if self.enabled:
+            # Tool call = o texto antes era narracao: apaga stash tb.
+            self._discard(stash=False, rearm=False, clear_stash=True)
+
+    def task_edge(self, status: str | None) -> list[dict]:
+        if not self.enabled:
+            return []
+        if status == "running":
+            first = not self._task_edge_seen
+            self._task_edge_seen = True
+            if first and self.comm_buf:
+                self._discard(stash=True, rearm=True)
+            # running com buffer vazio nao libera o stream: o
+            # commentary pode chegar DEPOIS dele (ordem do probe).
+            return []
+        if status in ("completed", "failed", "cancelled", "canceled"):
+            return self.flush()
+        return []
+
+    def presentation_edge(self) -> list[dict]:
+        return self.flush()
+
+    def final_done(self) -> list[dict]:
+        return self.flush()
+
+    def intermediate_done(self, pre_text: str, tr_text: str) -> list[dict]:
+        if not self.enabled:
+            return []
+        joined = "".join(self.comm_buf).strip()
+        if joined and joined in (pre_text.strip(), tr_text.strip()):
+            # Repeticao do preambulo da rodada do invoke: nao entrega
+            # de novo; o segmento final volta a ser segurado.
+            self._discard(stash=False, rearm=True)
+            return []
+        return self.flush()
+
+    def cap_wait(self, wait_t: float) -> float:
+        if self.enabled and self.comm_buf and self.comm_since is not None:
+            rem = self.comm_since + self.hold_s - time.monotonic()
+            return min(wait_t, max(0.001, rem))
+        return wait_t
+
+    def safety_flush(self) -> list[dict]:
+        if (self.enabled and self.comm_buf
+                and self.comm_since is not None
+                and time.monotonic() - self.comm_since >= self.hold_s):
+            return self.flush()
+        return []
+
+    def end_flush(self, got_text: bool,
+                  allow_stash: bool = True) -> list[dict]:
+        if not self.enabled:
+            return []
+        if self.comm_buf:
+            return self.flush()
+        if allow_stash and self.comm_stash and not got_text:
+            events = [self._event(t) for t in self.comm_stash]
+            self.comm_stash = []
+            self.comm_hold = False
+            self.comm_flushed = True
+            return events
+        return []
+
+
 def _expiry_pos(valor) -> float | None:
     try:
         exp = float(valor)
@@ -1065,10 +1243,12 @@ class MuseClient:
         # ONETAP-01 (roubo muse2api): renovacao proativa do One-Tap
         # quando hatch_sess/device <15d ou one_tap <30d do fim. Sem
         # __Host-hatch_one_tap no jar isso e no-op (False rapido).
+        tentou_onetap = False
         if _onetap_enabled():
             try:
                 if needs_one_tap_renewal(self.cookies_expiry(),
                                          cookies=self._cookies):
+                    tentou_onetap = True
                     self.renew_one_tap()
             except Exception:
                 pass
@@ -1078,7 +1258,7 @@ class MuseClient:
         # 401 com one_tap disponivel = hatch_sess venceu sem threshold
         # ter pegado (arquivo antigo, relogin externo): uma chance de
         # renovar via One-Tap e repetir o GET. muse2api renew_session.
-        if (status == 401 and _onetap_enabled()
+        if (status == 401 and not tentou_onetap and _onetap_enabled()
                 and ONE_TAP_COOKIE in self._cookies):
             ot = self.renew_one_tap()
             if ot.get("ok"):
@@ -1093,6 +1273,7 @@ class MuseClient:
             sj = resp.json()
         except Exception:
             sj = None
+        acordar_vm = None
         if isinstance(sj, dict) and sj.get("status") == "assigned":
             vm_id = sj.get("vm_id")
             vm_state = sj.get("vm_state")
@@ -1101,13 +1282,9 @@ class MuseClient:
                                       "at": time.time()}
             if (vm_state and vm_state != "RUNNING"
                     and vm_state != "DISABLED" and vm_id):
-                try:
-                    self._api("POST", "/api/hatch/vm/wake",
-                              {"vm_id": vm_id, "retry_count": 0,
-                               "connect_attempt_id": uuid.uuid4().hex},
-                              retries=1)
-                except Exception:
-                    pass
+                # Wake so DEPOIS do merge de cookies (abaixo): o POST
+                # deve sair com o hatch_vml rotacionado, nao o velho.
+                acordar_vm = vm_id
         # O requests JA mergeou o Set-Cookie em self._http.cookies
         # durante o get() — validar so arquivo/_cookies nao basta:
         # invalido/expirado tem que sair do jar real (todas as
@@ -1166,6 +1343,7 @@ class MuseClient:
             if name not in removals:
                 removals.append(name)
         if not updates and not removals:
+            self._wake_proativo(acordar_vm)
             return status, False
         for name in removals:
             self._cookies.pop(name, None)
@@ -1189,7 +1367,22 @@ class MuseClient:
         # entra agora tambem no in-memory/jar, e _cookies_mtime
         # fica o pos-load.
         self._install_cookies_from_disk_locked()
+        self._wake_proativo(acordar_vm)
         return status, changed
+
+    def _wake_proativo(self, vm_id) -> None:
+        """Wake best-effort pos-renew (sem verify-GET extra: o
+        proximo keepalive de 600s re-verifica o vm_state)."""
+        if not vm_id:
+            return
+        try:
+            self._api("POST", "/api/hatch/vm/wake",
+                      {"vm_id": vm_id, "retry_count": 0,
+                       "connect_attempt_id": uuid.uuid4().hex},
+                      retries=1)
+        except Exception as e:
+            print(f"[keepalive] wake da VM falhou "
+                  f"({type(e).__name__})", flush=True)
 
     def _renew_get(self):
         """GET /api/session do ciclo de renew (helper p/ o retry pos
@@ -1202,6 +1395,7 @@ class MuseClient:
         descarta expirados e nao expõe vencimento; o One-Tap precisa
         dos dias restantes de hatch_sess/device/one_tap."""
         out: dict = {}
+        domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
         try:
             with _cookie_file_lock(self._cookies_file):
                 with open(self._cookies_file, encoding="utf-8") as f:
@@ -1214,23 +1408,25 @@ class MuseClient:
                         parts = line.rstrip("\r\n").split("\t")
                         if len(parts) != 7:
                             continue
-                        if not _dominio_corresponde(parts[0],
-                                                    _COOKIE_DOMAIN):
+                        if not _dominio_corresponde(parts[0], domain):
                             continue
                         exp = _expiry_pos(parts[4])
                         if exp is None:
                             continue
+                        if _motivo_cookie_invalido(parts[5], parts[6]):
+                            continue
                         # ultima linha do nome vence (como no load)
-                        out[parts[5]] = exp
+                        out[parts[5]] = int(exp) if exp.is_integer() \
+                            else exp
         except OSError:
             pass
         return out
 
     def _onetap_prune(self, motivo: str) -> dict:
-        """Falha de auth do One-Tap (2FA/unavailable/sem candidato):
-        o cookie one_tap nao serve mais pra renovar (muse2api faz o
-        mesmo prune p/ nao loopar). Remove de jar/_cookies/arquivo e
-        segue sem levantar."""
+        """Falha de auth definitiva do One-Tap (unavailable/2FA/
+        reactivation): o cookie one_tap nao serve mais pra renovar
+        (muse2api faz o mesmo prune p/ nao loopar). Remove de
+        jar/_cookies/arquivo (CAS) e segue sem levantar."""
         print(f"[onetap] cookie one_tap podado: {motivo}", flush=True)
         try:
             jar = getattr(self._http, "cookies", None)
@@ -1243,6 +1439,10 @@ class MuseClient:
             write_cookies_atomic(self._cookies_file, {},
                                  removals=[ONE_TAP_COOKIE],
                                  domain=_COOKIE_DOMAIN, expected=antes)
+            # Resync do disco: se o CAS pulou a remocao (write
+            # concorrente no one_tap), o valor novo volta pro
+            # in-memory em vez de divergir do arquivo.
+            self._install_cookies_from_disk_locked()
         except Exception:
             pass
         resultado = {"ok": False, "reason": motivo, "pruned": True}
@@ -1250,6 +1450,25 @@ class MuseClient:
         return resultado
 
     def renew_one_tap(self) -> dict:
+        """Wrapper serializado do One-Tap: mesmo _renew_lock do
+        keepalive (RLock, entao chamar de dentro do renew nao
+        deadlocka). Registra last_one_tap {at, ok, reason, ...} em
+        todos os desfechos, inclusive prune e gate desligado."""
+        with self._renew_lock:
+            try:
+                resultado = self._renew_one_tap_locked()
+            except Exception as e:
+                resultado = {"ok": False, "reason": type(e).__name__}
+            if not isinstance(resultado, dict):
+                resultado = {"ok": False,
+                             "reason": "resultado_invalido"}
+            resultado.setdefault("ok", False)
+            resultado.setdefault("reason", None)
+            resultado["at"] = time.time()
+            self.last_one_tap = resultado
+            return resultado
+
+    def _renew_one_tap_locked(self) -> dict:
         """ONETAP-01 (roubo muse2api, MIT): renovacao silenciosa da
         sessao via /api/auth/native/{restart,saved-accounts,
         one-tap-login} — reemite hatch_sess (+30d),
@@ -1266,7 +1485,8 @@ class MuseClient:
             info["reason"] = "sem __Host-hatch_one_tap no jar"
             return info
         flow = {k: v for k, v in self._cookies.items()
-                if v and k not in ("hatch_sess", "hatch_vml")}
+                if v and k not in ("hatch_sess", "hatch_vml")
+                and k not in EPHEMERAL_AUTH_COOKIES}
         # Sessao requests FRESCA com so o flow jar: os POSTs nativos
         # conflitam com hatch_sess/hatch_vml (muse2api limpa antes);
         # mandar pelo jar da instancia enviaria os dois de volta.
@@ -1277,8 +1497,8 @@ class MuseClient:
                           "Chrome/135.0.0.0 Safari/537.36",
             "Accept": "*/*",
             "Content-Type": "application/json",
-            "Origin": "https://muse.ai",
-            "Referer": "https://muse.ai/login",
+            "Origin": self._origin,
+            "Referer": f"{self._origin}/login",
             "Sec-Fetch-Site": "same-origin",
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Dest": "empty",
@@ -1286,22 +1506,41 @@ class MuseClient:
         domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
         expiries: dict = {}
 
+        novos: dict = {}
+
         def _harvest(resp) -> dict:
-            """Set-Cookie da resposta -> (validos, expiries novos)."""
+            """Set-Cookie da resposta -> acumula em novos/flow.
+            Header cru + resp.cookies (fake/resposta sem raw);
+            expirado sai de novos/flow e nunca persiste. Efemero
+            entra no flow (handshake) mas e descartado no merge."""
             pares, expirados, exps = _parse_set_cookies(resp, domain)
             expiries.update(exps)
-            return _filtrar_cookies_validos(pares, "onetap")
+            raw = _response_cookies(resp)
+            for name, value in pares.items():
+                raw.setdefault(name, value)
+            for name in expirados:
+                raw.pop(name, None)
+                novos.pop(name, None)
+                flow.pop(name, None)
+            validos = _filtrar_cookies_validos(
+                {k: v for k, v in raw.items() if v != ""}, "onetap")
+            novos.update(validos)
+            flow.update(validos)
+            return validos
 
         try:
             r1 = s.post(f"{self._origin}/api/auth/native/restart",
                         json={}, cookies=dict(flow), timeout=15,
                         allow_redirects=False)
+            _harvest(r1)
             if r1.status_code not in (200, 201):
                 info["reason"] = f"restart HTTP {r1.status_code}"
                 return info
             try:
                 j1 = r1.json()
-            except ValueError:
+            except Exception:
+                j1 = None
+            if not isinstance(j1, dict):
                 info["reason"] = "restart sem JSON"
                 return info
             csrf = j1.get("csrf_token")
@@ -1314,16 +1553,22 @@ class MuseClient:
                             json={}, cookies=dict(flow),
                             headers={"X-Hatch-CSRF-Token": csrf},
                             timeout=15, allow_redirects=False)
+                _harvest(r2)
                 if r2.status_code != 200:
                     info["reason"] = \
                         f"saved-accounts HTTP {r2.status_code}"
                     return info
                 try:
                     j2 = r2.json()
-                except ValueError:
+                except Exception:
+                    j2 = None
+                if isinstance(j2, dict):
+                    saved = j2.get("saved_accounts")
+                elif isinstance(j2, list):
+                    saved = j2
+                else:
                     info["reason"] = "saved-accounts sem JSON"
                     return info
-                saved = j2.get("saved_accounts")
             cand = None
             for item in saved if isinstance(saved, list) else []:
                 if (isinstance(item, dict)
@@ -1333,20 +1578,20 @@ class MuseClient:
                     cand = item
                     break
             if not cand:
-                return self._onetap_prune("sem saved_account candidato")
+                info["reason"] = "sem saved_account candidato"
+                return info
             r3 = s.post(f"{self._origin}/api/auth/native/one-tap-login",
                         json={"saved_account_id": cand["saved_account_id"],
                               "security_key_related_origins": False},
                         cookies=dict(flow),
                         headers={"X-Hatch-CSRF-Token": csrf},
                         timeout=20, allow_redirects=False)
-            if r3.status_code not in (200, 201, 302, 303):
-                return self._onetap_prune(
-                    f"one-tap-login HTTP {r3.status_code}")
+            _harvest(r3)
             try:
                 j3 = r3.json()
-            except ValueError:
+            except Exception:
                 j3 = {}
+            # Falha de auth definitiva poda, venha em 200 ou erro.
             if isinstance(j3, dict):
                 if j3.get("one_tap") == "unavailable":
                     return self._onetap_prune(
@@ -1355,18 +1600,20 @@ class MuseClient:
                     return self._onetap_prune("two_factor_required")
                 if j3.get("reactivation_required") is True:
                     return self._onetap_prune("reactivation_required")
-            # harvest de TODAS as respostas (restart pode trazer cookie)
-            r2_local = r2 if "r2" in locals() else None
-            novos = {}
-            for resp in (r1, r2_local, r3):
-                if resp is None:
-                    continue
-                novos.update(_harvest(resp))
+            if r3.status_code not in (200, 201, 302, 303):
+                # HTTP de erro pode ser transitorio (5xx/rede): nao
+                # poda o one-tap; so falha de auth definitiva poda.
+                info["reason"] = f"one-tap-login HTTP {r3.status_code}"
+                return info
+            # novos ja acumula o harvest de TODAS as respostas
+            # (restart/saved-accounts/login); efemeros fora do merge.
             novos = {k: v for k, v in novos.items()
                      if k not in EPHEMERAL_AUTH_COOKIES}
             if not novos.get("hatch_sess"):
-                return self._onetap_prune(
-                    "one-tap ok mas hatch_sess nao voltou")
+                # Sem hatch_sess nao e prova de one-tap morto: nao
+                # poda (o keepalive tenta de novo no proximo ciclo).
+                info["reason"] = "one-tap ok mas hatch_sess nao voltou"
+                return info
             antes = dict(self._cookies)
             updates = {k: v for k, v in novos.items()
                        if antes.get(k) != v}
@@ -1392,7 +1639,8 @@ class MuseClient:
                   flush=True)
             return info
         except Exception as exc:
-            info["reason"] = f"{type(exc).__name__}: {exc}"[:120]
+            # So o tipo: str(exc) de rede pode carregar URL/headers.
+            info["reason"] = type(exc).__name__
             return info
 
     @staticmethod
@@ -2435,6 +2683,7 @@ class MuseClient:
                 tail_deadline: float | None = None
                 tail_full = False  # muse M2: upgrade grace->cheio so UMA vez
                 last_ev_at = time.monotonic()
+                comm = _CommentaryGate(session_id)
                 try:
                     try:
                         stream_id = await self._send("POST", "/chat/stream", body)
@@ -2494,10 +2743,18 @@ class MuseClient:
                                 wait_t = min(idle_timeout,
                                              max(0.1,
                                                  deadline - time.monotonic()))
+                            wait_t = comm.cap_wait(wait_t)
                             try:
                                 resp = await asyncio.wait_for(
                                     w.queue.get(), timeout=wait_t)
                             except asyncio.TimeoutError:
+                                _safety = comm.safety_flush()
+                                if _safety:
+                                    for _ev in _safety:
+                                        got_text = True
+                                        emitted = True
+                                        yield _ev
+                                    continue
                                 if grace:
                                     break  # invokes coletados; nada paralelo
                                 if tail:
@@ -2520,7 +2777,11 @@ class MuseClient:
                                         # idem: turno ja rodou no backend
                                         outcome = "done"
                                         break
-                                    if emitted:
+                                    if emitted or comm.pending():
+                                        for _ev in comm.end_flush(got_text):
+                                            got_text = True
+                                            emitted = True
+                                            yield _ev
                                         # RETRY-01: ja saiu texto/invoke
                                         # pro consumidor — reenviar o
                                         # mesmo turno duplicaria a saida.
@@ -2542,7 +2803,8 @@ class MuseClient:
                                     # emitido = turno nao comecou; token
                                     # novo + reenvio nao duplica output.
                                     # Ja emitiu: levanta (reenvio duplicaria).
-                                    if not emitted and retries < _retries:
+                                    if (not emitted and not comm.pending()
+                                            and retries < _retries):
                                         print(
                                             f"[client.chat] chat.stream "
                                             f"{resp.status} sem emissao — "
@@ -2553,6 +2815,13 @@ class MuseClient:
                                         reconnect = True
                                         outcome = "reconnect"
                                         break
+                                    # Erro com texto no buffer: flush
+                                    # antes do raise — parcial melhor
+                                    # que texto gerado e perdido.
+                                    for _ev in comm.end_flush(got_text):
+                                        got_text = True
+                                        emitted = True
+                                        yield _ev
                                     raise MuseError(
                                         f"chat.stream: {resp.status} "
                                         f"{resp.body[:200]!r}",
@@ -2601,6 +2870,7 @@ class MuseClient:
                                     if not mine:
                                         continue
                                     p.setdefault("session_id", session_id)
+                                    comm.invoke_edge()
                                     outcome = "invoke"
                                     emitted = True
                                     yield ev
@@ -2636,6 +2906,16 @@ class MuseClient:
                                             tail_deadline = (time.monotonic()
                                                              + self.MEDIA_TAIL_MAX_S)
                                             tail_full = True
+                                if name == "task.status":
+                                    for _ev in comm.task_edge(task_state):
+                                        got_text = True
+                                        emitted = True
+                                        yield _ev
+                                if name == "delta.presentation":
+                                    for _ev in comm.presentation_edge():
+                                        got_text = True
+                                        emitted = True
+                                        yield _ev
                                 # muse M2: quiet timer do tail so com
                                 # atividade REAL do turno — noise de
                                 # protocolo (sessions.updated,
@@ -2646,7 +2926,11 @@ class MuseClient:
                                         or name.startswith("delta.")):
                                     last_ev_at = time.monotonic()
                                 if name == "delta.text_append" and p.get("text"):
-                                    got_text = True
+                                    for _ev in comm.offer(ev, str(p["text"])):
+                                        got_text = True
+                                        emitted = True
+                                        yield _ev
+                                    continue
                                 if name == "delta.message_done":
                                     st = p.get("status")
                                     if (st == "completed"
@@ -2683,6 +2967,8 @@ class MuseClient:
                                         # num turno que ja entregou media (ou
                                         # que fechou sem done com geracao
                                         # pendente)
+                                        comm.commentary_done(
+                                            _transcript_text(ev))
                                         yield {"type": "event",
                                                "event": "media.commentary",
                                                "payload": {"session_id": session_id}}
@@ -2691,6 +2977,7 @@ class MuseClient:
                                             and (saw_media_task
                                                  or task_state == "running")
                                             and not got_text
+                                            and not comm.comm_got
                                             and not _transcript_text(ev)):
                                         # stub de arranque (probe: done
                                         # interrupted vazio aos 0.11s com task
@@ -2707,15 +2994,27 @@ class MuseClient:
                                         # finally quando o consumidor encerra
                                         # no message_done
                                         outcome = "done"
-                                    if not got_text:
-                                        txt = _transcript_text(ev)
-                                        if txt:
+                                    if st in ("completed", "failed",
+                                              "interrupted"):
+                                        for _ev in comm.final_done():
                                             got_text = True
                                             emitted = True
-                                            yield {"type": "event",
-                                                   "event": "delta.text_append",
-                                                   "payload": {"session_id": session_id,
-                                                               "text": txt}}
+                                            yield _ev
+                                    txt = _transcript_text(ev)
+                                    if txt and (not got_text
+                                                or not comm.already_emitted(
+                                                    txt)):
+                                        # Bloqueador GPT-1: got_text pode
+                                        # ser so narracao safety-flushed;
+                                        # o texto REAL do transcript entra
+                                        # mesmo assim (dedupe contra o que
+                                        # ja saiu).
+                                        got_text = True
+                                        emitted = True
+                                        yield {"type": "event",
+                                               "event": "delta.text_append",
+                                               "payload": {"session_id": session_id,
+                                                           "text": txt}}
                                 emitted = True
                                 yield ev
                                 if name == "delta.message_done" and \
@@ -2730,6 +3029,12 @@ class MuseClient:
                         # yield e este trecho nao roda — cancela mesmo.)
                         outcome = "done"
                     if not reconnect:
+                        for _ev in comm.end_flush(
+                                got_text,
+                                allow_stash=outcome != "invoke"):
+                            got_text = True
+                            emitted = True
+                            yield _ev
                         return
                 finally:
                     self._unregister(w)
@@ -2787,6 +3092,7 @@ class MuseClient:
             tail_full = False  # muse M2: upgrade grace->cheio so UMA vez
             last_ev_at = time.monotonic()
             saw_presentation = False  # muse ALTA 1: final pode vir sem texto
+            comm = _CommentaryGate(session_id)
             try:
                 # invokes orfaos da janela entre-turnos (chegaram SEM
                 # WAITER no reader) entram ANTES dos invoke-results: o
@@ -2806,6 +3112,7 @@ class MuseClient:
                 yielded_count = 0
                 try:
                     for _ts, ev in fresh:
+                        comm.invoke_edge()
                         outcome = "invoke"
                         # incremento ANTES do yield: GeneratorExit e
                         # lancado NO ponto do yield — o codigo apos ele
@@ -2908,10 +3215,17 @@ class MuseClient:
                     else:
                         wait_t = min(idle_timeout,
                                      max(0.1, deadline - time.monotonic()))
+                    wait_t = comm.cap_wait(wait_t)
                     try:
                         resp = await asyncio.wait_for(
                             w.queue.get(), timeout=wait_t)
                     except asyncio.TimeoutError:
+                        _safety = comm.safety_flush()
+                        if _safety:
+                            for _ev in _safety:
+                                got_text = True
+                                yield _ev
+                            continue
                         if grace:
                             break  # invokes coletados; nada paralelo
                         if tail:
@@ -2968,6 +3282,7 @@ class MuseClient:
                             if not mine:
                                 continue
                             p.setdefault("session_id", session_id)
+                            comm.invoke_edge()
                             outcome = "invoke"
                             yield ev
                             # invokes paralelos: linhas restantes do chunk
@@ -2995,11 +3310,18 @@ class MuseClient:
                                     tail_deadline = (time.monotonic()
                                                      + self.MEDIA_TAIL_MAX_S)
                                     tail_full = True
+                        if name == "task.status":
+                            for _ev in comm.task_edge(task_state):
+                                got_text = True
+                                yield _ev
                         if name == "delta.presentation":
                             # muse ALTA 1: presentation entregue e sinal de
                             # que o turno rodou — o done final pode vir sem
                             # texto ou repetindo o pre_text
                             saw_presentation = True
+                            for _ev in comm.presentation_edge():
+                                got_text = True
+                                yield _ev
                         # muse M2: quiet so com atividade real (noise de
                         # protocolo nao estende)
                         if (name == "task.status"
@@ -3007,8 +3329,9 @@ class MuseClient:
                                 or name.startswith("delta.")):
                             last_ev_at = time.monotonic()
                         if name == "delta.text_append" and p.get("text"):
-                            got_text = True
-                            yield ev
+                            for _ev in comm.offer(ev, str(p["text"])):
+                                got_text = True
+                                yield _ev
                             continue
                         if name == "delta.message_done":
                             st = p.get("status")
@@ -3047,6 +3370,7 @@ class MuseClient:
                                       f"session={session_id[:8]}", flush=True)
                                 # muse A1/M1: marcador pro consumidor (ver
                                 # chat()) — round suprime nudge
+                                comm.commentary_done(_transcript_text(ev))
                                 yield {"type": "event",
                                        "event": "media.commentary",
                                        "payload": {"session_id": session_id}}
@@ -3060,6 +3384,7 @@ class MuseClient:
                                     and (saw_media_task
                                          or task_state == "running")
                                     and not got_text
+                                    and not comm.comm_got
                                     and not tr_text):
                                 # stub de arranque vazio com geracao em
                                 # andamento (review gemini, media 6 —
@@ -3078,6 +3403,10 @@ class MuseClient:
                                      # tail inteiro por nada)
                                      or res_has)
                             if not final and st not in ("failed", "interrupted"):
+                                for _ev in comm.intermediate_done(
+                                        pre_text, tr_text):
+                                    got_text = True
+                                    yield _ev
                                 continue  # done da msg do tool-call
                             # outcome ANTES de qualquer yield: o consumidor
                             # pode encerrar no proximo yield — se outcome
@@ -3085,12 +3414,19 @@ class MuseClient:
                             # _cancel_chat espurio que mataria o proximo
                             # turno na mesma sessao (status=interrupted)
                             outcome = "done"
-                            if not got_text and tr_text:
+                            for _ev in comm.final_done():
+                                got_text = True
+                                yield _ev
+                            if tr_text and (not got_text
+                                            or not comm.already_emitted(
+                                                tr_text)):
                                 # muse A2: tr_text == pre_text (final repetiu
                                 # o preambulo, comum com presentation) NAO
                                 # pode virar synthetic — o reannouncer do
                                 # server ja divergiu com o markdown e o
-                                # preambulo era deliver da rodada ANTERIOR
+                                # preambulo era deliver da rodada ANTERIOR.
+                                # Bloqueador GPT-1: narracao safety-flushed
+                                # nao bloqueia o texto real do transcript.
                                 if tr_text.strip() != pre_text.strip():
                                     got_text = True
                                     yield {"type": "event",
@@ -3105,6 +3441,10 @@ class MuseClient:
                     # o chat(), baixa 10 do review): o turno ja rodou —
                     # normaliza pra done antes do finally/fallback
                     outcome = "done"
+                for _ev in comm.end_flush(
+                        got_text, allow_stash=outcome != "invoke"):
+                    got_text = True
+                    yield _ev
                 if outcome == "timeout" and not got_text and last_done_text:
                     # sem confirmacao final: usa o ultimo transcript visto
                     yield {"type": "event", "event": "delta.text_append",

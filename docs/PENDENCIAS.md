@@ -497,8 +497,10 @@ nativamente no client (sem browser/CDP).
   __Host-hatch_one_tap (+90d) e device (+30d) sem relogin. Proativo
   quando hatch_sess/device <15d ou one_tap <30d (needs_one_tap_renewal),
   e reativo em 401 do /api/session com retry unico. Gate:
-  MUSE_ONETAP_RENEW=0. Falha de auth (2FA/unavailable/sem candidato)
-  poda o cookie one_tap (evita loop). DORMENTE hoje: nosso jar nao tem
+  MUSE_ONETAP_RENEW=0. So falha de auth definitiva
+  (unavailable/2FA/reactivation) poda o cookie one_tap (evita loop);
+  erro HTTP/sem candidato/sem hatch_sess nao poda (pode ser
+  transitorio, tenta no proximo keepalive). DORMENTE hoje: nosso jar nao tem
   __Host-hatch_one_tap (so ativa apos export que o inclua).
 - Expiry por cookie (write_cookies_atomic expiries=): campo Netscape 5
   agora e atualizado com Max-Age/Expires do Set-Cookie (antes o campo
@@ -508,8 +510,39 @@ nativamente no client (sem browser/CDP).
   VM (vm/wake com retry_count 0 + connect_attempt_id) em vez de penalizar
   o proximo turno com 10-20s. Sem verify-GET extra (proximo keepalive
   re-verifica). last_session_info em self.
-- /healthz: onetap (ultimo resultado) e session_info (vm_id/vm_state).
+- /healthz: keepalive.onetap (ultimo resultado, do keepalive_client
+  dedicado) e keepalive.session (vm_state + vm_id prefixo 8 chars).
 
 NAO roubado (fora de alcance sem browser): quota/usage do muse.ai nao
 tem REST - muse2api le via UI automation. Tool calling via prompt ja
 temos equivalente (nudge/required).
+
+### PREAMBLE-01 (2026-12-18) - drop do commentary (preambulo do muse)
+
+Diagnostico (2 revisores independentes, probe ao vivo 0/4 chatter em chat
+puro): o "preambulo" e a narracao do harness do muse ("Vou verificar...")
+antes de tool/media. Chega como delta.text_append NORMAL porque o client
+so classificava commentary no message_done (recipient no transcript), nao
+nos chunks. Nao e system prompt nem texto injetado.
+
+Fix (muse/client.py _CommentaryGate, gate MUSE_DROP_COMMENTARY default 1,
+hold MUSE_COMMENTARY_HOLD_S default 2.5s):
+- Buffer por segmento: chunks iniciais segurados ate uma borda decidir.
+- Descarta: client.invoke (tool) e commentary done (transcript
+  recipient=commentary) - inclui match contra stash.
+- Flusha: done real, presentation, task completed, safety flush por
+  tempo (nunca perde texto real), end_flush em toda saida do turno,
+  flush antes do raise de stream morto (parcial > perdido).
+- Stash: texto antes do 1o task.running pode ser resposta real de rodada
+  mista - preservado; end_flush devolve se nada real sair depois.
+  commentary_done com transcript casando apaga (era narracao); divergente
+  preserva.
+- Fallback de transcript no done usa already_emitted() (dedupe): texto
+  real que so existe no transcript entra mesmo apos safety flush.
+- server.py: result["saw_commentary"] + log (defesa em profundidade; o
+  client ja dropa na origem).
+- Contrato novo: rodada commentary-only entrega marker media.commentary
+  sem texto; server decide continuacao/resgate por saw_commentary.
+- 3 testes de test_pool_prewarm.py atualizados ao contrato novo (eles
+  esperavam a narracao live - justamente o vazamento).
+- tests/test_commentary.py: 14 regressoes (unitarios do gate + chat()).
