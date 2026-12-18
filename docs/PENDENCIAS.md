@@ -608,3 +608,35 @@ aberto.
 Pendente: janela de observacao (baseline de metricas mesmas tarefas
 antes/depois, guia secao 7) antes de v0.7.1; nota one-tap dormindo
 (re-export de cookies com __Host-hatch_one_tap ativa).
+
+## Bateria pos-91 (19/12) - sonda real + falhas simuladas
+
+Secao 4 (falhas simuladas F01-F16) virou teste automatizado:
+- tests/test_bateria_falhas.py (26 testes + 2 skips): motor real
+  com cliente falso; F09/F12 unitarios (writing_uncertain -> veri-
+  fy_state, blocked -> blocked) e fluxos correspondentes SKIPADOS
+  com motivo "gap v1: server ainda nao popula writing_uncertain/
+  blocked". F16: 3 conversas paralelas isoladas (sid-3 desconectou
+  antes do pedido - zero chamada apos cancel, correto).
+- tests/test_bateria_api_adapters.py (15 testes): F01/F02/F06/F08
+  nos 3 adaptadores reais (chat completions/messages/responses) +
+  sinal interno result["incomplete"] validado direto no impl +
+  SSE no chat completions. Suite: 933+5 (3.12) / 856+82 (3.11).
+
+Secao 3 (sonda.py real contra o gateway, 10 combinacoes): 6/10 OK.
+2 achados REAIS para avaliar na janela de observacao (nao corrigir
+as pressas - sao trade-offs da politica, guia secao 7):
+1. ECO-PROMESSA (deterministico 2/2): pedido "copie exatamente a
+   frase Vou verificar os dados." -> modelo copia certo (0 chamadas),
+   mas detect_promise classifica a frase como promessa pendente ->
+   queima 2 nudges (custo/latencia) e ANEXA TURN_INCOMPLETE_NOTE
+   numa resposta correta. Ideia de fix: no server, se a ultima frase
+   do best aparece literal na mensagem do usuario -> eco, nao promessa.
+2. NARRATIVA NO NAO-STREAM: caso uma/duas em modo JSON (nao-stream)
+   entregou 53-92 chars de preambulo antes da tool call; em SSE o
+   CommentaryGate derruba (0 chars). O stash do gate nao e aplicado
+   no caminho nao-stream (nao ha borda flush). Verificar integracao
+   do gate no path non-stream antes de qualquer fix.
+Falso positivo citacao (frase-parecida-com-promessa pedida pelo
+usuario) e o trade-off assumido no docstring do decide(); o fix de
+eco acima cobriria os 2 casos da sonda.
