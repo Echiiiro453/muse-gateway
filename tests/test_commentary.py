@@ -160,6 +160,23 @@ def test_held_promise_final_done_preserves_literal_reply(monkeypatch):
     assert texts(g.final_done()) == "Vou verificar os dados."
 
 
+def test_tool_gerund_announcements_wait_for_invoke(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("muse.client.time.monotonic", lambda: clock[0])
+    for text in (
+        "Chamando a ferramenta registrada para ler a ficha.",
+        "Chamando ler_ficha_teste para ref=ABC e seguindo a cadeia.",
+        "Escrevendo agora o arquivo completo.",
+        "Executando os testes.",
+    ):
+        g = gate(monkeypatch, hold="0.05")
+        offer(g, text)
+        clock[0] += 1
+        assert g.safety_flush() == [], text
+        g.invoke_edge()
+        assert g.end_flush(got_text=False) == []
+
+
 def test_useful_result_after_held_promise_can_flush(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr("muse.client.time.monotonic", lambda: clock[0])

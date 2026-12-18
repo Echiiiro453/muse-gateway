@@ -655,3 +655,8 @@ Quatro regressoes novas: relogio controlado para invoke atrasado,
 done literal e resultado util; integracao MuseClient.chat com
 invoke apos hold_s. Suite: 937+5 (3.12), 860+82 (3.11).
 Eco-promessa na politica de recuperacao continua pendente.
+
+Sonda pos-deploy identificou residual concreto: "Chamando a ferramenta
+registrada..." e "Chamando ler_ficha_teste...". Detector ampliado para
+gerundios de acao (chamando/executando/rodando/testando/escrevendo/
+gravando/salvando), com regressao do gate. Suite: 938+5 / 861+82.
