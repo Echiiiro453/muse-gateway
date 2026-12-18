@@ -695,3 +695,24 @@ teste pelo dispositivo pareado para seguir a referencia ate a segunda
 ficha." Ampliada somente a retencao local do gate para acessando/
 consultando e outros gerundios de operacao; frase adicionada a regressao.
 Suite permanece 980+5 / 903+82.
+
+## Sequencias de 30/90 lotes e telemetria
+
+Verificador aprovou 30/30 (saldo 6896) e 90/90 (saldo 19564).
+Sem mensagens de "continua" enviadas pelo orquestrador.
+Intervalos locais entre criacao e ultima gravacao: 2min09 e 22min35;
+nao comprovam janelas de 45/150 minutos nem auditoria das chamadas.
+Evidencias locais em bateria/observacao-longas.md, fora do repositorio.
+
+Healthz mostrou recover=246, mas todos os campos rescue estavam em zero.
+_round_attempt inicial omitia calls: decisao sobre texto vazio contava
+recover, embora o guard not calls impedisse nudge. Snapshot agora inclui
+tool_calls e in_progress nos dois fluxos; conta forward/wait corretamente.
+O contador decisoes continua sendo de avaliacoes, nao de pedidos HTTP.
+Oito regressoes novas: chamadas e midia pendente, novo/continuacao,
+on/observe/legacy. Suite: 988+5 (3.12), 911+82 (3.11).
+
+Revisao GLM-5.3 Flash sem bloqueantes. observe_diverge compara gatilhos
+antes dos vetos finais; log explicita gatilho_legacy. Decisoes ainda podem
+divergir de nudges em outros vetos (ex.: midia); required tem caminho
+proprio. Teste de midia fixa modo on independentemente do ambiente.

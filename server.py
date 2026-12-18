@@ -1828,7 +1828,8 @@ def _last_user_text(body: dict, protocol: str) -> str:
 
 def _round_attempt(text: str, status: str, truncated: bool,
                    tools_available: bool, saw_media: bool = False,
-                   user_text: str = "") -> Attempt:
+                   user_text: str = "", tool_calls: int = 0,
+                   in_progress: bool = False) -> Attempt:
     # saw_tool_result False por construcao: o texto do TURNO nao tem
     # execucao comprovada atras de si (resultado de ferramenta ANTES do
     # turno e contexto, nao prova da acao prometida DEPOIS dele — guia
@@ -1838,6 +1839,8 @@ def _round_attempt(text: str, status: str, truncated: bool,
                    truncated=bool(truncated),
                    tools_available=bool(tools_available),
                    saw_media=bool(saw_media),
+                   tool_calls=tool_calls,
+                   in_progress=bool(in_progress),
                    user_text=user_text or "")
 
 
@@ -4601,7 +4604,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             streamed, md_status, truncated,
                             tools_available=_tp_tools_avail,
                             saw_media=saw_media,
-                            user_text=_tp_user_text)
+                            user_text=_tp_user_text,
+                            tool_calls=len(calls or []),
+                            in_progress=saw_commentary and not md_status)
                         _tp_action, _tp_reason = _tp_decide(_tp_att, 0)
                         _tp_count(_tp_action)
                         if (tp_mode == "observe"
@@ -4610,7 +4615,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             _TURN_POLICY["observe_diverge"] += 1
                             print(f"[turn_policy] observe continuacao: "
                                   f"politica={_tp_action}"
-                                  f"({_tp_reason}) legacy="
+                                  f"({_tp_reason}) gatilho_legacy="
                                   f"{'nudge' if _tp_legacy_trig else 'sem nudge'}",
                                   flush=True)
                     _tp_trigger = (_tp_action == "recover" if tp_mode == "on"
@@ -5166,14 +5171,16 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     streamed, md_status, truncated,
                     tools_available=_tp_tools_avail,
                     saw_media=saw_media,
-                    user_text=_tp_user_text)
+                    user_text=_tp_user_text,
+                    tool_calls=len(calls or []),
+                    in_progress=saw_commentary and not md_status)
                 _tp_action, _tp_reason = _tp_decide(_tp_att, 0)
                 _tp_count(_tp_action)
                 if (tp_mode == "observe"
                         and (_tp_action == "recover") != motivo_nudge):
                     _TURN_POLICY["observe_diverge"] += 1
                     print(f"[turn_policy] observe turno novo: politica="
-                          f"{_tp_action}({_tp_reason}) legacy="
+                          f"{_tp_action}({_tp_reason}) gatilho_legacy="
                           f"{'nudge' if motivo_nudge else 'sem nudge'}",
                           flush=True)
                 if tp_mode == "on":
