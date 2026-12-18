@@ -902,8 +902,8 @@ def _record_consumption(input_tokens: int, output_tokens: int,
     try:
         inp = max(0, int(input_tokens or 0))
         out = max(0, int(output_tokens or 0))
-        if not inp and not out:
-            return
+        # rodada concluida conta em requests mesmo com 0 tokens;
+        # tokens so somam quando > 0 (somar 0 nao muda os totais)
         ts = time.time() if now is None else now
         today = datetime.fromtimestamp(ts, tz=timezone.utc).date()
         with _CONSUMPTION_LOCK:
@@ -918,11 +918,14 @@ def _record_consumption(input_tokens: int, output_tokens: int,
             day["requests"] += 1
             _consumption_prune_days(store, today)
             if session_id:
+                # agregado pela chave completa; truncamento so na exposicao
                 sess = store["sessions"].setdefault(str(session_id), {
-                    "input_tokens": 0, "output_tokens": 0, "requests": 0})
+                    "input_tokens": 0, "output_tokens": 0, "requests": 0,
+                    "last_seen": ts})
                 sess["input_tokens"] += inp
                 sess["output_tokens"] += out
                 sess["requests"] += 1
+                sess["last_seen"] = ts
                 if len(store["sessions"]) > _CONSUMPTION_MAX_SESSIONS:
                     # teto de memoria: fica so com as 200 maiores sessoes
                     top = sorted(
@@ -937,8 +940,9 @@ def _record_consumption(input_tokens: int, output_tokens: int,
 
 def _consumption_summary(state_dict: dict | None = None,
                          now: float | None = None) -> dict:
-    """Snapshot pro /metrics: session_id truncado em 8 chars, sem
-    conteudo de conversa."""
+    """Snapshot pro /metrics: session truncada em 8 chars + key
+    (sha256 do id completo, 8 hex) desambiguando prefixos iguais,
+    sem conteudo de conversa nem id completo."""
     ts = time.time() if now is None else now
     today = datetime.fromtimestamp(ts, tz=timezone.utc).date()
     with _CONSUMPTION_LOCK:
@@ -951,12 +955,15 @@ def _consumption_summary(state_dict: dict | None = None,
             for day, vals in sorted(store["days"].items())
         }
         top_sessions = [
-            {"session_id": sid[:8],
+            {"session": sid[:8],
+             "key": hashlib.sha256(
+                 sid.encode("utf-8")).hexdigest()[:8],
              "input_tokens": vals["input_tokens"],
              "output_tokens": vals["output_tokens"],
              "total_tokens": vals["input_tokens"]
              + vals["output_tokens"],
-             "requests": vals["requests"]}
+             "requests": vals["requests"],
+             "last_seen": vals.get("last_seen")}
             for sid, vals in sorted(
                 store["sessions"].items(),
                 key=lambda kv: kv[1]["input_tokens"]

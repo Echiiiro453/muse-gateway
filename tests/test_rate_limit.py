@@ -9,6 +9,7 @@ Consumo: totais + buckets por dia UTC (7 dias) + top 5 sessoes
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -231,7 +232,9 @@ def test_consumo_sobe_apos_requests_fake(gateway_env, monkeypatch):
             assert cons["days"][today]["requests"] == 2
             assert cons["top_sessions"]
             for sess in cons["top_sessions"]:
-                assert len(sess["session_id"]) <= 8
+                assert len(sess["session"]) <= 8
+                assert len(sess["key"]) == 8
+                assert sess["last_seen"] is not None
 
     asyncio.run(run())
 
@@ -271,17 +274,52 @@ def test_consumo_top_sessoes_truncado_e_ordenado():
     assert len(top) == 5
     assert top[0]["total_tokens"] == 70
     assert top[-1]["total_tokens"] == 30
-    assert all(len(s["session_id"]) == 8 for s in top)
+    assert all(len(s["session"]) == 8 for s in top)
+    assert all(len(s["key"]) == 8 for s in top)
     assert "restante" not in str(top)
 
 
-def test_consumo_zero_nao_conta():
+def test_consumo_zero_tokens_conta_request_sem_somar_tokens():
     st: dict = {}
-    server._record_consumption(0, 0, "sessao-x", state_dict=st)
-    cons = server._consumption_summary(state_dict=st)
-    assert cons["total"]["requests"] == 0
-    assert cons["days"] == {}
-    assert cons["top_sessions"] == []
+    now = time.time()
+    today = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
+    server._record_consumption(10, 5, "sessao-x", now=now, state_dict=st)
+    server._record_consumption(0, 0, "sessao-x", now=now, state_dict=st)
+    server._record_consumption(0, 0, "sessao-zero", now=now, state_dict=st)
+    cons = server._consumption_summary(state_dict=st, now=now)
+    assert cons["total"]["requests"] == 3
+    assert cons["total"]["input_tokens"] == 10
+    assert cons["total"]["output_tokens"] == 5
+    assert cons["total"]["total_tokens"] == 15
+    assert cons["days"][today]["requests"] == 3
+    assert cons["days"][today]["total_tokens"] == 15
+    por_sessao = {s["session"]: s for s in cons["top_sessions"]}
+    assert por_sessao["sessao-x"]["requests"] == 2
+    assert por_sessao["sessao-x"]["total_tokens"] == 15
+    assert por_sessao["sessao-z"]["requests"] == 1
+    assert por_sessao["sessao-z"]["total_tokens"] == 0
+    assert por_sessao["sessao-z"]["last_seen"] == now
+
+
+def test_consumo_top_sessoes_mesmo_prefixo_key_desambigua():
+    st: dict = {}
+    now = time.time()
+    id_a = "prefixo1-aaaaaaaa"
+    id_b = "prefixo1-bbbbbbbb"
+    server._record_consumption(30, 0, id_a, now=now, state_dict=st)
+    server._record_consumption(20, 0, id_b, now=now + 1, state_dict=st)
+    cons = server._consumption_summary(state_dict=st, now=now + 1)
+    top = cons["top_sessions"]
+    assert len(top) == 2
+    assert [s["session"] for s in top] == ["prefixo1", "prefixo1"]
+    assert top[0]["key"] != top[1]["key"]
+    assert top[0]["key"] == hashlib.sha256(
+        id_a.encode("utf-8")).hexdigest()[:8]
+    assert top[1]["key"] == hashlib.sha256(
+        id_b.encode("utf-8")).hexdigest()[:8]
+    assert top[0]["requests"] == top[1]["requests"] == 1
+    assert top[1]["last_seen"] == now + 1
+    assert id_a not in str(top) and id_b not in str(top)
 
 
 # ---------------- review: config/poda/metodo/rotas ----------------
