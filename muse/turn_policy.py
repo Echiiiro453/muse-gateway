@@ -47,8 +47,6 @@ _PAST_TENSE_RE = re.compile(
 _PROMISE_START_RE = re.compile(
     r"^\s*(?:"
     r"vou\s+|vamos\s+|lendo\s+|lerei\s+|"
-    r"chamando\s+|executando\s+|rodando\s+|testando\s+|"
-    r"escrevendo\s+|gravando\s+|salvando\s+|"
     r"verific|confer|checand|checar|"
     r"let\s+me\s+|i['\u2019]ll\s+|i\s+will\s+|reading\s+|"
     r"primeiro(?:[,.:]|\s+)|first[,.:]?\s+|"

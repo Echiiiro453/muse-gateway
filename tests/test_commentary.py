@@ -21,6 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from muse.client import MuseClient, _CommentaryGate  # noqa: E402
+from muse.turn_policy import Attempt, decide, detect_promise  # noqa: E402
 
 # env default do gate: ON, hold 2.5s. Cada teste que cria gate assume
 # isso; testes de tempo encurtam o hold via MUSE_COMMENTARY_HOLD_S.
@@ -175,6 +176,13 @@ def test_tool_gerund_announcements_wait_for_invoke(monkeypatch):
         assert g.safety_flush() == [], text
         g.invoke_edge()
         assert g.end_flush(got_text=False) == []
+
+
+def test_gerund_explanatory_sentence_does_not_trigger_recover():
+    text = "Executando o comando acima, o servico reinicia."
+    assert detect_promise(text) is False
+    attempt = Attempt(text=text, status="completed", tools_available=True)
+    assert decide(attempt, attempts_used=0) == ("deliver", "valid_delivery")
 
 
 def test_useful_result_after_held_promise_can_flush(monkeypatch):
@@ -385,6 +393,95 @@ def test_chat_delayed_invoke_after_hold_drops_promise(monkeypatch):
         assert leaked == []
         assert not [e for e in got if e.get("event") == "delta.text_append"]
         assert len([e for e in got if e.get("event") == "client.invoke"]) == 1
+    asyncio.run(go())
+
+
+def _prepare_continue_client():
+    c = _fake_client_chat()
+    c._session_chat_stream[SID] = 7
+    c._orphan_queue = {}
+
+    async def fake_invoke_result(inv_id, payload):
+        return {"status": 200}
+
+    c.invoke_result = fake_invoke_result
+    return c
+
+
+def test_continue_turn_delayed_invoke_after_hold_drops_promise(monkeypatch):
+    async def go():
+        monkeypatch.setenv("MUSE_DROP_COMMENTARY", "1")
+        monkeypatch.setenv("MUSE_COMMENTARY_HOLD_S", "0.05")
+        c = _prepare_continue_client()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn(SID, [("inv-0", {"ok": True})]):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _text_line("Chamando ler_ficha_teste...")))
+        await asyncio.sleep(0.15)
+        leaked = [e for e in got if e.get("event") == "delta.text_append"]
+        await w.queue.put(_chunk(7, json.dumps({
+            "type": "event", "event": "client.invoke",
+            "payload": {"invoke_id": "delayed-2", "command_id": "read_file",
+                        "params_json": "{}"}})))
+        await asyncio.wait_for(task, timeout=5)
+        assert leaked == []
+        assert not [e for e in got if e.get("event") == "delta.text_append"]
+        assert len([e for e in got if e.get("event") == "client.invoke"]) == 1
+    asyncio.run(go())
+
+
+def test_continue_turn_held_promise_flushed_on_final_done(monkeypatch):
+    async def go():
+        monkeypatch.setenv("MUSE_DROP_COMMENTARY", "1")
+        monkeypatch.setenv("MUSE_COMMENTARY_HOLD_S", "0.05")
+        c = _prepare_continue_client()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.continue_turn(SID, [("inv-0", {"ok": True})]):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _text_line("Vou verificar os dados.")))
+        await asyncio.sleep(0.15)
+        leaked = [e for e in got if e.get("event") == "delta.text_append"]
+        await w.queue.put(_chunk(7, _done_msg(
+            "completed", "Vou verificar os dados.")))
+        await asyncio.wait_for(task, timeout=5)
+        assert leaked == []
+        txts = "".join(e["payload"].get("text", "") for e in got
+                       if e.get("event") == "delta.text_append")
+        assert txts == "Vou verificar os dados."
+    asyncio.run(go())
+
+
+def test_chat_held_promise_flushed_on_idle_timeout(monkeypatch):
+    async def go():
+        monkeypatch.setenv("MUSE_DROP_COMMENTARY", "1")
+        monkeypatch.setenv("MUSE_COMMENTARY_HOLD_S", "0.05")
+        c = _fake_client_chat()
+        holder = _spy_waiter(c)
+        got = []
+
+        async def consume():
+            async for ev in c.chat(SID, "teste", idle_timeout=0.15):
+                got.append(ev)
+
+        task = asyncio.create_task(consume())
+        w = await _await_waiter(holder)
+        await w.queue.put(_chunk(7, _text_line("Vou testar agora.")))
+        await asyncio.wait_for(task, timeout=5)
+        txts = "".join(e["payload"].get("text", "") for e in got
+                       if e.get("event") == "delta.text_append")
+        assert txts == "Vou testar agora."
     asyncio.run(go())
 
 

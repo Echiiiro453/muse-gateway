@@ -660,3 +660,11 @@ Sonda pos-deploy identificou residual concreto: "Chamando a ferramenta
 registrada..." e "Chamando ler_ficha_teste...". Detector ampliado para
 gerundios de acao (chamando/executando/rodando/testando/escrevendo/
 gravando/salvando), com regressao do gate. Suite: 938+5 / 861+82.
+
+Revisao Gemini: gerundios amplos agora sao locais ao gate, evitando
+recover indevido em frases explicativas. Novas regressoes cobrem
+continue_turn com invoke atrasado, done final e chat com idle timeout.
+Suite verificada: 942+5 (3.12), 865+82 (3.11).
+Sonda do deploy anterior: residual isolado em uma/JSON; seguintes
+13 execucoes diagnosticas sem preambulo (incluindo concorrencia).
+Nao considerar a ausencia absoluta de preambulos comprovada.

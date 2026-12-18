@@ -21,7 +21,19 @@ import requests
 import websockets
 
 from . import metrics
-from .turn_policy import detect_promise
+from .turn_policy import (
+    _last_sentence_with_punct,
+    _strip_non_prose,
+    detect_promise,
+)
+
+# Broad action gerunds kept local to _CommentaryGate so they only defer
+# streaming until a real boundary without triggering turn_policy recover().
+_GATE_ACTION_GERUND_RE = re.compile(
+    r"^\s*(?:chamando|executando|rodando|testando|"
+    r"escrevendo|gravando|salvando)\s+",
+    re.IGNORECASE,
+)
 
 from .noise import NoiseXX
 from .transport import NoiseTransport, Response
@@ -147,7 +159,14 @@ class _CommentaryGate:
     def _await_action_edge(self) -> bool:
         # A timeout is not evidence that an announced action is a delivery.
         # Keep promises until invoke/commentary/done resolves the segment.
-        return detect_promise("".join(self.comm_buf))
+        joined = "".join(self.comm_buf)
+        if detect_promise(joined):
+            return True
+        cleaned = _strip_non_prose(joined)
+        last, punct = _last_sentence_with_punct(cleaned)
+        if not last or "?" in punct or last.endswith("?"):
+            return False
+        return bool(_GATE_ACTION_GERUND_RE.search(last))
 
     def offer(self, ev: dict, text: str) -> list[dict]:
         self.comm_got = True
