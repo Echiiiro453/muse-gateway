@@ -716,3 +716,35 @@ Revisao GLM-5.3 Flash sem bloqueantes. observe_diverge compara gatilhos
 antes dos vetos finais; log explicita gatilho_legacy. Decisoes ainda podem
 divergir de nudges em outros vetos (ex.: midia); required tem caminho
 proprio. Teste de midia fixa modo on independentemente do ambiente.
+
+## TASK_STATE-01: contrato opcional gateway_task (4352b35, 19/12)
+
+Contrato opt-in do executor para os gaps writing_uncertain/blocked/orcamento
+global. O gateway NAO infere estado de texto do modelo, tool output ou nome
+de ferramenta; todo estado vem do envelope gateway_task do chamador
+autenticado, com identidade estavel obrigatoria (user/prompt_cache_key/
+metadata.user_id, 400 antes do stream). Clientes que nao enviam o envelope
+NAO ganham protecao automatica (documentado em docs/TASK_STATE.md).
+
+Implementado: muse/task_state.py (TaskReport/TaskLedger/TaskRun, JSON
+atomico fail-closed, 3 requests/passo + teto global + deadline wall-clock,
+recibo sticky amarrado ao passo, ciclos e re-begin fechado rejeitados);
+_task_guard nos 3 protocolos com serializacao por escopo; gateway_turn em
+nao-stream e SSE terminal sem alterar finish/stop reasons; JSON mode com
+erro fora do schema; todo model request contado (chat/continuacao/nudge/
+rescue); invokes persistidos antes do repasse; invoke sem passo pendente
+bloqueado (unexpected_tool_call). TaskStop herda BaseException de proposito.
+
+Revisao adversarial GLM-5.3 Flash: 7 achados corrigidos (recibo sticky,
+avanco exige recibo executed do passo anterior, begin em registro closed,
+rollback de contadores em falha de gravacao, bounds de invoke_id,
+model_requests no fallback de metadata, task_lock_timeout distinto).
+
+Verificado: suite 3.12 1066+3, 3.11 989+80, CI Run 50499975040 success,
+deploy healthz=200, sonda 10/10 sem ressalvas (deliver=10, forward=4,
+incompletos=0, nudges=0). F09/F12 deskipados com envelope explicito.
+
+Limites: gateway nao prova efeitos externos nem recibo falso do chamador;
+task sem resolucao permanece presa no escopo ate recibo/resultado (fail
+closed, sem auto-reset); sem orcamento retroativo a restarts anteriores;
+Responses por-resultado exigiria editar responses_bridge (proibido).
