@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -267,3 +268,105 @@ def test_responses_usage_stream_estimado(gateway_env):
             assert completed.usage.estimated is True
 
     asyncio.run(run())
+
+
+# ---------- estabilidade: rescate JSON com calls + teto do buffer ----
+
+class _FakeRequest:
+    async def is_disconnected(self):
+        return False
+
+
+def _run_finalize_calls(monkeypatch, is_stream):
+    async def fake_chat_events(request, client, prompt, **kwargs):
+        yield ("event", {"type": "event",
+                         "event": "delta.text_append",
+                         "payload": {"text": "vou consultar o preco"}})
+        yield ("event", {"type": "event", "event": "client.invoke",
+                         "payload": {
+                             "invoke_id": "inv-json-rescue-1",
+                             "command_id": "lookup_price",
+                             "params_json": '{"sku": "ABC-123"}'}})
+    monkeypatch.setattr(server, "chat_events", fake_chat_events)
+    entry = types.SimpleNamespace(
+        pending_invoke_ids=set(),
+        client=types.SimpleNamespace(_gen=1))
+    out: dict = {}
+    emitted = []
+
+    async def run():
+        async for item in server._json_finalize(
+                _FakeRequest(), object(), "sid",
+                {"type": "json_object"}, {}, "key", entry, set(),
+                "turn", "lixo", "lixo", False, is_stream, out):
+            emitted.append(item)
+    asyncio.run(run())
+    return out, emitted
+
+
+def test_rescue_json_com_calls_texto_e_usage_iguais_stream_e_nao(
+        monkeypatch):
+    out_stream, emitted = _run_finalize_calls(monkeypatch, True)
+    out_plain, emitted_plain = _run_finalize_calls(monkeypatch, False)
+    # preamble descartado nos dois modos: nada emitido no SSE e
+    # result["text"] vazio igual ao nao-stream (calls_via_nudge)
+    assert emitted == [] and emitted_plain == []
+    assert out_stream["text"] == out_plain["text"] == ""
+    assert out_stream["calls"] == out_plain["calls"]
+    assert out_stream["calls"][0]["arguments"] == {"sku": "ABC-123"}
+    # consumption/usage conta o output real entregue: so as calls
+    usage_stream = server._output_usage_estimate(
+        out_stream["text"], out_stream["calls"])
+    usage_plain = server._output_usage_estimate(
+        out_plain["text"], out_plain["calls"])
+    assert usage_stream == usage_plain > 0
+    assert usage_stream == server._output_usage_estimate(
+        "", out_stream["calls"])
+
+
+def test_json_buffer_append_para_no_teto():
+    cap = server._JSON_BUFFER_MAX_CHARS
+    assert cap == server._JSON_EXTRACT_MAX_CHARS + 4096
+    buf, overflow = server._json_buffer_append("", "x" * (cap + 50000))
+    assert overflow is True and len(buf) == cap
+    buf2, overflow2 = server._json_buffer_append(buf, "y" * 1000)
+    assert overflow2 is True and buf2 == buf  # nao cresce mais
+    buf3, overflow3 = server._json_buffer_append("abc", "def")
+    assert (buf3, overflow3) == ("abcdef", False)
+
+
+def test_json_stream_payload_acima_do_teto_unsatisfied(gateway_env):
+    cap = server._JSON_BUFFER_MAX_CHARS
+    gateway_env.chat_script.append(_text_events("x" * (cap + 50000)))
+    _, client = _make_openai()
+    before = dict(server._RESCUE)
+
+    async def run():
+        async with client:
+            stream = await client.chat.completions.create(
+                model="muse",
+                messages=[{"role": "user", "content": "json"}],
+                response_format={"type": "json_object"},
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+            parts = []
+            usage = None
+            async for chunk in stream:
+                if chunk.usage is not None:
+                    usage = chunk.usage
+                for choice in chunk.choices:
+                    if choice.delta and choice.delta.content:
+                        parts.append(choice.delta.content)
+            entregue = "".join(parts)
+            # buffer entregue nao passa do teto, sem turno de rescate
+            assert len(entregue) <= cap
+            assert len(gateway_env.recorded_chats) == 1
+            assert usage is not None
+            assert usage.completion_tokens == \
+                server.estimate_tokens(entregue)
+
+    asyncio.run(run())
+    assert server._RESCUE["json_unsatisfied"] == \
+        before["json_unsatisfied"] + 1
+    assert server._RESCUE["json_rescue"] == before["json_rescue"]

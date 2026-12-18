@@ -327,17 +327,38 @@ def _rate_limit_config() -> tuple[int, int]:
     return rpm, min(burst, rpm)
 
 
+_RATE_LIMIT_PRUNE_INTERVAL = 60.0
+
+
 def _prune_rate_limit_buckets(buckets: dict, burst: int,
-                              mono: float) -> None:
-    """Poda so bucket CHEIO e ocioso ha > 1h. Bucket parcial nunca e
-    podado: request em voo / capacidade consumida nao se perde (a
-    chave removida do env com bucket cheio nao fica ativa p/ sempre)."""
+                              mono: float, rpm: int = 0) -> None:
+    """Poda bucket ocioso ha > 1h cujo refill VIRTUAL ja o encheu.
+
+    O refill real so acontece no _rate_limit_check da propria chave:
+    sem o calculo virtual, bucket parcial ocioso ha dias nunca era
+    podado e o dict (scan O(n) sob lock) crescia sem teto. Bucket em
+    uso (seen recente) ou ainda nao reabastecido nunca e podado."""
     if burst < 1:
         return
     for old_id in [k for k, b in buckets.items()
                    if mono - b.get("seen", mono) > 3600
-                   and b.get("tokens", 0) >= float(burst)]:
+                   and b.get("tokens", 0)
+                   + max(0.0, mono - b.get("updated", mono))
+                   * rpm / 60.0 >= float(burst)]:
         buckets.pop(old_id, None)
+
+
+def _maybe_prune_rate_limit_buckets(state_dict: dict, buckets: dict,
+                                    burst: int, mono: float,
+                                    rpm: int) -> None:
+    """Prune no maximo 1x a cada 60s (timestamp no state, sob o mesmo
+    lock do chamador): o scan O(n) nao roda em todo POST//metrics."""
+    last = state_dict.get("rate_limit_last_prune")
+    if isinstance(last, (int, float)) \
+            and 0.0 <= mono - last < _RATE_LIMIT_PRUNE_INTERVAL:
+        return
+    state_dict["rate_limit_last_prune"] = mono
+    _prune_rate_limit_buckets(buckets, burst, mono, rpm)
 
 
 def _valid_api_keys(state_dict: dict) -> list[str]:
@@ -369,7 +390,8 @@ def _rate_limit_check(state_dict: dict, token: str,
     key_id = _rate_limit_key_id(token)
     with _RATE_LIMIT_LOCK:
         buckets: dict = state_dict.setdefault("rate_limit_buckets", {})
-        _prune_rate_limit_buckets(buckets, burst, mono)
+        _maybe_prune_rate_limit_buckets(state_dict, buckets, burst,
+                                        mono, rpm)
         bucket = buckets.get(key_id)
         if bucket is None:
             bucket = {"tokens": float(burst), "updated": mono,
@@ -394,11 +416,11 @@ def _rate_limit_summary(state_dict: dict | None = None,
     (64 bits). Poda bucket cheio ocioso antes de contar active_keys
     e AGREGA rejeicoes na colisao do truncamento (+=, nao sobrescreve)."""
     rpm, burst = _rate_limit_config()
-    buckets = (state_dict if state_dict is not None else state) \
-        .get("rate_limit_buckets") or {}
+    sd = state_dict if state_dict is not None else state
+    buckets = sd.get("rate_limit_buckets") or {}
     mono = time.monotonic() if now is None else now
     with _RATE_LIMIT_LOCK:
-        _prune_rate_limit_buckets(buckets, burst, mono)
+        _maybe_prune_rate_limit_buckets(sd, buckets, burst, mono, rpm)
         rejected: dict[str, int] = {}
         for k, b in buckets.items():
             if b.get("rejected"):
@@ -1917,6 +1939,9 @@ _JSON_SCHEMA_MAX_BYTES = 32768
 _JSON_SCHEMA_MAX_DEPTH = 32
 _JSON_SCHEMA_MAX_NODES = 2000
 _JSON_EXTRACT_MAX_CHARS = 262144
+# Teto do buffer stream em JSON mode: extract max + folga p/ cercas/
+# preambulo curto. Alem disso o buffer para de crescer (overflow).
+_JSON_BUFFER_MAX_CHARS = _JSON_EXTRACT_MAX_CHARS + 4096
 _JSON_EXTRACT_MAX_CANDIDATES = 8
 _JSON_VALIDATION_BUDGET = 10000
 _JSON_SUPPORTED_KEYWORDS = frozenset({
@@ -2371,6 +2396,20 @@ def _json_rescue_prompt(spec: dict) -> str:
              else " O JSON deve ser um unico objeto.") + ")")
 
 
+def _json_buffer_append(buf: str, chunk: str) -> tuple[str, bool]:
+    """Acumula no buffer JSON com teto: (novo_buf, overflow).
+
+    Alem de _JSON_BUFFER_MAX_CHARS o buffer NAO cresce (o gerador
+    continua sendo consumido pelo chamador, so o acumulo para) e o
+    overflow marca o turno: nada extraido de 256KB+ e confiavel."""
+    room = _JSON_BUFFER_MAX_CHARS - len(buf)
+    if room <= 0:
+        return buf, True
+    if len(chunk) > room:
+        return buf + chunk[:room], True
+    return buf + chunk, False
+
+
 async def _json_rescue_turn(request, client, session_id, spec, pending,
                             key, entry, media_seen, turn_id, out: dict):
     """UM turno de rescate JSON na mesma sessao (maquinaria do nudge).
@@ -2382,7 +2421,8 @@ async def _json_rescue_turn(request, client, session_id, spec, pending,
     igual ao turno principal (o finalizador bloqueia JSON por cima).
     """
     out.update({"text": "", "calls": None, "saw_media": False,
-                "saw_commentary": False, "md_status": ""})
+                "saw_commentary": False, "md_status": "",
+                "overflow": False})
     async for kind, ev in chat_events(
             request, client, _json_rescue_prompt(spec),
             session_id=session_id, media_seen=media_seen,
@@ -2416,12 +2456,14 @@ async def _json_rescue_turn(request, client, session_id, spec, pending,
         if t:
             if (ev.get("payload") or {}).get("media"):
                 out["saw_media"] = True
-            out["text"] += t
+            out["text"], ov = _json_buffer_append(out["text"], t)
+            out["overflow"] = out["overflow"] or ov
 
 
 async def _json_finalize(request, client, session_id, spec, pending,
                          key, entry, media_seen, turn_id, streamed,
-                         base, block_rescue, is_stream, out: dict):
+                         base, block_rescue, is_stream, out: dict,
+                         overflow: bool = False):
     """Fecha um turno com response_format: valida, resgata 1x, ou marca.
 
     Em stream o motor BUFFERIZOU os deltas (nada parcial saiu): aqui
@@ -2438,6 +2480,18 @@ async def _json_finalize(request, client, session_id, spec, pending,
     """
     out.update({"text": base, "calls": None, "unsatisfied": False,
                 "input_tokens_extra": 0})
+    if overflow:
+        # Buffer estourou o teto: sem validacao nem rescate (nada
+        # extraivel de 256KB+ e confiavel); entrega o texto original
+        # ja truncado no teto e marca unsatisfied direto.
+        _RESCUE["json_unsatisfied"] += 1
+        out["unsatisfied"] = True
+        print("[json] AVISO buffer JSON estourou o teto "
+              f"({_JSON_BUFFER_MAX_CHARS} chars); unsatisfied sem "
+              "rescate, texto truncado entregue", flush=True)
+        if is_stream and base:
+            yield ("text", base)
+        return
     extracted, err = _validate_json_text(base, spec)
     if extracted is not None:
         out["text"] = extracted
@@ -2466,10 +2520,20 @@ async def _json_finalize(request, client, session_id, spec, pending,
             media_seen, turn_id, rescue):
         yield item
     if rescue.get("calls"):
+        # Decisao: preamble com calls e DESCARTADO nos dois modos
+        # (igual ao calls_via_nudge do motor, que zera result["text"]
+        # no nao-stream). Emitir no SSE divergia do result e do
+        # _record_consumption, que conta so o output real: as calls.
         out["calls"] = rescue["calls"]
-        out["text"] = rescue.get("text") or ""
-        if is_stream and out["text"]:
-            yield ("text", out["text"])
+        out["text"] = ""
+        return
+    if rescue.get("overflow"):
+        _RESCUE["json_unsatisfied"] += 1
+        out["unsatisfied"] = True
+        print("[json] AVISO rescate estourou o teto do buffer; "
+              "unsatisfied com texto original", flush=True)
+        if is_stream and base:
+            yield ("text", base)
         return
     if rescue.get("saw_media") or (rescue.get("saw_commentary")
                                    and not rescue.get("md_status")):
@@ -4305,6 +4369,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     reann_suprimiu = False
                     nudge_entregou = False
                     json_final = False
+                    json_overflow = False
                     # muse A1/M1: flags de media do round — turno que
                     # entregou presentation (markdown sintetico) ou viu
                     # commentary nao ganha nudge (regeneracao/concorrencia
@@ -4354,15 +4419,25 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         if t:
                             if (ev.get("payload") or {}).get("media"):
                                 saw_media = True
-                            full += t
+                            if json_buffer:
+                                full, ov = _json_buffer_append(full, t)
+                                json_overflow = json_overflow or ov
+                            else:
+                                full += t
                             vis = flt.feed(t)
                             if vis:
                                 sup = reann(vis)
                                 if sup != vis:
                                     reann_suprimiu = True
                                 if sup:
-                                    streamed += sup
-                                    if not json_buffer:
+                                    if json_buffer:
+                                        streamed, ov = \
+                                            _json_buffer_append(
+                                                streamed, sup)
+                                        json_overflow = \
+                                            json_overflow or ov
+                                    else:
+                                        streamed += sup
                                         yield ("text", sup)
                     # flush do filtro ANTES do nudge: o tail pertence ao 1o
                     # turno — emitir depois do best invertia a ordem dos
@@ -4373,8 +4448,12 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         if sup != tail:
                             reann_suprimiu = True
                         if sup:
-                            streamed += sup
-                            if not json_buffer:
+                            if json_buffer:
+                                streamed, ov = _json_buffer_append(
+                                    streamed, sup)
+                                json_overflow = json_overflow or ov
+                            else:
+                                streamed += sup
                                 yield ("text", sup)
                     if not calls and \
                             _deve_nudge(streamed, calls, md_status) and \
@@ -4447,7 +4526,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 if t:
                                     if (ev.get("payload") or {}).get("media"):
                                         nudge_saw_media = True
-                                    nudge_full += t
+                                    if json_buffer:
+                                        nudge_full, ov = \
+                                            _json_buffer_append(
+                                                nudge_full, t)
+                                        json_overflow = \
+                                            json_overflow or ov
+                                    else:
+                                        nudge_full += t
                             print(f"[round] nudge tentativa {n_att + 1}/2 "
                                   f"status={nudge_status} "
                                   f"text_len={len(nudge_full)}", flush=True)
@@ -4537,7 +4623,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 base,
                                 saw_media or (saw_commentary
                                               and not md_status),
-                                bool(body.get("stream")), jout):
+                                bool(body.get("stream")), jout,
+                                overflow=json_overflow):
                             yield item
                         if jout.get("calls"):
                             calls = jout["calls"]
@@ -4636,6 +4723,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         try:
             streamed = ""  # o que o cliente EFETIVAMENTE recebeu
             calls_via_nudge = False
+            json_overflow = False
             # muse A1/M1: flags de media do round (ver continuacao) —
             # turno que entregou presentation ou viu commentary nao ganha
             # nudge (regeneracao/concorrencia com geracao pendente)
@@ -4685,16 +4773,28 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     if t:
                         if (ev.get("payload") or {}).get("media"):
                             saw_media = True
-                        full += t
+                        if json_buffer:
+                            full, ov = _json_buffer_append(full, t)
+                            json_overflow = json_overflow or ov
+                        else:
+                            full += t
                         vis = flt.feed(t)
                         if vis:
-                            streamed += vis
-                            if not json_buffer:
+                            if json_buffer:
+                                streamed, ov = _json_buffer_append(
+                                    streamed, vis)
+                                json_overflow = json_overflow or ov
+                            else:
+                                streamed += vis
                                 yield ("text", vis)
                 tail = flt.flush()
                 if tail:
-                    streamed += tail
-                    if not json_buffer:
+                    if json_buffer:
+                        streamed, ov = _json_buffer_append(
+                            streamed, tail)
+                        json_overflow = json_overflow or ov
+                    else:
+                        streamed += tail
                         yield ("text", tail)
                 if full or calls or saw_media \
                         or (saw_commentary and not md_status) \
@@ -4816,7 +4916,12 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         if t:
                             if (ev.get("payload") or {}).get("media"):
                                 nudge_saw_media = True
-                            nudge_full += t
+                            if json_buffer:
+                                nudge_full, ov = _json_buffer_append(
+                                    nudge_full, t)
+                                json_overflow = json_overflow or ov
+                            else:
+                                nudge_full += t
                     print(f"[round] nudge tentativa {n_att + 1}/2 "
                           f"status={nudge_status} "
                           f"text_len={len(nudge_full)}", flush=True)
@@ -4904,7 +5009,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         pool_key, entry, round_media_seen, turn_id,
                         streamed, full,
                         saw_media or (saw_commentary and not md_status),
-                        bool(body.get("stream")), jout):
+                        bool(body.get("stream")), jout,
+                        overflow=json_overflow):
                     yield item
                 if jout.get("calls"):
                     calls = jout["calls"]

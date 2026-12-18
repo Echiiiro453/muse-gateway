@@ -346,22 +346,50 @@ def test_burst_maior_que_rpm_clampa(monkeypatch):
     assert server._rate_limit_config() == (30, 30)
 
 
-def test_poda_so_bucket_cheio_e_ocioso(monkeypatch):
+def test_poda_bucket_ocioso_com_refill_virtual(monkeypatch):
     _set_limit(monkeypatch, rpm=60, burst=2)
     now = 10000.0
     st = {"rate_limit_buckets": {
         "cheio-velho": {"tokens": 2.0, "updated": now - 7200,
                         "seen": now - 7200, "rejected": 0},
+        # parcial ocioso: refill virtual (0.5 + 7200s * 1/s) encheu
         "parcial-velho": {"tokens": 0.5, "updated": now - 7200,
                           "seen": now - 7200, "rejected": 0},
+        # parcial EM USO: seen recente nunca e podado
+        "parcial-em-uso": {"tokens": 0.5, "updated": now - 7200,
+                           "seen": now, "rejected": 0},
+        # ocioso mas refill virtual insuficiente (updated recente)
+        "parcial-sem-refill": {"tokens": 0.0, "updated": now,
+                               "seen": now - 7200, "rejected": 0},
         "cheio-recente": {"tokens": 2.0, "updated": now,
                           "seen": now, "rejected": 0},
     }}
     assert server._rate_limit_check(st, TEST_API_KEY, now=now) is None
     buckets = st["rate_limit_buckets"]
     assert "cheio-velho" not in buckets  # cheio + ocioso > 1h: poda
-    assert "parcial-velho" in buckets  # parcial nunca e podado
+    assert "parcial-velho" not in buckets  # refill virtual encheu
+    assert "parcial-em-uso" in buckets
+    assert "parcial-sem-refill" in buckets
     assert "cheio-recente" in buckets
+
+
+def test_prune_throttle_uma_vez_por_minuto(monkeypatch):
+    _set_limit(monkeypatch, rpm=60, burst=60)
+    chamadas = []
+    original = server._prune_rate_limit_buckets
+
+    def contando(buckets, burst, mono, rpm=0):
+        chamadas.append(mono)
+        return original(buckets, burst, mono, rpm)
+
+    monkeypatch.setattr(server, "_prune_rate_limit_buckets", contando)
+    st: dict = {}
+    assert server._rate_limit_check(st, TEST_API_KEY, now=1000.0) is None
+    assert server._rate_limit_check(st, TEST_API_KEY, now=1001.0) is None
+    server._rate_limit_summary(st, now=1030.0)
+    assert chamadas == [1000.0]  # 2o POST e /metrics nao re-executam
+    assert server._rate_limit_check(st, TEST_API_KEY, now=1061.0) is None
+    assert chamadas == [1000.0, 1061.0]  # apos 60s poda de novo
 
 
 def test_summary_poda_ocioso_e_agrega_rejeitados_64bits(monkeypatch):
@@ -379,9 +407,9 @@ def test_summary_poda_ocioso_e_agrega_rejeitados_64bits(monkeypatch):
                           "seen": now - 7200, "rejected": 0},
     }}
     resumo = server._rate_limit_summary(st, now=now)
-    # cheio ocioso podado (sai de active_keys e dos rejeitados);
-    # parcial ocioso fica; colisao do truncamento AGREGA (2 + 3)
-    assert resumo["active_keys"] == 3
+    # cheio e parcial ociosos podados (refill virtual; saem de
+    # active_keys e dos rejeitados); colisao do truncamento AGREGA
+    assert resumo["active_keys"] == 2
     assert resumo["rejected_by_key"] == {prefixo: 5}
     assert resumo["rejected_total"] == 5
 
