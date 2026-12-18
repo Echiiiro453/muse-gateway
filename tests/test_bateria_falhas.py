@@ -6,14 +6,14 @@ import. Recovery budget (initial + at most 2 recoveries, never a 4th
 request) is proven by recorded chat/continue counters in rescue tests.
 
 Flow: F01 (new + post-tool_result start, stream True/False), F02, F03, F04,
-F05 (quote/fence/plan), F06, F07, F08, F10, F11, F13 (none/required),
+F05 (quote/fence/plan), F06, F07, F08, F09, F10, F11, F12, F13 (none/required),
 F14 (commentary gate unit + post-gate flow + useful-text variant), F15
 (JSON valid/invalid, media delivered, media commentary), F16 (3 parallel
 conversations, per-session scripts).
 Unit (muse.turn_policy.decide): F09 writing_uncertain, F12 blocked.
-Skipped flow (v1 gaps): F09 server does not populate writing_uncertain
-(state check before repeating a write); F12 server does not populate
-blocked (permission denied). Controlled clock: not applicable outside the
+F09/F12 flows use explicit gateway_task reports from the executor.
+They do not infer unknown writes or permission denial from model prose.
+Controlled clock: not applicable outside the
 CommentaryGate hold (MUSE_COMMENTARY_HOLD_S, shortened in F14); ping
 timing uses short MUSE_SSE_KEEPALIVE_S plus a scripted fake delay.
 """
@@ -308,11 +308,15 @@ def test_f09_unit_writing_uncertain_verify_state():
     assert decide(Attempt(writing_uncertain=True), 0)[0] == "verify_state"
 
 
-@pytest.mark.skip(reason="gap v1: server ainda nao popula "
-                         "writing_uncertain (verificacao de estado antes "
-                         "de repetir escrita)")
-def test_f09_flow_writing_uncertain_verify_state(gateway_env):
-    raise AssertionError("skipped: gap v1")
+def test_f09_flow_writing_uncertain_verify_state(gateway_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "TASK_STATE_FILE", tmp_path / "tasks.json")
+    result, _ = asyncio.run(_run(_tool_body(
+        "Check the uncertain write",
+        user="executor-f09",
+        gateway_task={"id": "f09", "step": "edit", "writing_uncertain": True})))
+    assert not gateway_env.recorded_chats
+    assert result["incomplete"]["action"] == "verify_state"
+    assert result["incomplete"]["side_effect_unknown"] is True
 
 
 def test_f10_commentary_and_pings_no_concurrent_nudge(gateway_env, monkeypatch):
@@ -348,10 +352,14 @@ def test_f12_unit_blocked():
     assert decide(Attempt(blocked=True), 0)[0] == "blocked"
 
 
-@pytest.mark.skip(reason="gap v1: server ainda nao popula blocked "
-                         "(permissao negada)")
-def test_f12_flow_blocked(gateway_env):
-    raise AssertionError("skipped: gap v1")
+def test_f12_flow_blocked(gateway_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "TASK_STATE_FILE", tmp_path / "tasks.json")
+    result, _ = asyncio.run(_run(_tool_body(
+        "Permission denied",
+        user="executor-f12",
+        gateway_task={"id": "f12", "step": "read", "blocked": True})))
+    assert not gateway_env.recorded_chats
+    assert result["incomplete"]["action"] == "blocked"
 
 
 def test_f13a_tool_choice_none_promise_no_nudge(gateway_env):

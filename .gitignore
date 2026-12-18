@@ -3,6 +3,8 @@ cookies*.txt
 gateway-api-key.txt
 gateway-tokens.json
 sessions.json
+gateway-tasks.json
+gateway-tasks.*.tmp
 gateway-node.json
 gateway-nodes.json
 
