@@ -282,19 +282,39 @@ emissão anterior à falha.
 
 ## 4. Dependências e funcionalidades ainda não implementadas
 
-### UPLOAD-01 — investigar upload e `file_ref`
+### UPLOAD-01 - investigar upload e `file_ref` — CONTRATO CAPTURADO (2026-12-18)
 
-- [ ] Obter o contrato real de upload usando arquivo sintético da própria conta.
-- [ ] Identificar namespace da referência, vínculo com conta/VM/sessão,
-  expiração, limites, autorização e comportamento após reconexão.
-- [ ] Implementar o client somente após conhecer esse contrato.
-- [ ] Rodar probe com referência autêntica ao arquivo enviado e marcador oculto.
-- [ ] Decidir separadamente se o gateway deve oferecer endpoint público.
+Captura no cliente web muse.ai logado (hooks de fetch/XHR/WebSocket na aba do
+browser, arquivos sintéticos com marcador; envios: PDF 604 B x3 e PDF 7.8 MB x2):
 
-**Estado atual correto:** `/fs/upload` não existe; `file_ref` não é resolvido;
-`file_id` de outro provedor também não é resolvido.
-Isso está documentado e não é regressão a corrigir com uma rota fictícia.
-Não sondar caminhos arbitrários da VM como substituto de um upload real.
+- [x] Contrato real obtido: **não existe endpoint HTTP de upload no cliente
+  web**. Nenhum POST multipart/presign/chunk observado (fetch/XHR
+  instrumentados, resource timing limpo, sem forms/iframes/service worker).
+- [x] Canal real identificado: `wss://hatch.metaaivm.com/v1/noise?vm_id=...&auth_token=...`
+  — WebSocket Noise-criptografado (mesma família Noise XX + protobuf já
+  implementada no gateway) com uma VM "hatch" por conversa;
+  `POST /api/hatch/vm/wake` acorda a VM antes do envio
+  (`{"status":"wake_requested"}`), e o envio espera o boot dela.
+- [x] Arquivo pequeno (604 B): vai **INLINE na mensagem Noise** (frame
+  ~3.7 KB contra baseline ~185-450 B). Equivale ao `file_data` inline que o
+  gateway já implementa (TEST-03: ACCEPTED_INGESTED com marcador).
+- [x] Arquivo grande (7.8 MB): entregue e lido pelo backend (marcador
+  recuperado), porém SEM tráfego observável no realm da página — transporte
+  em realm não-observável (worker criado antes do arm ou WebTransport/QUIC).
+  Chunking do caminho grande NÃO capturado; capturar exigiria instrumentar
+  worker (retorno decrescente, registrado aqui como limite da captura).
+- [x] Decisão: **não implementar client de upload** — não há API separada
+  para implementar. A referência de arquivo no muse é o próprio fluxo
+  inline na sessão Noise; o `file_data` inline do gateway já cobre o
+  caminho real do cliente web.
+- [x] `/fs/upload` público continua NÃO existindo por decisão (seria
+  wrapper de conveniência sobre inline chunking; abrir somente se houver
+  demanda real). `file_ref` de terceiros segue não resolvido — sem
+  namespace externo descoberto; docstring do server já reflete.
+
+Nota de método: substituir o CONSTRUTOR `WebSocket` por wrapper quebrava o
+fluxo de envio do app (mensagens ficavam presas em "enviando"); captura
+passiva de `WebSocket.prototype.send` é segura e foi a que funcionou.
 
 ### COOKIE-JSON — eventual retomada do PR #4
 
