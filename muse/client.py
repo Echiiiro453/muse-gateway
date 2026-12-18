@@ -790,18 +790,32 @@ class MuseClient:
             self._ensure_http_locked()
 
     def _ensure_http_locked(self) -> None:
+        try:
+            hot = os.stat(self._cookies_file).st_mtime_ns \
+                != self._cookies_mtime
+        except OSError:
+            hot = False
+        if self._cookies and not hot:
+            return
+        self._install_cookies_from_disk_locked()
+
+    def _install_cookies_from_disk_locked(self) -> None:
+        # Instalacao incondicional a partir do DISCO (fonte da
+        # verdade), sob _renew_lock: stat->load->stat em loop, set
+        # _cookies/_cookies_mtime pos-load, swap do jar + headers.
+        # Quem chama decide se vale a pena: _ensure_http_locked so
+        # quando hot (mtime mudou) ou sem cookies; o renew chama
+        # SEMPRE apos o write (resync forcado, ver la) porque mtime
+        # sozinho nao garante deteccao (granularidade grossa do FS
+        # pode colidir com o mtime do load inicial).
         domain = urlparse(self._origin).hostname or _COOKIE_DOMAIN
         cookies = self._cookies
         mtime = self._cookies_mtime
         for _ in range(10):
             try:
                 mtime = os.stat(self._cookies_file).st_mtime_ns
-                hot = mtime != self._cookies_mtime
             except OSError:
                 mtime = self._cookies_mtime
-                hot = False
-            if self._cookies and not hot:
-                return
             cookies = load_cookies(self._cookies_file, domain)
             try:
                 mtime_depois = os.stat(self._cookies_file).st_mtime_ns
@@ -843,7 +857,9 @@ class MuseClient:
 
         200: merge dos Set-Cookie no jar + arquivo regravado
         atomicamente se algo mudou (os outros clients pegam pelo
-        hot-reload de mtime). 401/403: sessao rejeitada de verdade —
+        hot-reload de mtime; ESTA instancia resincroniza do disco
+        apos o write, sem depender de mtime). 401/403: sessao
+        rejeitada de verdade —
         retorna o status sem levantar, quem chama loga/conta.
         Retorna (status_http, cookies_mudaram). Sincrono (requests):
         chamar via asyncio.to_thread.
@@ -931,12 +947,19 @@ class MuseClient:
         changed = write_cookies_atomic(self._cookies_file, updates,
                                        removals=removals, domain=domain,
                                        expected=before)
-        # NAO sincroniza _cookies_mtime com o arquivo regravado: o
-        # proximo _ensure_http faz hot-reload e pega tambem um update
-        # concorrente gravado durante o GET (o merge sob lock o
-        # preservou no arquivo, mas _cookies/jar desta instancia nao
-        # o conhecem; sincronizar o mtime o esconderia ate a proxima
-        # escrita externa).
+        # Resync FORCADO do disco (sob _renew_lock), mudou ou nao:
+        # o CAS pode ter pulado tudo (update vazio + removal
+        # divergente do expected => sem regravar, mtime intacto) e
+        # o _cookies/jar desta instancia ja foram mutados acima
+        # (pop/update) — apostar no hot-reload por mtime do proximo
+        # _ensure_http falha quando o mtime da escrita concorrente
+        # colide com o do load inicial (granularidade grossa do FS,
+        # CI windows-3.13): hot=False devolvia o in-memory stale
+        # divergente do disco. Disco e a fonte da verdade: update
+        # concorrente durante o GET, absorvido pelo CAS no arquivo,
+        # entra agora tambem no in-memory/jar, e _cookies_mtime
+        # fica o pos-load.
+        self._install_cookies_from_disk_locked()
         return status, changed
 
     def _api(self, method: str, path: str, json_body=None, retries: int = 5):

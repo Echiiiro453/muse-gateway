@@ -992,6 +992,37 @@ def test_renew_remocao_concorrente_preserva_cookie(tmp_path, capsys):
     assert client._cookies["sess"] == "CONCORRENTE"
 
 
+def test_renew_cas_skip_resync_in_memory_mesmo_mtime(tmp_path, capsys):
+    # Regressao CI windows-3.13: CAS pula a remocao (write concorrente
+    # preservado no disco) e o mtime da escrita concorrente colide com
+    # o do load inicial (granularidade grossa do FS, forcada aqui via
+    # utime): hot-reload por mtime nao detecta e o in-memory stale
+    # (sess removido pelo renew) divergia do disco => KeyError.
+    # O renew tem que resincronizar do disco ele mesmo.
+    f = tmp_path / "cookies.txt"
+    write_cookie_file(f)
+    client = MuseClient(str(f))
+    mtime_anotado = f.stat().st_mtime_ns
+    client._http = FakeHTTP(FakeResp(200, {"sess": ""}))
+    resultado = {}
+    t, libera = _renew_preso_no_get(client, resultado)
+    try:
+        assert write_cookies_atomic(
+            str(f), {"sess": "CONCORRENTE"}) is True
+        # colisao deterministica: mtime do arquivo == _cookies_mtime
+        os.utime(f, ns=(mtime_anotado, mtime_anotado))
+    finally:
+        libera.set()
+    t.join(timeout=10)
+    assert not t.is_alive()
+    assert resultado == {"renew": (200, False)}
+    assert load_cookies(str(f)) == {"sess": "CONCORRENTE", "other": "KEEP"}
+    assert "cookie alterado durante renovacao, preservado" in \
+        capsys.readouterr().out
+    # direto, sem _ensure_http posterior: resync e do proprio renew
+    assert client._cookies["sess"] == "CONCORRENTE"
+
+
 def test_renew_renew_concorrentes_preserva_o_que_gravou(tmp_path):
     # Dois clients (instancias) no mesmo arquivo: B completa o renew
     # enquanto A esta preso no GET; o merge de A (snapshot OLD) nao
