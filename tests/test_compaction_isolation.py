@@ -344,6 +344,33 @@ def test_alias_de_modelo_usa_rota_isolada_e_loga_sem_conteudo(
     assert RESUMO not in captured
 
 
+def test_guia_do_resumo_so_na_rota_compaction(gateway_env, expired_errors):
+    """P2/§6.2 do guia: o resumo precisa carregar estado real verificado
+    e o proximo passo NAO concluido — a falha de campo foi o agente crer
+    que a etapa corrente terminou apos o resumo. O guia anexado pelo
+    gateway so entra no prompt da rota isolada; o fluxo normal segue sem
+    injecao (disciplina tem propria via)."""
+    async def scenario():
+        gateway_env.chat_script.append(_invoke_events(INVOKE))
+        await _run_round(_original_body())
+        entry = _pending()[INVOKE]["entry"]
+        prompt_normal = gateway_env.recorded_chats[0]["prompt"]
+        assert "[instrucao do gateway sobre o resumo]" not in prompt_normal
+        assert "PROXIMO PASSO NAO CONCLUIDO" not in prompt_normal
+
+        gateway_env.chat_script.append(_text_events(RESUMO))
+        summary, _ = await _run_round(_summary_body())
+        await _drain_bg()
+        assert summary["text"] == RESUMO
+        prompt = gateway_env.recorded_chats[1]["prompt"]
+        assert "[instrucao do gateway sobre o resumo]" in prompt
+        assert "PROXIMO PASSO NAO CONCLUIDO" in prompt
+        assert "Estado REAL verificado" in prompt
+        _assert_pending_intact(entry)
+
+    asyncio.run(scenario())
+
+
 def test_prosa_sem_sinal_nao_e_compactacao(gateway_env, expired_errors):
     """Sem sinal, model=muse + 'resuma o historico' e fluxo normal."""
     async def scenario():

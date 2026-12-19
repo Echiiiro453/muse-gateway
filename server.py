@@ -4462,6 +4462,28 @@ def _compaction_request_error(body) -> str | None:
     return None
 
 
+# P2 do guia (sessoes longas): guia anexado ao prompt da rota de
+# compactacao. O pedido de resumo vem do cliente e o gateway nao o
+# reescreve — apenas exige que o resumo carregue o estado real
+# verificado e o proximo passo NAO concluido. Falha de campo observada
+# na bateria §6.2 (endurance-r3): apos o resumo o agente encerrou o
+# turno no meio crendo que a etapa corrente ja terminava.
+COMPACTAO_GUIA = (
+    "[instrucao do gateway sobre o resumo]\n"
+    "Estruture o resumo com, nesta ordem:\n"
+    "1) Objetivo da tarefa.\n"
+    "2) Restricoes e formato combinados (nomes de arquivos, campos, "
+    "protocolo de conferencia).\n"
+    "3) Estado REAL verificado ate agora, com contagens exatas: so "
+    "conste como pronto o que foi escrito e conferido de fato.\n"
+    "4) PROXIMO PASSO NAO CONCLUIDO: o ultimo passo confirmado e a "
+    "acao exata a retomar, com o criterio de conclusao dela.\n"
+    "Se algum passo foi anunciado mas ainda nao foi executado ou "
+    "conferido, declare-o NAO CONCLUIDO no item 4 e nao apresente a "
+    "tarefa como terminada enquanto existir passo pendente."
+)
+
+
 async def _run_compaction_round(request: Request, body: dict,
                                 protocol: str, result: dict,
                                 turn_id: str | None = None):
@@ -4491,6 +4513,7 @@ async def _run_compaction_round(request: Request, body: dict,
         clean_body.pop(field, None)
     prompt, _tools, items = await build_prompt(
         clean_body, protocol, compaction=True)
+    prompt += "\n\n" + COMPACTAO_GUIA
     result["input_tokens"] = _input_usage_estimate(prompt, [], items)
     pool: ConnPool = state["pool"]
     lock = state.setdefault("conv_locks", {}).setdefault(
