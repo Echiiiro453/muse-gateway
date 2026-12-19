@@ -155,3 +155,16 @@ permissions or task requirements. The executor must classify those facts,
 keep logical operation IDs stable, and verify uncertain effects.
 Without that integration, existing clients retain the earlier heuristic
 recovery behavior; they do not gain a general exactly-once guarantee.
+
+## Compaction requests
+
+Explicitly signalled compaction requests (`request_kind="compaction"`
+or a dedicated compaction model alias) run on the isolated route
+described in `docs/COMPACTION.md`. That route does not touch task state:
+the task-guard wrapper short-circuits it before any scope lock, ledger
+access, `begin`, `before_request` or `record_calls`; it does not count
+as a task
+model request, and does not alter pending tool calls. A compaction
+request carrying `gateway_task` is rejected with HTTP 400
+`invalid_request_error`; send compaction without the task envelope and
+resume the tracked task through its normal tool-result request.

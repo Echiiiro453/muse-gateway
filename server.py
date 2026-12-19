@@ -1580,8 +1580,17 @@ class ConnPool:
                     for k in mortas:
                         smap.pop(k, None)
                     _save_sessions()
+            # Trava de conversa normal vive sob a chave crua k (entry
+            # conv:<k>); trava de compactacao vive sob a propria chave
+            # compact:<k> (entry compact:<k>). Manter a trava enquanto
+            # qualquer uma das entries existir: remover uma trava
+            # compact: viva na janela de liberacao com waiter na fila
+            # deixaria um terceiro resumo criar uma segunda trava e
+            # rodar concorrente na mesma conexao.
             for k in [k for k, lk in state.get("conv_locks", {}).items()
-                      if f"conv:{k}" not in self.entries and not lk.locked()]:
+                      if k not in self.entries
+                      and f"conv:{k}" not in self.entries
+                      and not lk.locked()]:
                 state["conv_locks"].pop(k, None)
             for k in [k for k, lk in self._init_locks.items()
                       if k not in self.entries and not lk.locked()]:
@@ -2731,22 +2740,29 @@ def _registered_tools_block(tools: list) -> str:
     return suffix if lines else ""
 
 
-async def build_prompt(body: dict, protocol: str) -> tuple[str, list, list]:
+async def build_prompt(body: dict, protocol: str,
+                       compaction: bool = False) -> tuple[str, list, list]:
     """Monta o prompt único a partir do body do protocolo.
 
     Retorna (prompt, tools, items): items = imagens da última mensagem user
     (schema nativo multimodal do chat.stream; URLs remotas são baixadas).
+
+    compaction=True monta somente o historico achatado: nenhuma tool e
+    normalizada/registrada e nenhuma instrucao de execucao, politica de
+    turno ou JSON e injetada pelo gateway.
     """
     if protocol == "openai":
-        tools = bridge.normalize_tools_openai(body.get("tools"))
+        tools = [] if compaction else bridge.normalize_tools_openai(
+            body.get("tools"))
         norm = bridge.openai_messages_to_norm(body.get("messages", []))
     else:
-        tools = bridge.normalize_tools_anthropic(body.get("tools"))
+        tools = [] if compaction else bridge.normalize_tools_anthropic(
+            body.get("tools"))
         norm = bridge.anthropic_messages_to_norm(
             body.get("system"), body.get("messages", []))
-    if AGENT_DISCIPLINE_ENABLED:
+    if AGENT_DISCIPLINE_ENABLED and not compaction:
         _inject_agent_discipline(norm, tools)
-    json_spec = _json_spec_from_body(body, protocol)
+    json_spec = None if compaction else _json_spec_from_body(body, protocol)
     if json_spec and not _json_force_call(body, protocol):
         # instrucao condicional no system efetivo: entra no prompt
         # achatado e no _input_usage_estimate; force_call (tool_choice
@@ -2766,7 +2782,7 @@ async def build_prompt(body: dict, protocol: str) -> tuple[str, list, list]:
             status.append("NOT delivered (you cannot read them, do not "
                           "claim to have read them): " + ", ".join(dropped) + ".")
         prompt += "\n\n[attachment status] " + " ".join(status)
-    if AGENT_DISCIPLINE_ENABLED:
+    if AGENT_DISCIPLINE_ENABLED and not compaction:
         prompt += TURN_REMINDER
     return prompt, tools, items
 
@@ -3282,7 +3298,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                       pre_text: str = "",
                       items: list | None = None,
                       media_seen: set | None = None,
-                      turn_id: str | None = None):
+                      turn_id: str | None = None,
+                      task_tracking: bool = True):
     """Itera client.chat()/continue_turn() com ping enquanto a Muse 'pensa'.
 
     listen_only=True: continuação pós-invoke — envia os invoke-results (com
@@ -3306,13 +3323,13 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
         agen = client.continue_turn(session_id, invoke_results or [],
                                     pre_text=pre_text)
     else:
-        run = _TASK_RUN.get()
+        run = _TASK_RUN.get() if task_tracking else None
         if run is not None:
             prompt += "\n" + run.hint()
         print(f"[round] send prompt={len(prompt)} chars session={session_id[:8]}"
               + (f" + {len(items)} anexo(s)" if items else ""), flush=True)
         agen = client.chat(session_id, prompt, items=items)
-    run = _TASK_RUN.get()
+    run = _TASK_RUN.get() if task_tracking else None
     if run is not None:
         agen = _task_model_events(agen, run)
     rec = {
@@ -4373,7 +4390,150 @@ async def _client_gone(request: Request) -> bool:
         return False
 
 
+# ---------------- compactacao isolada (Prioridade 1) ----------------
+# Sinais aceitos SOMENTE na origem do pedido autenticado. Nunca inferir
+# compactacao da prosa, da ausencia de tools ou de tool_choice: sem um
+# destes sinais o pedido segue integralmente pelo fluxo normal.
+_COMPACTION_MODELS = frozenset({"muse-compaction", "muse-compact"})
+
+
+def _normalized_compaction_model(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    model = value.strip()
+    if "/" in model:
+        # Remove um unico prefixo provider/, ex. muse/muse-compaction.
+        model = model.split("/", 1)[1].strip()
+    return model
+
+
+def _compaction_models() -> frozenset:
+    models = set(_COMPACTION_MODELS)
+    for item in os.environ.get("MUSE_COMPACTION_MODELS", "").split(","):
+        model = _normalized_compaction_model(item)
+        if model:
+            models.add(model)
+    return frozenset(models)
+
+
+def _compaction_signal(body) -> str | None:
+    """Rotulo diagnostico do sinal explicito, ou None no fluxo normal."""
+    if not isinstance(body, dict):
+        return None
+    signals = []
+    if body.get("request_kind") == "compaction":
+        signals.append("request_kind=compaction")
+    model = _normalized_compaction_model(body.get("model"))
+    if model and model in _compaction_models():
+        signals.append(f"model={model}")
+    return " ".join(signals) or None
+
+
+def _compaction_request_error(body) -> str | None:
+    if (_compaction_signal(body) is not None
+            and isinstance(body, dict)
+            and body.get("gateway_task") is not None):
+        return ("gateway_task is not allowed on compaction requests; "
+                "send compaction without task state")
+    return None
+
+
+async def _run_compaction_round(request: Request, body: dict,
+                                protocol: str, result: dict,
+                                turn_id: str | None = None):
+    """Uma passada isolada de resumo, sem tocar o turno principal.
+
+    Nao le nem altera pending_invokes/pending_invoke_ids e nao registra
+    tools. O wrapper _task_guard curto-circuita esta rota antes de lock
+    de escopo/ledger/begin/before_request/record_calls. A chave de pool
+    e a trava sao compact:<conv_key>; cada resumo abre uma sessao Muse
+    nova nessa conexao e a esquece (forget_session) ao fim, portanto
+    desconexao/erro encerra somente esta geracao.
+    """
+    signal = _compaction_signal(body) or "compaction"
+    conv_key = compute_conv_key(body, protocol)
+    pool_key = f"compact:{conv_key}"
+    print(f"[{_now()}] [compaction] resumo isolado via {signal} "
+          f"pool={pool_key[:20]}", flush=True)
+    result["input_tokens"] = 0
+    result["saw_commentary"] = False
+    result["json_unsatisfied"] = False
+    result["text"] = ""
+    result["calls"] = None
+    result["truncated"] = False
+    clean_body = dict(body)
+    for field in ("tools", "tool_choice", "response_format",
+                  "gateway_task", "request_kind"):
+        clean_body.pop(field, None)
+    prompt, _tools, items = await build_prompt(
+        clean_body, protocol, compaction=True)
+    result["input_tokens"] = _input_usage_estimate(prompt, [], items)
+    pool: ConnPool = state["pool"]
+    lock = state.setdefault("conv_locks", {}).setdefault(
+        pool_key, asyncio.Lock())
+    full = ""
+    truncated = False
+    try:
+        async with lock:
+            async with pool.acquire(
+                    pool_key, drop_on_session_error=True) as entry:
+                session_id = None
+                try:
+                    session_id = await entry.client.open_session()
+                    events = chat_events(
+                        request, entry.client, prompt,
+                        session_id=session_id, items=items,
+                        media_seen=set(), turn_id=turn_id,
+                        task_tracking=False)
+                    try:
+                        async for kind, ev in events:
+                            if kind == "ping":
+                                yield ("ping", None)
+                                continue
+                            if kind == "truncated":
+                                truncated = True
+                                continue
+                            if not isinstance(ev, dict):
+                                continue
+                            if ev.get("type") == "event":
+                                if ev.get("event") == "media.commentary":
+                                    result["saw_commentary"] = True
+                                elif ev.get("event") == "delta.message_done":
+                                    status = ((ev.get("payload") or {})
+                                              .get("status") or "")
+                                    if status and status != "completed":
+                                        truncated = True
+                                elif ev.get("event") == "client.invoke":
+                                    # Sem tools registradas nesta rota: um
+                                    # invoke residual nunca vira pendencia
+                                    # nem chamada para o cliente.
+                                    continue
+                            text = extract_text(ev)
+                            if text:
+                                full += text
+                                yield ("text", text)
+                    finally:
+                        await events.aclose()
+                finally:
+                    # Sessao descartavel do resumo: sem esquecer, o
+                    # estado de subscription do cliente (_subscribed /
+                    # _stream_to_session) acumula um sid por resumo.
+                    # Falha aqui nao pode mascarar erro da rota.
+                    if session_id:
+                        try:
+                            entry.client.forget_session(session_id)
+                        except Exception:
+                            pass
+    finally:
+        result["text"] = full
+        result["calls"] = None
+        result["truncated"] = truncated
+
+
 def _task_request_error(body: dict) -> str | None:
+    compaction_error = _compaction_request_error(body)
+    if compaction_error:
+        return compaction_error
     try:
         report = parse_report(body.get("gateway_task"))
         if report is not None and not _task_identity(body):
@@ -4417,6 +4577,16 @@ def _task_guard(fn):
     """Opt-in executor state; never derive receipts from model/tool prose."""
     @wraps(fn)
     async def guarded(request, body, protocol, result, *args, **kwargs):
+        if _compaction_signal(body) is not None:
+            compaction_error = _compaction_request_error(body)
+            if compaction_error:
+                raise ValueError(compaction_error)
+            # Rota isolada: sem lock de escopo, ledger, begin,
+            # before_request, record_calls ou task_state_required.
+            async for item in fn(request, body, protocol, result,
+                                 *args, **kwargs):
+                yield item
+            return
         report = parse_report(body.get("gateway_task"))
         identity = _task_identity(body)
         if report is not None and not identity:
@@ -4569,6 +4739,11 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     Pool: cada conversa roda na sua conexao dedicada (mode auto); a
     continuacao volta SEMPRE pra conexao que recebeu o invoke.
     """
+    if _compaction_signal(body) is not None:
+        async for item in _run_compaction_round(
+                request, body, protocol, result, turn_id=turn_id):
+            yield item
+        return
     pool: ConnPool = state["pool"]
     cfg: str = state.get("session", "auto")
     pending: dict = state.setdefault("pending_invokes", {})
@@ -5768,7 +5943,12 @@ def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
             "ev": "turn", "ts": time.time(),
             "dur_ms": round((time.monotonic() - t0) * 1000),
             "ok": ok, "protocol": protocol,
-            "session": (session or "?")[:8],
+            # compact:<hash> manteria so o prefixo em [:8]; preservar
+            # prefixo + 8 do hash. Fluxo normal segue em [:8].
+            "session": ((session or "?")[:16]
+                        if isinstance(session, str)
+                        and session.startswith("compact:")
+                        else (session or "?")[:8]),
             "pck": (str(pck)[:64] if pck else None),
             "turn_id": turn_id,
             "ttft_ms": ttft, "chunks": chunks or None,
@@ -5795,12 +5975,21 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
         pck = (body.get("prompt_cache_key") or body.get("user")
                or (meta.get("user_id") if isinstance(meta, dict)
                    else None))
+    # Compactacao e atribuida a compact:<conv_key> em journal,
+    # metricas e consumo, sem misturar o resumo com o turno principal
+    # da mesma conversa (a rota isolada usa essa mesma chave de pool,
+    # inclusive no modo de sessao fixa).
+    compaction = _compaction_signal(body) is not None
     try:
-        session = (compute_conv_key(body, protocol)
-                   if state.get("session", "auto") == "auto"
-                   else "__fixed__")
+        if compaction:
+            conv_key = compute_conv_key(body, protocol)
+            session = f"compact:{conv_key}" if conv_key else "__fixed__"
+        else:
+            session = (compute_conv_key(body, protocol)
+                       if state.get("session", "auto") == "auto"
+                       else "__fixed__")
     except Exception:
-        session = None
+        session = "__fixed__" if compaction else None
     _journal_append({"ev": "start", "id": turn_id, "ts": time.time(),
                      "pck": pck, "session": session,
                      "protocol": protocol})
@@ -6755,16 +6944,35 @@ async def responses_api(request: Request):
         task_error = _task_request_error(body)
         if task_error:
             return _oa_err(400, task_error, "invalid_request_error")
-    tool_error = _validate_responses_tool_options(body)
+    compaction = _compaction_signal(body) is not None
+    conversion_body = body
+    if compaction and isinstance(body, dict):
+        # A rota de resumo nao registra nem encaminha tools; remover
+        # antes da validacao/conversao evita rejeitar built-ins que nao
+        # serao usados, sem pular as demais validacoes do Responses.
+        conversion_body = dict(body)
+        conversion_body.pop("tools", None)
+        conversion_body.pop("tool_choice", None)
+    tool_error = _validate_responses_tool_options(conversion_body)
     if tool_error:
         return _oa_err(400, tool_error, "invalid_request_error")
     try:
-        chat = responses_bridge.responses_request_to_openai(body)
+        chat = responses_bridge.responses_request_to_openai(conversion_body)
     except ValueError as e:
         return _oa_err(400, str(e), "invalid_request_error")
     meta = chat.pop("_responses_meta")
-    if isinstance(body, dict) and "gateway_task" in body:
-        chat["gateway_task"] = body["gateway_task"]
+    if isinstance(body, dict):
+        # Nao depender de campos extras sobreviverem a conversao:
+        # os sinais explicitos sao copiados da origem autenticada.
+        if "model" in body:
+            chat["model"] = body["model"]
+        if "request_kind" in body:
+            chat["request_kind"] = body["request_kind"]
+        if "gateway_task" in body:
+            chat["gateway_task"] = body["gateway_task"]
+    if compaction:
+        chat.pop("tools", None)
+        chat.pop("tool_choice", None)
     meta["max_tool_calls"] = body.get("max_tool_calls") \
         if isinstance(body, dict) else None
     meta["tool_result_leg"] = bool(
@@ -6778,12 +6986,13 @@ async def responses_api(request: Request):
     fmt_spec, _fmt_err = _parse_response_format(
         text_format, field="text.format")
     meta["text_cfg"] = dict(text_cfg) if isinstance(text_cfg, dict) else {}
-    if fmt_spec:
+    if fmt_spec and not compaction:
         chat["response_format"] = text_format
         meta["text_format"] = text_format
-    tool_error = _apply_responses_tool_choice(chat, meta)
-    if tool_error:
-        return _oa_err(400, tool_error, "invalid_request_error")
+    if not compaction:
+        tool_error = _apply_responses_tool_choice(chat, meta)
+        if tool_error:
+            return _oa_err(400, tool_error, "invalid_request_error")
     # usage de input estimado sobre o prompt convertido + tools:
     # nunca zero, senao o Codex nunca compacta o contexto. O motor
     # sobrescreve com o prompt efetivo (disciplina + flatten + tools
