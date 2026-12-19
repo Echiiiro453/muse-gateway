@@ -1,18 +1,18 @@
 @echo off
 rem muse-gateway launcher for Task Scheduler / Windows startup.
-rem
-rem Runs the gateway with the venv one directory up (..\..\.venv relative
-rem to this script is <repo-parent>\.venv). Override the interpreter by
-rem setting MUSE_GW_PYTHON. Output goes to %LOCALAPPDATA%\muse-gateway\
-rem gateway.log (rotated at ~10 MB) so a scheduled task loses no logs.
-setlocal
+rem Explicit override, local .venv, then the older parent .venv.
+rem Logs go to %LOCALAPPDATA%\muse-gateway\gateway.log.
+setlocal EnableExtensions DisableDelayedExpansion
 set "PYTHONIOENCODING=utf-8"
+if not defined PORT set "PORT=18081"
 rem resolve the interpreter relative to THIS script before changing dir
+rem local .venv only counts when complete (python.exe + pyvenv.cfg)
+if not defined MUSE_GW_PYTHON if exist "%~dp0..\.venv\Scripts\python.exe" if exist "%~dp0..\.venv\pyvenv.cfg" set "MUSE_GW_PYTHON=%~dp0..\.venv\Scripts\python.exe"
 if not defined MUSE_GW_PYTHON set "MUSE_GW_PYTHON=%~dp0..\..\.venv\Scripts\python.exe"
-cd /d "%~dp0.."
+cd /d "%~dp0.." || exit /b 1
 
 if not exist "%MUSE_GW_PYTHON%" (
-  echo [start_gateway] interpreter not found: %MUSE_GW_PYTHON% 1>&2
+  echo [start_gateway] interpreter not found. Open Muse.cmd to install. 1>&2
   exit /b 1
 )
 
@@ -23,4 +23,4 @@ if exist "%LOGFILE%" for %%F in ("%LOGFILE%") do if %%~zF GTR 10485760 move /y "
 
 echo. >> "%LOGFILE%"
 echo [start_gateway] starting %date% %time% >> "%LOGFILE%"
-"%MUSE_GW_PYTHON%" server.py --port 18081 >> "%LOGFILE%" 2>&1
+"%MUSE_GW_PYTHON%" server.py --port %PORT% >> "%LOGFILE%" 2>&1

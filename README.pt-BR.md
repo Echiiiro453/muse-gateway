@@ -96,6 +96,17 @@ http://127.0.0.1:18081
 
 ## Inicio rapido
 
+### Windows com assistente
+
+1. Extraia o projeto e abra **Muse.cmd**. Use Python 3.11+ com pip e Tcl/Tk.
+2. Clique em **Procurar** e escolha o arquivo de sessão da sua própria conta
+   no formato Netscape. Mantenha esse arquivo privado.
+3. Clique em **Iniciar**. Quando aparecer **Conectado ao Muse**, mantenha a
+   janela aberta. Use **Configurar OpenCode** se quiser adicionar o modelo.
+
+O assistente prepara a `.venv` local. O agendamento é opcional.
+[Guia para Windows](docs/muse-facil.md) · Instalação manual abaixo.
+
 ### 1. Exporte os cookies da sua sessao
 
 Faca login no web app do Muse no browser e exporte os cookies em formato
@@ -125,8 +136,9 @@ precisa envia-la como `Authorization: Bearer <key>` (estilo OpenAI) ou
 
 `scripts/start_gateway.cmd` roda o gateway com a saida redirecionada para
 `%LOCALAPPDATA%\muse-gateway\gateway.log` (rotaciona em ~10 MB), pronto
-para o Agendador de Tarefas. Ele espera o venv um diretorio acima do repo;
-sobrescreva com a variavel de ambiente `MUSE_GW_PYTHON`. Registre a tarefa
+para o Agendador de Tarefas. O script usa `MUSE_GW_PYTHON` quando definido,
+depois procura `.venv` no projeto e por ultimo na pasta acima. Para agendar,
+use `cookies-muse.txt` na raiz ou defina `MUSE_COOKIES`. Registre a tarefa
 de logon:
 
 ```powershell

@@ -1,0 +1,25 @@
+Muse Gateway • Windows x64
+
+1. Extraia o ZIP inteiro para uma pasta privada. Mantenha a pasta _internal junto
+   com o programa. Abra MuseGateway.exe.
+2. Clique em Procurar e escolha o arquivo de sessão .txt da sua própria conta
+   Muse em formato Netscape. Mantenha-o privado e em um local permanente.
+3. Clique em Iniciar. Aguarde a mensagem “Conectado ao Muse”.
+4. Para usar o OpenCode, clique em Configurar OpenCode, escolha a versão,
+   reabra o cliente e selecione muse/muse. Se você já tiver uma configuração,
+   o assistente salva um exemplo para incorporar sem substituir seu arquivo.
+5. Deixe a janela aberta. Use Parar quando terminar as tarefas.
+
+A API escuta em http://127.0.0.1:18081/v1 por padrão. Se a porta estiver
+ocupada, confira se já há outra instância. Se a sessão não for confirmada,
+confira a internet e o arquivo, depois clique em Verificar novamente.
+Para escolher outro arquivo, pare a instância antes de clicar em Procurar.
+
+Por padrão, os dados persistentes ficam em %LOCALAPPDATA%\muse-gateway\state.
+O assistente grava o caminho selecionado em %LOCALAPPDATA%\muse-gateway\portatil.json.
+O servidor pode atualizar o arquivo de sessão durante o uso. Mantenha a chave,
+os cookies, o histórico e o diretório de estado privados. Para atualizar,
+pare o aplicativo e extraia a versão nova em outra pasta.
+
+Este é um projeto independente. Código e documentação do gateway em
+https://github.com/Echiiiro453/muse-gateway

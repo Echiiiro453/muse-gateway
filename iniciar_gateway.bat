@@ -14,10 +14,13 @@ rem  Este .bat NAO altera codigo, so ambiente e processo.
 rem ============================================================
 setlocal
 set "GWPORT=18081"
+if defined PORT set "GWPORT=%PORT%"
 set "GWTASK=muse-gateway"
 set "GWLOG=%LOCALAPPDATA%\muse-gateway\gateway.log"
 set "KEYFILE=%~dp0gateway-api-key.txt"
-set "PY=%~dp0..\.venv\Scripts\python.exe"
+set "PY=%~dp0.venv\Scripts\python.exe"
+if not exist "%~dp0.venv\pyvenv.cfg" set "PY=%~dp0..\.venv\Scripts\python.exe"
+if defined MUSE_GW_PYTHON set "PY=%MUSE_GW_PYTHON%"
 title muse-gateway - gerenciador
 
 :MENU
@@ -25,6 +28,7 @@ cls
 echo ============================================================
 echo   muse-gateway  (porta %GWPORT%)
 echo ============================================================
+echo   A) Assistente de instalacao e inicio - recomendado no primeiro uso
 echo   1) Iniciar gateway (producao - tarefa agendada)
 echo   2) Iniciar gateway (janela visivel, p/ testes)
 echo   3) Parar gateway
@@ -41,6 +45,7 @@ call :gwtask_state
 echo.
 set "OPT="
 set /p OPT="Escolha: "
+if /i "%OPT%"=="A" goto ASSISTENTE
 if "%OPT%"=="1" goto START_PROD
 if "%OPT%"=="2" goto START_VIS
 if "%OPT%"=="3" goto STOP
@@ -54,12 +59,22 @@ if "%OPT%"=="10" goto HELP
 if "%OPT%"=="0" goto FIM
 goto MENU
 
+:ASSISTENTE
+if not exist "%~dp0Muse.cmd" (
+  echo [erro] Extraia tambem o Muse.cmd e scripts\muse_facil.py na pasta do projeto.
+  goto PAUSE_MENU
+)
+call "%~dp0Muse.cmd"
+goto MENU
+
 :START_PROD
 echo.
+powershell -NoProfile -Command "if (-not (Get-ScheduledTask -TaskName '%GWTASK%' -ErrorAction SilentlyContinue)) { exit 1 }"
+if errorlevel 1 echo [aviso] tarefa agendada "%GWTASK%" nao instalada. Abrindo o assistente...
+if errorlevel 1 goto ASSISTENTE
 echo [iniciar] subindo via tarefa agendada "%GWTASK%"...
-powershell -NoProfile -Command "Start-ScheduledTask -TaskName '%GWTASK%'"
-timeout /t 8 /nobreak >nul
-powershell -NoProfile -Command "Start-ScheduledTask -TaskName '%GWTASK%'"
+powershell -NoProfile -Command "Start-ScheduledTask -TaskName '%GWTASK%' -ErrorAction Stop"
+if errorlevel 1 goto PAUSE_MENU
 call :wait_healthz
 goto PAUSE_MENU
 

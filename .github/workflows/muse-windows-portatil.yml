@@ -1,0 +1,83 @@
+name: Muse Gateway - Windows portatil
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          architecture: x64
+      - name: Dependencias
+        run: python -m pip install -r requirements.txt pyinstaller==6.22.3
+      - name: Testes isolados do assistente
+        run: python -m unittest discover -s tests -p test_muse_facil.py -v
+      - name: Testar a janela do codigo-fonte
+        run: python -I -X utf8 scripts/muse_facil.py --test-ui
+      - name: Empacotar o programa com o Python
+        run: >-
+          python -m PyInstaller --noconfirm --clean --onedir --console --noupx
+          --hide-console hide-early --name MuseGateway --paths .
+          --collect-submodules uvicorn --collect-submodules muse
+          --collect-data certifi --copy-metadata uvicorn scripts/muse_facil.py
+      - name: Checar programa, servidor e arquivos antes de distribuir
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = (Resolve-Path 'dist\MuseGateway').Path
+          Copy-Item LICENSE (Join-Path $folder 'LICENSE.txt')
+          Copy-Item docs\muse-portatil.txt (Join-Path $folder 'LEIA-ME.txt')
+          $exe = Join-Path $folder 'MuseGateway.exe'
+          foreach ($required in 'MuseGateway.exe', 'LICENSE.txt', 'LEIA-ME.txt') {
+            if (-not (Test-Path -LiteralPath (Join-Path $folder $required) -PathType Leaf)) {
+              throw "Arquivo ausente no pacote: $required"
+            }
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $folder '_internal') -PathType Container)) {
+            throw 'Pasta _internal ausente no pacote.'
+          }
+          $env:MUSE_STATE_DIR = Join-Path $env:RUNNER_TEMP 'muse-ci-state'
+          New-Item -ItemType Directory -Path $env:MUSE_STATE_DIR -Force | Out-Null
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & $exe --muse-worker --help
+            if ($LASTEXITCODE -ne 0) { throw 'O servidor empacotado falhou ao carregar.' }
+            & $exe --test-ui
+            if ($LASTEXITCODE -ne 0) { throw 'A janela empacotada falhou ao iniciar.' }
+          } finally {
+            Pop-Location
+          }
+          $deny = @(
+            '(?i)^cookies?.*\.txt$', '(?i)cookie.*\.txt$', '(?i)^session.*\.(txt|json)$',
+            '(?i)^gateway-api-key\.txt$', '(?i)^gateway-.*\.json$', '(?i)^sessions\.json$',
+            '(?i)^portatil\.json$', '(?i)^inicializador-.*\.json$', '(?i)^opencode\.jsonc?$',
+            '(?i)\.exemplo\.json$', '(?i)^media_map\.json$', '(?i)^presence-node\.json$',
+            '(?i)^gateway-(node|nodes|tasks)\.json$', '(?i)^turns_journal.*$',
+            '(?i)^metrics_history.*$',
+            '(?i)\.(db|db-shm|db-wal|sqlite3?|log|jsonl|key|pem)$',
+            '(?i)^\.env.*$'
+          ) -join '|'
+          # certifi/cacert.pem is the only bundled .pem expected; any other
+          # cookie/key/state/journal file means local data leaked in.
+          $private = Get-ChildItem -LiteralPath $folder -Recurse -File -Force | Where-Object {
+            $_.Name -notmatch '(?i)^cacert\.pem$' -and $_.Name -match $deny
+          }
+          if ($private) {
+            $private | ForEach-Object { Write-Host "arquivo privado: $($_.FullName)" }
+            throw 'Foram encontrados dados locais no pacote.'
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MuseGateway-Windows-x64
+          path: dist/MuseGateway/
+          if-no-files-found: error
+          retention-days: 14

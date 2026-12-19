@@ -95,6 +95,16 @@ http://127.0.0.1:18081
 
 ## Quick start
 
+### Windows setup assistant
+
+1. Extract the project and double-click **Muse.cmd**. Use Python 3.11+ with pip and Tcl/Tk.
+2. Click **Procurar** to select your own private Netscape session file.
+3. Click **Iniciar**. Keep the window open once it shows **Conectado ao Muse**.
+   **Configurar OpenCode** optionally adds a provider or saves a separate example.
+
+The assistant sets up the local `.venv`. Scheduling is optional.
+[Windows guide in Portuguese](docs/muse-facil.md) · Manual setup follows.
+
 ### 1. Export your session cookies
 
 Log in to the Muse web app in your browser and export cookies in Netscape
@@ -124,8 +134,9 @@ requests must send it as `Authorization: Bearer <key>` (OpenAI style) or
 
 `scripts/start_gateway.cmd` runs the gateway with output redirected to
 `%LOCALAPPDATA%\muse-gateway\gateway.log` (rotated at ~10 MB), suitable for
-Task Scheduler. It expects the venv one directory above the repo; override
-with the `MUSE_GW_PYTHON` environment variable. Register a logon task:
+Task Scheduler. It checks `MUSE_GW_PYTHON` first, then the repository's
+`.venv`, then the parent directory's `.venv`. Put `cookies-muse.txt` in the
+repository root or set `MUSE_COOKIES` for the task. Register a logon task:
 
 ```powershell
 $action    = New-ScheduledTaskAction -Execute "<repo>\scripts\start_gateway.cmd" `

@@ -856,3 +856,41 @@ valida e pausava o subagente ("Cliente corrigido. Criando
   continuacao apos tool result com "Testes focais concluidos. Agora
   rodando a suite." -> recover -> novo invoke, 2 chats, sem incomplete).
 - Suite: 1099+3 (3.12) / 1020+82 (3.11). Sonda/CI/deploy na sequencia.
+
+## MUSE-FACIL-WIN: assistente de instalacao Windows integrado (19/12)
+
+Pacote muse-instalacao-windows + muse-facil.md (guia do usuario) integrado
+sobre 68a6a74: Muse.cmd (launcher Tk), COMECE-AQUI.txt,
+scripts/muse_facil.py (assistente: venv local, pip, inicia server.py como
+worker --muse-worker, detecta "Conectado ao Muse", configura OpenCode V1/V2
+sem chave literal), tests/test_muse_facil.py (18 testes),
+docs/muse-facil.md, docs/muse-portatil.txt e fluxo manual
+.github/workflows/muse-windows-portatil.yml (PyInstaller, sem release).
+Patch dos atalhos aplicado em iniciar_gateway.bat (opcao A, tarefa
+ausente -> assistente), scripts/start_gateway.cmd (MUSE_GW_PYTHON ->
+.venv local com pyvenv.cfg -> .venv pai; respeita PORT) e READMEs.
+
+Erros do pacote original corrigidos antes de integrar:
+- IMPORTANTE: _drain casava literal "Uvicorn running on http://..." mas
+  no Windows o Uvicorn colore a URL com ANSI (\x1b[1mhttp://...); a
+  deteccao de pronto nunca disparava e a janela esperava 90s e falhava
+  (test_worker_lifecycle repro). Fix: line_is_ready() decodifica e
+  remove ANSI antes de comparar + teste com linha colorida.
+- IMPORTANTE: preflight aceitava qualquer .txt nao-vazio como arquivo de
+  sessao; como o servidor reescreve o arquivo na renovacao, arquivo
+  alheio podia ser modificado. Fix: netscape_cookie_domains() espelha o
+  parser do muse/client.py (7 campos tab, comentarios, #HttpOnly_) e
+  exige ao menos uma linha valida do dominio muse.ai.
+- IMPORTANTE: Running.close() podia levantar BrokenPipeError/Timeout e
+  deixar a janela presa em busy sem "stopped". Fix: close_stdin()
+  protegido, close() idempotente com terminate/kill limitados, finish()
+  sempre emite "stopped".
+- workflow: checagem de arquivos privados ampliada (cookies/session/
+  gateway-*/journal/keys/pem exceto certifi cacert.pem) + presenca de
+  MuseGateway.exe/_internal/LICENSE/LEIA-ME exigida.
+
+Validacao: test_muse_facil 18/18 (unittest e pytest, 3.12 e 3.11);
+suite completa 1117+3 (3.12) e 1038+82 (3.11); --test-ui exit 0
+(Tk real); e2e real com cookies-muse.txt: preflight OK, prepare via
+MUSE_GW_PYTHON OK, Running em porta 18095 com MUSE_STATE_DIR temp ->
+/healthz ok=true (Conectado ao Muse) -> close limpo.
