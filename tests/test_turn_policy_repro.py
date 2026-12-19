@@ -376,6 +376,24 @@ def test_flow_a_continuation_repeated_promise_uses_second_recovery(
     assert FINAL in result["text"]
 
 
+def test_flow_pt_gerund_after_tool_recovers_next_call(gateway_env, monkeypatch):
+    monkeypatch.setenv("MUSE_TURN_POLICY", "on")
+    task = "Rode os testes focais e depois a suíte."
+    progress = "Testes focais concluídos. Agora rodando a suíte."
+
+    async def go():
+        await _prime_invoke(task)
+        gateway_env.continue_script.append(_text_events(progress))
+        gateway_env.chat_script.append(_invoke_events("inv-policy-2"))
+        return await _run_round(_continuation_body(task))
+
+    result, _items = asyncio.run(go())
+    assert [c["id"] for c in result.get("calls") or []] == ["inv-policy-2"]
+    assert len(gateway_env.recorded_continues) == 1
+    assert len(gateway_env.recorded_chats) == 2  # setup + one recovery
+    assert not result.get("incomplete")
+
+
 def test_flow_b_long_text_ending_in_promise_recovers(gateway_env):
     # Guide case (b): 548 chars ending in a promise must recover.
     # RED today: _deve_nudge lets it escape by length.

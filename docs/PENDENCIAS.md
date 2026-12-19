@@ -821,3 +821,38 @@ Pendente do guia: configurar OpenCode agents.compaction.model=muse/
 muse-compaction (config de teste), rodadas A/B/C/D, Prioridades 2 e 3
 (progresso fora da conversa, alerta 350k/500k), bateria 30/90 lotes com
 resumos provocados e janelas reais com compactacao automatica.
+
+## GERUNDIO-PT: progresso pos-edicao em PT-BR como promessa pendente (19/12)
+
+Patch muse-gerundio-pos-edicao (aplicado sobre 63ee3eb): detect_promise()
+passa a reconhecer atualizacao de progresso em PT-BR apos tool result
+(gerundio de acao de dev + alvo concreto) que antes passava como entrega
+valida e pausava o subagente ("Cliente corrigido. Criando
+`tests/test_client_open_session.py` com fake...").
+
+- muse/turn_policy.py: _DEV_ACTION_PT (criando/editando/adicionando/
+  escrevendo/implementando/aplicando/integrando/ligando/rodando/executando
+  + testando/gravando/salvando/chamando/atualizando/corrigindo/removendo/
+  movendo/renomeando), _DEV_TARGET_PT (inline code, path/extensao com
+  inicio por letra - rejeita "3.12", testes/arquivo/suite/patch/diff/
+  pytest/build/lint), _dev_progress_after_edit. Revisao adversarial
+  (Muse read-only) achou IMPORTANTES falsos positivos no patch original:
+  adjunto gerundial + oracao principal ("Editando `x.py`, mantive Y."),
+  explicacoes com verbo apos o alvo ("Rodando `ls` lista..."), "3.12".
+  Endurecimento 1: virgula top-level no header so continua com outro
+  gerundio (lista de passos, inclusive "depois/em seguida"); 'voce' saiu
+  de _DEV_REPORT_PT ("Criando `a.py` como voce pediu." agora detecta).
+  Revalidacao adversarial mostrou que allowlist de primeira palavra apos
+  o alvo era estreita demais ("Criando `a.py` agora.", "Criando testes
+  novos.", "(com fake)." caiam). Endurecimento 2 (final): rejeita verbo
+  finito em qualquer ponto da frase (_DEV_FINITE_PT com passado/relato e
+  presente explicativo; usa/tem/passa/funciona ficam de fora para nao
+  matar detalhe tecnico apos ':' com "que usa/tem"), mantendo a guarda de
+  virgula e o alvo com inicio por letra. _RESULT_RE/_DEV_REPORT_PT seguem
+  suprimindo "passou/falhou/failed/erros: N".
+- tests/test_turn_policy.py: +2 testes (rejeita relatos/explicacoes,
+  aceita mais gerundios e listas com virgula); tests/
+  test_turn_policy_repro.py: +1 fluxo real (MUSE_TURN_POLICY=on,
+  continuacao apos tool result com "Testes focais concluidos. Agora
+  rodando a suite." -> recover -> novo invoke, 2 chats, sem incomplete).
+- Suite: 1099+3 (3.12) / 1020+82 (3.11). Sonda/CI/deploy na sequencia.

@@ -170,14 +170,14 @@ class Attempt:
     user_text: str = ""              # optional: latest user message for echo guard
 
 
-def _strip_non_prose(text: str) -> str:
+def _strip_non_prose(text: str, *, inline: str = " ") -> str:
     """Remove code fences, inline code, and quoted spans before analysis."""
     # Unclosed fence: everything after the last ``` is code, not prose
     # (a promise inside an unterminated block must not fire).
     if text.count("```") % 2 == 1:
         text = text[:text.rfind("```")]
     cleaned = _FENCED_CODE_RE.sub(" ", text)
-    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(inline, cleaned)
     cleaned = _DOUBLE_QUOTED_RE.sub(" ", cleaned)
     cleaned = _SINGLE_QUOTED_RE.sub(" ", cleaned)
     return cleaned
@@ -192,6 +192,120 @@ def _last_sentence_with_punct(cleaned: str) -> tuple[str, str]:
             punct = candidate[-1] if candidate[-1] in ".!?" else ""
             return candidate, punct
     return "", ""
+
+
+# PT-BR progress updates after a tool result. Match a concrete coding
+# target, never arbitrary gerunds ("Criando filhos...", "Rodando bem.").
+_DEV_VERB_LIST = (
+    r"(?:criando|editando|adicionando|escrevendo|implementando|"
+    r"aplicando|integrando|ligando|rodando|executando|testando|"
+    r"gravando|salvando|chamando|atualizando|corrigindo|removendo|"
+    r"movendo|renomeando)"
+)
+_DEV_PREFIX_PT = re.compile(
+    r"^(?:agora|em\s+seguida)[,:]?\s+", re.IGNORECASE)
+_DEV_VERB_PT = re.compile(
+    r"^(?:(?:e|ou|depois|em\s+seguida)\s+)?(?:estou\s+)?"
+    + _DEV_VERB_LIST + r"\b",
+    re.IGNORECASE,
+)
+_DEV_ACTION_PT = re.compile(
+    r"^(?:(?:agora|em\s+seguida)[,:]?\s+)?(?:estou\s+)?"
+    + _DEV_VERB_LIST + r"\b",
+    re.IGNORECASE,
+)
+# Target must start with a letter so version numbers ("3.12") do not match.
+_DEV_TARGET_PT = re.compile(
+    r"\s+(?:(?:o|a|os|as|um|uma|no|na|ao|em)\s+)?"
+    r"(?:<code>|[A-Za-z_][\w./\\-]*(?:[/\\][\w.-]+|\.\w{1,8})\b|"
+    r"(?:testes?|arquivos?|su[ií]te|patch|diff|pytest|build|lint)\b)",
+    re.IGNORECASE,
+)
+_DEV_REPORT_PT = re.compile(
+    r"\b(?:basta|poss[ií]vel|permite|podemos|consegui|"
+    r"percebi|encontrei|obtive|terminou|passou|falh(?:ou|aram)|"
+    r"passed|failed|\d+\s+(?:erros?|falhas?)|(?:erros?|falhas?)\s*:\s*\d+)\b",
+    re.IGNORECASE,
+)
+# A conjugated verb anywhere in the announcement sentence marks a final
+# report/explanatory clause ("Editando `x.py`, mantive Y." / "Rodando `ls`
+# lista os arquivos"), not a pending progress update. Present-tense verbs
+# that also appear in technical details (usa/tem/passa/funciona) are
+# deliberately absent so "Criando `a.py`: helper que usa fake." still counts.
+_DEV_FINITE_PT = re.compile(
+    r"\b(?:mantive|cobri|corrigi|confirmei|adicionei|mudei|alterei|"
+    r"ajustei|atualizei|removi|criei|escrevi|editei|apliquei|testei|"
+    r"rodei|executei|validei|verifiquei|conferi|deixei|usei|fiz|"
+    r"terminei|finalizei|consegui|percebi|encontrei|obtive|resolvi|"
+    r"implementei|integrei|adaptei|melhorei|simplifiquei|reduzi|"
+    r"aumentei|movi|renomeei|apaguei|limpei|publiquei|enviei|"
+    r"ficou|ficaram|caiu|aumentou|usou|listou|gerou|apareceu|"
+    r"funcionou|mostrou|passou|falhou|quebrou|resolveu|ajudou|"
+    r"evitou|reduziu|manteve|terminou|continuou|começou|corrigiu|"
+    r"adicionou|removeu|mudou|alterou|era|eram|foi|foram|será|"
+    r"continua|depende|precisa|vale|segue|"
+    r"lista|gera|aparece|mostra|falha|quebra|resolve|"
+    r"ajuda|evita|reduz|corrige|explica|significa|impede|garante|"
+    r"exibe|imprime|devolve|retorna|indica|representa|descreve|"
+    r"contém|contem|cabe|leva|traz|torna|mantém|mantem|demora|"
+    r"aumenta|diminui|cai|começa|termina|é|são|está|estão)\b",
+    re.IGNORECASE,
+)
+
+
+def _dev_split_top_colon(text: str) -> tuple[str, str]:
+    """Split at the first ':' outside parentheses and brackets."""
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth:
+            depth -= 1
+        elif ch == ":" and not depth:
+            return text[:i], text[i + 1:]
+    return text, ""
+
+
+def _dev_header_ok(header: str) -> bool:
+    """Reject a top-level comma that opens a new main clause.
+
+    "Editando `x.py`, mantive Y." is a final report; the comma after the
+    gerund introduces a conjugated verb. A comma only continues the
+    announcement when the next segment is another gerund step
+    ("Criando `a.py`, editando `b.py`").
+    """
+    bare = re.sub(r"\([^)]*\)|\[[^\]]*\]|\{[^}]*\}", " ", header)
+    if "," not in bare:
+        return True
+    for part in bare.split(",")[1:]:
+        if not _DEV_VERB_PT.match(part.strip()):
+            return False
+    return True
+
+
+def _dev_progress_after_edit(text: str) -> bool:
+    """True when the last sentence is a pending dev progress announcement.
+
+    Requires a concrete coding target and rejects final reports/explanations:
+    conjugated verb anywhere in the sentence ("Editando `x.py`, mantive Y.",
+    "Rodando `ls` lista os arquivos") or a top-level comma opening a new
+    non-gerund clause.
+    """
+    line, _ = _last_sentence_with_punct(
+        _strip_non_prose(text, inline=" <code> "))
+    action = _DEV_ACTION_PT.match(line)
+    if not action:
+        return False
+    if (_RESULT_RE.search(line) or _DEV_REPORT_PT.search(line)
+            or _DEV_FINITE_PT.search(line)):
+        return False
+    target = _DEV_TARGET_PT.match(line, action.end())
+    if not target:
+        return False
+    prefix = _DEV_PREFIX_PT.match(line)
+    body = line[prefix.end() if prefix else 0:]
+    header, _tail = _dev_split_top_colon(body)
+    return _dev_header_ok(header)
 
 
 def detect_promise(text: str) -> bool:
@@ -223,6 +337,10 @@ def detect_promise(text: str) -> bool:
             # - the pending part after the colon is a completed outcome
             return False
         return True
+    if _DEV_ACTION_PT.match(last):
+        # Inline code can be the object of "Criando". Keep the placeholder
+        # only on this path. Do not inspect commands or paths inside it.
+        return _dev_progress_after_edit(text)
     # result claims and neutral sentences are not promises
     return False
 

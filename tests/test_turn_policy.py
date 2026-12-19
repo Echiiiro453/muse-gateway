@@ -157,6 +157,111 @@ def test_detect_promise_cases() -> None:
     assert detect_promise("Vou dormir agora.") is False
 
 
+def test_pt_dev_step_after_completed_edit() -> None:
+    for text in (
+        "Cliente corrigido. Criando `tests/test_client_open_session.py` "
+        "com fake no padrão do `test_commentary.py` "
+        "(broadcast simulado para todos os waiters).",
+        "Helper de drain inserido. Agora ligando no `open_session`: "
+        "waiter antes do stream/cancel, drain após o subscribe, "
+        "cleanup em `finally`.",
+        "Criando tests/test_api.py.",
+        "Adicionando testes para reproduzir as falhas.",
+        "Agora, executando a suíte.",
+        "Rodando `pytest -q`.",
+    ):
+        assert detect_promise(text), text
+        a = Attempt(text=text, tools_available=True)
+        assert decide(a, 0) == ("recover", "pending_promise")
+        assert decide(a, 1) == ("recover", "pending_promise")
+        assert decide(a, 2)[0] == "incomplete"
+
+
+def test_pt_dev_step_preserves_results_and_control_flow() -> None:
+    for text in (
+        "Cliente corrigido. Criei o arquivo.",
+        "Criando `a.py`. Pronto, 12 testes passaram.",
+        "Rodando a suíte, 12 passaram.",
+        "Rodando a suíte, 2 falhas.",
+        "Rodando `pytest`: 2 failed.",
+        "Criando um arquivo, você resolve o problema.",
+        "Criando filhos dá trabalho.",
+        "Criando `a.py`?",
+        "O log mostra `Criando testes`.",
+        'Ele disse "Criando testes."',
+        "Exemplo:\n```\nCriando testes.\n```",
+    ):
+        assert not detect_promise(text), text
+    text = "Cliente corrigido. Criando `tests/test_client.py`."
+    assert decide(Attempt(text=text), 0)[0] == "deliver"
+    for flags, expected in (
+        ({"tool_calls": 1}, "forward"),
+        ({"in_progress": True}, "wait"),
+        ({"writing_uncertain": True}, "verify_state"),
+        ({"client_gone": True}, "cancel"),
+        ({"status": "cancelled"}, "cancel"),
+    ):
+        a = Attempt(text=text, tools_available=True, **flags)
+        assert decide(a, 0)[0] == expected
+
+
+def test_pt_dev_step_rejects_final_reports_and_explanations() -> None:
+    # Gerund adjunct + main clause, explanatory sentences, colon reports and
+    # version numbers are deliveries, not pending announcements.
+    for text in (
+        "Editando `server.py`, mantive o comportamento anterior.",
+        "Criando `test_client.py`, cobri os casos de borda.",
+        "Aplicando o patch, corrigi a regressão.",
+        "Rodando pytest, confirmei que está verde.",
+        "Integrando `helper` ao cliente, o fluxo ficou completo.",
+        "Rodando a suíte, o tempo total cai pela metade.",
+        "Escrevendo testes, a cobertura aumenta sem custo de manutenção.",
+        "Rodando `ls` lista os arquivos do diretório.",
+        "Escrevendo `print` sem parênteses gera erro de sintaxe.",
+        "Rodando 3.12 em produção, o serviço usa a sintaxe nova.",
+        "Editando `server.py`: adicionei a validação.",
+        "Rodando `pytest`: lista os testes.",
+        "Rodando a suíte de testes demora dois minutos.",
+        "Criando testes de integração aumenta a cobertura.",
+        "Editando `server.py` com cuidado evita regressões.",
+        "Aplicando o patch em produção corrige o bug.",
+        "Criando `a.py`, editando `b.py` foi o que fiz.",
+        "Editando `x.py`: é assim que funciona.",
+        "Editando `x.py`: integrei o helper.",
+        "Editando `server.py`: o fluxo cai pela metade.",
+    ):
+        assert not detect_promise(text), text
+        a = Attempt(text=text, tools_available=True)
+        assert decide(a, 0)[0] == "deliver"
+
+
+def test_pt_dev_step_accepts_more_gerunds_and_comma_lists() -> None:
+    for text in (
+        "Criando `a.py` como você pediu.",
+        "Testando a suíte.",
+        "Atualizando `docs/PENDENCIAS.md`.",
+        "Salvando o arquivo `saida.json`.",
+        "Criando `a.py`, editando `b.py` e rodando `pytest -q`.",
+        "Criando `a.py` agora.",
+        "Agora rodando a suíte completa.",
+        "Criando testes novos.",
+        "Testando os testes focais.",
+        "Rodando pytest novamente.",
+        "Criando o arquivo novo.",
+        "Rodando os testes unitários.",
+        "Criando `a.py` (com fake).",
+        "Criando `a.py` — com fake.",
+        "Corrigindo `client.py` agora.",
+        "Criando `a.py`, depois editando `b.py`.",
+        "Criando `a.py`: helper que usa fake.",
+        "Rodando `pytest`: o comando passa a rodar em CI.",
+        "Criando `a.py`: o cliente tem timeout novo.",
+    ):
+        assert detect_promise(text), text
+        assert decide(Attempt(text=text, tools_available=True), 0) == (
+            "recover", "pending_promise")
+
+
 def test_pick_best_validity_and_length_tiebreak() -> None:
     empty = Attempt(text="")
     interrupted_long = Attempt(text="Parcial. " * 40, status="interrupted", tools_available=True)
