@@ -253,6 +253,33 @@ def test_build_prompt_status_reconcilia_descartado(monkeypatch):
     assert "attached" not in prompt.split("[user]")[-1].split("[attachment status]")[0]
 
 
+def test_build_prompt_ctx_warn_acima_do_alerta(monkeypatch, capsys):
+    """P3 do guia: acima do alerta, [ctx.warn] loga raw e enviado."""
+    monkeypatch.setattr(server, "CTX_ALERTA_CHARS", 350_000)
+    grande = [{"role": "user", "content": [
+        {"type": "text", "text": f"antiga-{i} " + "y" * 10_000}]}
+        for i in range(45)]
+    body_grande = {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "MARCADOR_FINAL"}]}]}
+    body_grande["messages"][0:0] = []
+    # historico real gigante via mensagens normalizaveis do openai:
+    msgs = [{"role": "user", "content": "MARCADOR_INICIAL"}]
+    msgs += [{"role": "assistant", "content": f"{i:04d}" + "x" * 9996}
+             for i in range(40)]
+    msgs.append({"role": "user", "content": "MARCADOR_FINAL"})
+    asyncio.run(server.build_prompt({"messages": msgs}, "openai"))
+    saida = capsys.readouterr().out
+    assert "[ctx.warn]" in saida
+    assert "raw=" in saida and "enviado=" in saida
+    # Abaixo do alerta (e com alerta desativado): nenhum aviso.
+    asyncio.run(server.build_prompt(
+        {"messages": [{"role": "user", "content": "curto"}]}, "openai"))
+    assert "[ctx.warn]" not in capsys.readouterr().out
+    monkeypatch.setattr(server, "CTX_ALERTA_CHARS", 0)
+    asyncio.run(server.build_prompt({"messages": msgs}, "openai"))
+    assert "[ctx.warn]" not in capsys.readouterr().out
+
+
 # ---------- hotfix da confirmacao ----------
 
 def _docx(extra=None, rels=None):

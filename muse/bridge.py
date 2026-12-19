@@ -844,8 +844,24 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
 
 
 def flatten(norm: list[dict], tools_by_id: dict | None = None,
-            max_chars: int = 500_000) -> str:
-    """Historico normalizado -> prompt unico."""
+            max_chars: int = 500_000,
+            stats: dict | None = None) -> str:
+    """Historico normalizado -> prompt unico.
+
+    stats (opcional): dict preenchido com raw_chars (tamanho do
+    historico antes do corte) e sent_chars (tamanho montado); mede a
+    pressao de contexto sem alterar o resultado.
+    """
+    result = _flatten(norm, tools_by_id, max_chars, stats)
+    if stats is not None:
+        stats["sent_chars"] = len(result)
+    return result
+
+
+def _flatten(norm: list[dict], tools_by_id: dict | None = None,
+             max_chars: int = 500_000,
+             stats: dict | None = None) -> str:
+    """Corpo de flatten; stats recebe raw_chars quando informado."""
     tools_by_id = tools_by_id or {}
     sys_parts: list[str] = []
     body_parts: list[str] = []
@@ -895,6 +911,9 @@ def flatten(norm: list[dict], tools_by_id: dict | None = None,
     sys_text = "\n\n".join(p for p in sys_parts if p.strip())
     body_clean = [p for p in body_parts if p.strip()]
     body_text = "\n\n".join(body_clean)
+    if stats is not None:
+        stats["raw_chars"] = len(sys_text) + len(body_text) + (
+            2 if sys_text and body_text else 0)
     if max_chars is None or max_chars < 0:
         if sys_text and body_text:
             return f"{sys_text}\n\n{body_text}"

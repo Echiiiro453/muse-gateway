@@ -815,6 +815,27 @@ def _input_usage_estimate(prompt: str, tools: list | None = None,
     return max(1, total)
 
 
+CTX_TETO_CHARS = 500_000  # teto do bridge.flatten (montagem do prompt)
+# P3 do guia: alerta experimental antes do teto; 0 desativa.
+CTX_ALERTA_CHARS = int(os.environ.get("MUSE_CTX_ALERTA_CHARS", "350000"))
+
+
+def _ctx_pressure_log(stats: dict, final_len: int,
+                      compaction: bool = False) -> None:
+    """Alerta experimental de pressao de contexto (guia P3).
+
+    Mece o historico antes do corte (raw) e o enviado; quando raw passa
+    do alerta, o orquestrador pode solicitar compactacao entre lotes.
+    """
+    raw = stats.get("raw_chars")
+    if not raw or CTX_ALERTA_CHARS <= 0 or raw < CTX_ALERTA_CHARS:
+        return
+    print(f"[{_now()}] [ctx.warn] historico raw={raw} enviado={final_len} "
+          f"chars (teto {CTX_TETO_CHARS}, alerta {CTX_ALERTA_CHARS})"
+          + (" [compaction]" if compaction else "")
+          + " — considere compactar entre lotes", flush=True)
+
+
 def _continuation_input_estimate(body: dict, protocol: str) -> int:
     """Estimativa de input na continuacao nativa pos tool_result.
 
@@ -2770,7 +2791,9 @@ async def build_prompt(body: dict, protocol: str,
         _inject_json_instruction(norm, json_spec)
     items, dropped = await _resolve_attachment_items_with_status(
         bridge.last_user_attachments(norm))
-    prompt = bridge.flatten(norm, bridge.build_tool_map(norm))
+    ctx_stats: dict = {}
+    prompt = bridge.flatten(norm, bridge.build_tool_map(norm),
+                            stats=ctx_stats)
     if items or dropped:
         # reconciliacao pos-resolve: placeholder do parse e neutro;
         # so aqui o prompt afirma o que foi entregue / o que nao foi
@@ -2784,6 +2807,7 @@ async def build_prompt(body: dict, protocol: str,
         prompt += "\n\n[attachment status] " + " ".join(status)
     if AGENT_DISCIPLINE_ENABLED and not compaction:
         prompt += TURN_REMINDER
+    _ctx_pressure_log(ctx_stats, len(prompt), compaction)
     return prompt, tools, items
 
 

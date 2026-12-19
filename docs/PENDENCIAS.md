@@ -894,3 +894,32 @@ suite completa 1117+3 (3.12) e 1038+82 (3.11); --test-ui exit 0
 (Tk real); e2e real com cookies-muse.txt: preflight OK, prepare via
 MUSE_GW_PYTHON OK, Running em porta 18095 com MUSE_STATE_DIR temp ->
 /healthz ok=true (Conectado ao Muse) -> close limpo.
+
+## COMPACT-P3: guia sessoes longas - rodadas A/B/C/D + alerta de pressao (19/12)
+
+Guia muse-sessoes-longas-e-compactacao.md executado ate o item "quando
+considerar pronto" avancado:
+
+- Config OpenCode (V2 2.5.1): modelo muse/muse-compaction adicionado a
+  provider.muse.models e agents.compaction.model=muse/muse-compaction
+  (agent.compaction idem, retrocompat). Backup em
+  opencode.json.bak-musecomp. `opencode models` lista muse/muse-compaction.
+- Rodada D (manual): ses rodada-D -> POST /compact -> gateway log
+  `[compaction] resumo isolado via model=muse-compaction pool=compact:*`
+  e compaction completed com summary. Cadeia completa confirmada.
+- Rodada A (baseline) x3, B (compaction.background=false) x3,
+  C (limit.context 100000) x3: 9/9 resumos isolados OK, sempre em
+  sessoes novas. Config restaurada: context 128000, sem compaction
+  root, muse/muse-compaction mantido.
+- P3 implementada: muse/bridge.flatten ganhou kwarg stats (dict com
+  raw_chars antes do corte e sent_chars; nao altera resultado) e
+  server.build_prompt loga `[ctx.warn] historico raw=X enviado=Y chars
+  (teto 500000, alerta 350000)` quando raw >= MUSE_CTX_ALERTA_CHARS
+  (default 350000, 0 desativa). Testes: test_flatten_stats_reporta_antes_
+  e_depois_do_corte + test_build_prompt_ctx_warn_acima_do_alerta.
+- Bateria do limite (guia §5) executada: n=30/47 raw==sent; a partir de
+  n=50 o enviado estabiliza em ~490.8k e MARCADOR_INICIAL se perde.
+  Com alerta em 350k (n~35) sobra margem para compactar antes do corte.
+
+Pendentes do guia: bateria 30/90 lotes com resumos provocados (§6.1),
+rodada de compactacao automatica real com carga por 45/150 min (§6.2).

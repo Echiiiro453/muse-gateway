@@ -153,6 +153,35 @@ def test_flatten_max_chars_trunca_mantendo_system_e_recentes():
     assert len(body) <= 500_000
 
 
+def test_flatten_stats_reporta_antes_e_depois_do_corte():
+    """P3 do guia: medir tamanho ANTES do corte e o enviado.
+
+    stats nao altera o resultado; abaixo do teto raw == sent; acima,
+    raw cresce e sent estabiliza no teto.
+    """
+    norm = [{"role": "user", "text": "MARCADOR_INICIAL"}]
+    norm += [{"role": "assistant", "text": f"{i:04d}" + "x" * 9996}
+             for i in range(55)]
+    norm.append({"role": "user", "text": "MARCADOR_FINAL"})
+    stats = {}
+    sent = flatten(norm, stats=stats)
+    assert stats["raw_chars"] > 500_000
+    assert stats["sent_chars"] <= 500_000
+    assert stats["sent_chars"] == len(sent)
+    assert stats["raw_chars"] > stats["sent_chars"]
+    # Sem pressao: raw == sent == tamanho do resultado.
+    small_stats = {}
+    small = flatten([{"role": "user", "text": "curto"}], stats=small_stats)
+    assert small_stats["raw_chars"] == small_stats["sent_chars"] == len(small)
+    # max_chars=None (sem teto) tambem reporta o tamanho montado.
+    raw_stats = {}
+    raw = flatten([{"role": "user", "text": "abc"}], max_chars=None,
+                  stats=raw_stats)
+    assert raw_stats["raw_chars"] == raw_stats["sent_chars"] == len(raw)
+    # Mesmo historico sem stats: resultado identico.
+    assert flatten(norm) == sent
+
+
 def test_flatten_tool_result_orfao_ganha_rotulo_com_id():
     norm = [{"role": "tool", "text": "órfão", "tool_call_id": "call_zzz"}]
     out = flatten(norm, tools_by_id={})
