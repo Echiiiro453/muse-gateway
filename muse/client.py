@@ -1099,6 +1099,19 @@ class MuseClient:
     # pro teto cheio. Nao fica 120s pendurado num falso positivo.
     MEDIA_TAIL_GRACE_S = 8.0
 
+    # open_session: o cancel do turno throwaway ("ok") emite um
+    # delta.message_done residual (interrupted, texto vazio) que, sem
+    # drain, o primeiro consumidor real da sessao nova ve como fim de
+    # turno vazio (compactacao: 502 "resposta vazia" em ~1,5s, 3/7
+    # reais). O drain espera esse done ANTES de devolver o sid.
+    # Timeout curto: backend que nao emite nao trava a abertura (so
+    # volta o risco residual). QUIET absorve a copia duplicada que as
+    # 2 subscriptions (chat/stream + subscribe) podem entregar com
+    # atraso pequeno (dedupe por linha do chat() e por turno, nao
+    # cobre copia que chega depois do drain).
+    OPEN_SESSION_DRAIN_TIMEOUT_S = 2.5
+    OPEN_SESSION_DRAIN_QUIET_S = 0.2
+
     def __init__(self, cookies_file: str, vm_id: str | None = None,
                  origin: str = BASE, shared: dict | None = None):
         self._cookies_file = cookies_file
@@ -2595,6 +2608,92 @@ class MuseClient:
         owner = self._frame_session(frame_stream)
         return owner is not None and owner == session_id
 
+    def _is_open_session_residual(self, ev: dict, sid: str,
+                                  stream_id: int,
+                                  chat_stream_id: int | None) -> bool:
+        """True se o evento e o message_done residual do throwaway.
+
+        Com session_id casando o sid novo, QUALQUER message_done e do
+        throwaway (a sessao acabou de nascer; nenhum turno legitimo
+        roda nela ainda) — inclusive completed com texto, se o cancel
+        perdeu a corrida pra geracao. Sem session_id no payload, so
+        aceita o shape observado do residual (interrupted + texto
+        vazio) e fora de stream mapeado pra OUTRA sessao: done de
+        outra conversa na mesma conn nao pode encerrar o drain cedo
+        e deixar o residual vazar pro consumidor seguinte. O waiter
+        e broadcast, entao absorver aqui nao rouba frame de nenhum
+        outro waiter — so impede que um waiter registrado DEPOIS
+        (primeiro turno real) veja o residual.
+        """
+        if ev.get("event") != "delta.message_done":
+            return False
+        ev_sid = _event_session_id(ev)
+        if ev_sid is not None:
+            return ev_sid == sid
+        owner = self._stream_to_session.get(stream_id)
+        if owner is not None and owner != sid \
+                and stream_id != chat_stream_id:
+            return False
+        p = ev.get("payload")
+        if not isinstance(p, dict):
+            return False
+        return (p.get("status") == "interrupted"
+                and not _transcript_text(ev))
+
+    async def _drain_open_session_residual(self, sid: str, w: _Waiter,
+                                           chat_stream_id: int | None
+                                           ) -> bool:
+        """Espera/absorve o done residual do cancel no open_session.
+
+        O waiter `w` ja estava registrado desde antes do cancel, entao
+        frames bufferizados na fila dele (emitidos durante cancel/
+        subscribe) sao drenados primeiro. Apos o 1o residual, uma
+        janela quieta curta absorve copia duplicada tardia. Timeout
+        sem residual: devolve False e o caller segue (sem bloquear).
+        """
+        timeout = max(0.0, float(self.OPEN_SESSION_DRAIN_TIMEOUT_S))
+        quiet = max(0.0, float(self.OPEN_SESSION_DRAIN_QUIET_S))
+        deadline = time.monotonic() + timeout
+        quiet_deadline: float | None = None
+        leftovers: dict[int, bytes] = {}
+        found = False
+        while True:
+            limit = quiet_deadline if found else deadline
+            remaining = limit - time.monotonic()
+            if remaining <= 0:
+                return found
+            try:
+                resp = await asyncio.wait_for(w.queue.get(),
+                                              timeout=remaining)
+            except asyncio.TimeoutError:
+                return found
+            if getattr(resp, "kind", None) == "reset" and \
+                    getattr(resp, "reset_reason", None) == "disconnected":
+                return found  # conn caiu: nada mais chega por ela
+            if getattr(resp, "kind", None) != "body_chunk" \
+                    or not getattr(resp, "body", None):
+                continue
+            for line in _ndjson_lines(leftovers, resp.stream_id,
+                                      resp.body):
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict) \
+                        or ev.get("type") != "event":
+                    continue
+                if self._is_open_session_residual(
+                        ev, sid, resp.stream_id, chat_stream_id):
+                    found = True
+                    # teto total = deadline + quiet: duplicata nao
+                    # estica o drain sem limite
+                    quiet_deadline = min(deadline + quiet,
+                                         time.monotonic() + quiet)
+        return found
+
     async def open_session(self) -> str:
         """Cria uma sessao isolada (thread nova na conta Muse) em ~1s.
 
@@ -2605,6 +2704,11 @@ class MuseClient:
         await self.connect()
         sid = str(uuid.uuid4())
         for attempt in range(3):
+            # waiter do drain registrado ANTES do stream/cancel: o done
+            # residual do throwaway pode chegar a qualquer momento apos
+            # o cancel (inclusive durante o subscribe) e nao pode ser
+            # perdido nem entregue ao primeiro consumidor real.
+            drain_w = self._register(lambda r: True)
             try:
                 body = json.dumps({"session_id": sid, "message": "ok",
                                    "capabilities": ["delta_stream",
@@ -2630,6 +2734,15 @@ class MuseClient:
                     print(f"[client.open_session] cancel {cstatus} "
                           f"(seguindo mesmo assim)", flush=True)
                 await self.subscribe(sid)
+                # absorve o done residual ANTES de devolver o sid: sem
+                # isso ele fecha o primeiro turno real como vazio
+                # (502 na compactacao, que nao tem retry-vazio). Sem
+                # residual no prazo, segue sem bloquear.
+                if not await self._drain_open_session_residual(
+                        sid, drain_w, stream_id):
+                    print(f"[client.open_session] drain sem residual "
+                          f"em {self.OPEN_SESSION_DRAIN_TIMEOUT_S}s "
+                          f"sessao={sid[:8]} (seguindo)", flush=True)
                 print(f"[client.open_session] sessao {sid[:8]} pronta",
                       flush=True)
                 return sid
@@ -2643,6 +2756,10 @@ class MuseClient:
                       flush=True)
                 await self._disconnect()
                 await self.connect(force_new_token=True)
+            finally:
+                # sucesso, retry, excecao ou cancelamento da task:
+                # waiter do drain nunca fica pendurado
+                self._unregister(drain_w)
         raise MuseError("open_session: inalcancavel")
 
     async def chat(self, session_id: str, message: str,
