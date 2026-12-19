@@ -775,3 +775,49 @@ tarefa; deploy75 mata so o listener, o pai ressuscita filho com env
 velho (kill de cadeia inteira necessario).
 
 Dados coletados; decisao de release v0.7.1 segue manual.
+
+## COMPACTION-01/02: compactacao isolada + corrida do done residual (19/12)
+
+Guia novo muse-sessoes-longas-e-compactacao.md, Prioridade 1 (isolar o resumo).
+Diagnostico: mapeamento dos 4 caminhos (orfaos server.py:4607, chave 1044,
+flatten bridge.py:846, cancelamento 3604), ambiente (OpenCode v2.5.1, sem
+bloco compaction, log com "Compaction produced no summary"/"tail too long",
+ensaio flatten corta em n=50 perdendo MARCADOR_INICIAL).
+
+- 4980565: rota isolada de compactacao. Deteccao explicita na origem
+  (request_kind=="compaction" ou model normalizado na allowlist
+  {muse-compaction, muse-compact} + env MUSE_COMPACTION_MODELS; NUNCA
+  inferida de prosa/ausencia de tools). Sem orfaos/pop/purge em
+  pending_invokes nem pending_invoke_ids; pool/sessao/trava proprios
+  compact:<conv_key>; sessao Muse nova por resumo; sem _task_guard/ledger
+  (gateway_task nao nulo -> 400 nos 3 protocolos); build_prompt sem
+  tools/disciplina/JSON/TURN_REMINDER; UMA passada sem retry/nudge/rescue;
+  cancelamento proprio; log [compaction] sem conteudo; journal/metricas
+  atribuidos a compact:<conv_key>. Review adversarial sem achado importante;
+  3 menores corrigidos (sweeper preserva trava compact viva, forget_session,
+  atribuicao). tests/test_compaction_isolation.py 20 testes (comecou como
+  repro do bug: resumo na mesma chave chamava _send_expired_error no invoke
+  pendente). docs/COMPACTION.md + secao em docs/TASK_STATE.md.
+- 577c809: COMPACTION-02 corrige 502 intermitente (3/7 e 1/8 em producao)
+  descoberto na sonda estendida: open_session materializa sessao com chat
+  "ok" descartavel, cancela e retornava sem drenar o delta.message_done
+  interrupted vazio; a compactacao (unica rota a consumir sessao recem-
+  aberta na hora) podia receber esse done como conclusao do resumo ->
+  texto vazio -> 502 em ~1,5s. Fix: waiter de drain registrado antes do
+  /chat/stream (antes do cancel), drena residual com janela quieta 0.2s,
+  timeout 2.5s configuravel seguindo sem bloquear; finally com _unregister;
+  chat()/chat_events/guard de stub intactos. tests/test_client_open_session
+  .py 8 testes.
+
+Verificado: 3.12 1094+3, 3.11 1015+82, CI 50571852000 e 50573844600 success,
+deploy healthz=200, sonda estendida (clássicos 10 + contrato 3 +
+compactacao JSON/SSE 2) 15/15 sem ressalvas (sonda-2a76e52f8c.json), rajada
+de 8 compactacoes reais 8/8 sem 502. sonda.py ganhou caso "compactacao"
+(fora do repo): invoke pendente sem envelope -> resumo na mesma chave
+(200, janela do log sem "orfados pelo flatten"), resultado tardio aceito,
+alias muse-compaction 200, gateway_task na compactacao 400.
+
+Pendente do guia: configurar OpenCode agents.compaction.model=muse/
+muse-compaction (config de teste), rodadas A/B/C/D, Prioridades 2 e 3
+(progresso fora da conversa, alerta 350k/500k), bateria 30/90 lotes com
+resumos provocados e janelas reais com compactacao automatica.
