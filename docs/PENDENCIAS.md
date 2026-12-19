@@ -955,3 +955,40 @@ arquivo, confere registro sem duplicatas, soma esperada 9455/247065).
   provider.muse.models.muse.limit.context baixado temporariamente para
   24000 para provocar o disparo automatico; medicao por janela de tempo
   no log do gateway ([compaction] resumo isolado) e no log do OpenCode.
+
+## COMPACT-ENDURANCE: §6.2 - compactacao automatica real + carga 47 min (19/12)
+
+Rodada automatica (sem POST manual): bateria-auto, turno unico de 30
+lotes com limit.context=24000 temporario — o OpenCode 2.5.1 disparou
+compactacao automatica as 19:16:48 local (6s antes do fim do turno),
+rota isolada no gateway `[compaction] resumo isolado via
+model=muse-compaction`; bateria APROVADA (30/9455). Ponto medido: com
+teto de 24k tokens, o disparo ocorre proximo de ~20k de contexto real
+apos ~30 ciclos escrever-conferir-registrar.
+
+Carga representativa por 47 min de relogio (19:19:18 - 20:06:20),
+3 corridas de turno unico de 90 lotes, contexto 24000:
+
+- endurance-r1: 1566s, 2 resumos automaticos, APROVADO (90/247065).
+- endurance-r2: 50s, 0 resumos, APROVADO — o agente usou script em
+  lote em vez de um lote por vez (atalho de protocolo; artefatos
+  corretos, mas nao exercitou compactacao).
+- endurance-r3: 1205s, 1 resumo automatico, REPROVADO — o turno
+  TERMINOU no meio (65 arquivos, registro ate 64) apos o texto
+  "Continuando do lote 65 ate o 90" (mesma familia da falha r3 do
+  §6.1: estado/etapa atual perdido apos resumo). Recuperado na MESMA
+  sessao com correcao explicita (contar estado real, completar 65-90):
+  APROVADO 90/247065 (ses_d6f83fc26ffeq3YytETx42tj7q).
+- Critério §6.3: zero escritas duplicadas em todas as corridas; zero
+  cancelamentos indevidos; falha com motivo registrado e saida
+  recuperavel. r3 precisou de intervencao manual de correcao, entao a
+  rodada de 45 min NAO escala para 150 min sem mitigacao.
+
+Config restaurada: limit.context=128000. Pendentes: (a) mitigacao do
+"turno termina no meio apos resumo" — opcoes: resumo do gateway
+afirmando proximo passo nao concluido (mudanca no prompt da rota
+compaction em server.py), verificador externo no laco do cliente, ou
+reinicio de sessao com estado verificado; (b) rodada de 150 min apos
+mitigacao; (c) r2 indica que "um lote por vez" precisa de verificacao
+ativa no cliente (o atalho com script em lote e valido para artefatos,
+mas nao testa resumo).
