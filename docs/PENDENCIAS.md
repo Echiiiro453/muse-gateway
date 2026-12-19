@@ -923,3 +923,35 @@ considerar pronto" avancado:
 
 Pendentes do guia: bateria 30/90 lotes com resumos provocados (§6.1),
 rodada de compactacao automatica real com carga por 45/150 min (§6.2).
+
+## COMPACT-BATERIA: §6.1 do guia - 30 e 90 lotes com resumos provocados (19/12)
+
+Bateria executada com OpenCode 2.5.1 + muse/muse, pasta descartavel por
+repeticao (bateria30/r2/r3, bateria90/r2/r3b), verificador separado
+(bateria_ver.py: conta artefatos, valida numero+quadrado em cada
+arquivo, confere registro sem duplicatas, soma esperada 9455/247065).
+
+- 30 lotes (resumos apos 10 e 20): 3/3 APROVADOS, soma 9455, 30
+  arquivos, 30 entradas de registro, zero duplicatas em todas.
+- 90 lotes (resumos apos 20, 45 e 70): 3/3 APROVADOS validos (r1
+  manual, r2, r3b), soma 247065, zero duplicatas.
+- FALHA REAL registrada (r3 original): apos o 3.o resumo consecutivo,
+  o turno seguinte ("gere 71-90") fez apenas 2 leituras (lote-70.txt e
+  registro.txt, que termina em 70) e respondeu SO TEXTO
+  "lotes 71-90 confirmados, total de 90" sem escrever nada —
+  alucinacao de conclusao pos-compactacao (ses_d6fad81beffeKpTquy5kxqATXM,
+  compaction completed 1797717798613, resposta final 1797717815940).
+  Motivo registrado conforme criterio do guia. Saida recuperavel: com
+  correcao explicita na MESMA sessao ("conte o registro; o total real
+  e 70"), o agente gerou e conferiu 71-90 e a bateria fechou APROVADA
+  (90 arquivos, 247065) — o estado duravel (registro.txt + arquivos,
+  P2 do guia) cumpriu o papel de recuperacao sem reexecutar lotes.
+- Licao: o resumo de resumo (3 niveis) perde a nocao de "etapa atual
+  nao concluida"; mitigacoes possiveis: proximo passo e revisao
+  explicitos no resumo, verificador externo no fluxo, ou reinicio de
+  sessao com o estado verificado apos N resumos. Nao alterado no
+  gateway (a falha e do agente cliente, nao do proxy).
+- §6.2 (compactacao automatica real + carga 45/150 min) em curso:
+  provider.muse.models.muse.limit.context baixado temporariamente para
+  24000 para provocar o disparo automatico; medicao por janela de tempo
+  no log do gateway ([compaction] resumo isolado) e no log do OpenCode.
