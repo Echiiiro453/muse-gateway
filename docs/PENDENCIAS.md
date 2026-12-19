@@ -748,3 +748,30 @@ Limites: gateway nao prova efeitos externos nem recibo falso do chamador;
 task sem resolucao permanece presa no escopo ate recibo/resultado (fail
 closed, sem auto-reset); sem orcamento retroativo a restarts anteriores;
 Responses por-resultado exigiria editar responses_bridge (proibido).
+
+## BUFFER-02: comparacao buffer ligado/desligado (19/12)
+
+Comparacao de latencia percebida com o medidor novo bateria/latencia.py
+(foras do repo) e comparador bateria/latencia_comparar.py, ambos criados
+neste ciclo com revisao metodologica do subagente Muse (TTFT renomeado
+"primeiro evento SSE"; continuacao em tabela propria com delta absoluto;
+semtool como controle negativo; sensibilidade sem rep 0).
+
+Resultado: invoke com tool — primeiro evento mediana 7383ms (ON) ->
+4273ms (OFF), -42%; p95 -28%; sensibilidade sem rep 0 mantem -28%.
+Prova do estado do gate: texto_antes_tool 0/6 reps no ON vs 287 chars
+em 4/6 reps no OFF (preamble vaza no stream sem o buffer). Controle
+semtool: deriva de +/-250ms, abaixo do efeito. Continuacao (~129s em
+lote, rodada interna do gateway): -0.8%, sem efeito do gate.
+
+Conclusao: buffer ON custa ~2-3s ate o primeiro sinal visivel nos
+fluxos com tool e e o que impede vazamento de preamble (PREAMBLE-02);
+OFF melhora latencia percebida ao custo do vazamento. Default de
+producao permanece ON (restaurado e verificado: env do processo via
+psutil sem a variavel, registro limpo, listener unico, healthz 200).
+Armadilhas de infra registradas em bateria/observacao-longas.md: setx
+persiste no HKCU\Environment e pode ser injetado por starts futuros da
+tarefa; deploy75 mata so o listener, o pai ressuscita filho com env
+velho (kill de cadeia inteira necessario).
+
+Dados coletados; decisao de release v0.7.1 segue manual.
