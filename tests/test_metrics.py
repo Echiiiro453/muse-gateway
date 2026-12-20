@@ -190,6 +190,50 @@ def test_watchdog_alerta_na_n_consecutiva_e_zera_no_ok():
     assert metrics.WATCHDOG["ultimo_ok_ts"] is not None
 
 
+def test_watchdog_alerta_escreve_marker_401_e_ok_limpa(monkeypatch, tmp_path):
+    """Sessao rejeitada (401) deixa SESSAO-EXPIRADA.txt no state dir com
+    instrucao de re-export; o primeiro probe ok remove os marcadores."""
+    monkeypatch.setenv("MUSE_STATE_DIR", str(tmp_path))
+
+    async def probe_401():
+        raise RuntimeError(
+            "API /api/hatch/token falhou: 401: Authentication required")
+
+    async def probe_ok():
+        return True
+
+    async def roda(probe):
+        tarefa = asyncio.create_task(metrics.watchdog_loop(
+            probe, None, None, interval=0.02, max_fails=3))
+        await asyncio.sleep(0.12)
+        tarefa.cancel()
+        try:
+            await tarefa
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(roda(probe_401))
+    sessao = tmp_path / metrics.MARKER_SESSAO
+    assert sessao.is_file()
+    texto = sessao.read_text(encoding="utf-8")
+    assert "401" in texto and "Re-exporte os cookies" in texto
+    assert not (tmp_path / metrics.MARKER_ALERTA).is_file()
+    # probe ok: marcadores somem (havia falha antes do reset)
+    asyncio.run(roda(probe_ok))
+    assert not sessao.is_file()
+    assert not (tmp_path / metrics.MARKER_ALERTA).is_file()
+
+    # erro sem 401: marcador generico, sem instrucao de re-export
+    async def probe_generica():
+        raise RuntimeError("sessao morta sem auth")
+
+    asyncio.run(roda(probe_generica))
+    generico = tmp_path / metrics.MARKER_ALERTA
+    assert generico.is_file()
+    assert "probe falhou" in generico.read_text(encoding="utf-8")
+    assert not (tmp_path / metrics.MARKER_SESSAO).is_file()
+
+
 def test_watchdog_probe_devolvendo_falso_conta_como_falha():
     async def probe():
         return False

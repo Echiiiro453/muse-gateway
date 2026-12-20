@@ -190,6 +190,48 @@ class MetricsHistory:
 
 # ---------- watchdog interno ----------
 
+# Marcador visivel de alerta: o log so ajuda quem esta com o terminal
+# aberto; um arquivo no state dir sobra para o usuario. 401 = sessao
+# Muse (cookies) rejeitada: instrucao de re-export; outro erro:
+# alerta generico. Marcadores somem no primeiro probe ok.
+MARKER_ALERTA = "WATCHDOG-ALERTA.txt"
+MARKER_SESSAO = "SESSAO-EXPIRADA.txt"
+_MARKERS = (MARKER_ALERTA, MARKER_SESSAO)
+_INSTR_SESSAO = (
+    "A sessao Muse foi rejeitada com 401 (cookies expirados ou invalidos).\n"
+    "Re-exporte os cookies da conta Muse (formato Netscape) sobre o\n"
+    "arquivo de cookies do gateway e reinicie o gateway (tarefa\n"
+    "agendada ou iniciar_gateway.bat). Este arquivo some sozinho quando\n"
+    "a sessao volta a responder.\n")
+
+
+def _marker_dir() -> Path:
+    d = os.environ.get("MUSE_STATE_DIR")
+    if not d:
+        d = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "muse-gateway"
+    return Path(d)
+
+
+def _escrever_marker(nome: str, err: str) -> None:
+    try:
+        d = _marker_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        (d / nome).write_text(
+            f"{time.strftime('%Y-%m-%d %H:%M:%S')} — probe falhou: {err}\n"
+            + (_INSTR_SESSAO if nome == MARKER_SESSAO else ""),
+            encoding="utf-8")
+    except OSError:
+        pass  # best-effort: sem I/O de marker, o fluxo segue
+
+
+def _limpar_markers() -> None:
+    for nome in _MARKERS:
+        try:
+            (_marker_dir() / nome).unlink()
+        except OSError:
+            pass
+
+
 # Contadores expostos no /healthz ("watchdog") e nos snapshots.
 WATCHDOG = {"probes": 0, "falhas_consecutivas": 0, "alertas": 0,
             "ultimo_ok_ts": None, "ultimo_erro": None}
@@ -276,9 +318,12 @@ async def watchdog_loop(probe, history: MetricsHistory | None,
         rec = {"ev": "snapshot", "ts": time.time(), "probe_ok": ok,
                "probe_ms": dur_ms, "erro": err}
         if ok:
+            havia_falha = wd["falhas_consecutivas"] > 0
             wd["falhas_consecutivas"] = 0
             wd["ultimo_ok_ts"] = time.time()
             wd["ultimo_erro"] = None
+            if havia_falha:
+                _limpar_markers()
         else:
             wd["falhas_consecutivas"] += 1
             wd["ultimo_erro"] = err
@@ -286,6 +331,9 @@ async def watchdog_loop(probe, history: MetricsHistory | None,
                 wd["alertas"] += 1
                 print(f"[{_now()}] [watchdog] *** ALERTA *** probe falhou "
                       f"{max_fails}x consecutivas: {err}", flush=True)
+                _escrever_marker(
+                    MARKER_SESSAO if "401" in str(err) else MARKER_ALERTA,
+                    str(err))
                 rec["ev"] = "watchdog_alerta"
                 rec["falhas_consecutivas"] = wd["falhas_consecutivas"]
         if snapshot_fn is not None:

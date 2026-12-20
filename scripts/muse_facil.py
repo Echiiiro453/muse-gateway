@@ -79,6 +79,39 @@ def netscape_cookie_domains(text):
     return domains
 
 
+def netscape_session_expiry(text):
+    """Expiry unix do cookie de sessao hatch_sess (muse.ai), ou None.
+
+    None = cookie ausente. 0 = session cookie (sem prazo, nada para
+    julgar, passa). Valor positivo e comparado com o relogio: expirado
+    no arquivo e a falha silenciosa que so aparecia como erro de
+    sessao generico depois de iniciado.
+    """
+    expiry = None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("#") and not line.startswith(_HTTPONLY_PREFIX):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 7:
+            continue
+        domain = parts[0]
+        if domain.startswith(_HTTPONLY_PREFIX):
+            domain = domain[len(_HTTPONLY_PREFIX):]
+        if domain.strip().lower().lstrip(".") != _MUSE_DOMAIN:
+            continue
+        if parts[5].strip().lower() != "hatch_sess":
+            continue
+        try:
+            value = int(parts[4].strip())
+        except ValueError:
+            continue
+        if value >= 0:
+            expiry = value  # 0 = session cookie: presente, sem prazo
+    return expiry
+
+
 def preflight(root, cookies, port):
     if not FROZEN and not is_repo(root):
         raise SetupError("Selecione a pasta do Muse Gateway que contém server.py e requirements.txt.")
@@ -100,6 +133,16 @@ def preflight(root, cookies, port):
     if _MUSE_DOMAIN not in domains:
         raise SetupError("O arquivo não contém cookies do domínio muse.ai. "
                          "Selecione os cookies da sua conta Muse.")
+    sessao = netscape_session_expiry(raw)
+    if sessao is None:
+        raise SetupError("O arquivo não tem o cookie de sessão (hatch_sess) "
+                         "do domínio muse.ai. Exporte novamente os cookies "
+                         "logados na sua conta Muse.")
+    if 0 < sessao <= time.time():
+        quando = time.strftime("%d/%m/%Y %H:%M", time.localtime(sessao))
+        raise SetupError(f"O cookie de sessão expirou em {quando}. "
+                         "Re-exporte os cookies da sua conta Muse (formato "
+                         "Netscape) e selecione o arquivo novo.")
     # Never send an API key to, or terminate, an unrelated process on this port.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

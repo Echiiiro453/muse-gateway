@@ -7,6 +7,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
@@ -43,7 +44,7 @@ class SetupTests(unittest.TestCase):
         self.file = self.root / "conta de teste.txt"
         self.file.write_text(
             "# Netscape HTTP Cookie File\n"
-            ".muse.ai\tTRUE\t/\tTRUE\t0\tsession\tsimulated-data-only\n",
+            ".muse.ai\tTRUE\t/\tTRUE\t0\thatch_sess\tsimulated-data-only\n",
             encoding="utf-8")
         self.folder = self.root / "config"
         self.state = self.root / "estado"
@@ -66,7 +67,38 @@ class SetupTests(unittest.TestCase):
             app.preflight(self.root, self.file, free_port())
         self.file.write_text(
             "# Netscape HTTP Cookie File\n"
-            "#HttpOnly_.muse.ai\tTRUE\t/\tTRUE\t0\tsession\tvalue\n",
+            "#HttpOnly_.muse.ai\tTRUE\t/\tTRUE\t0\thatch_sess\tvalue\n",
+            encoding="utf-8")
+        app.preflight(self.root, self.file, free_port())
+
+    def test_preflight_rejects_missing_or_expired_session(self):
+        # cookie muse.ai presente, mas sem hatch_sess: erro claro na
+        # janela em vez de falha generica de sessao depois de iniciar.
+        self.file.write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".muse.ai\tTRUE\t/\tTRUE\t0\ttheme\tdark\n",
+            encoding="utf-8")
+        with self.assertRaisesRegex(app.SetupError, "hatch_sess"):
+            app.preflight(self.root, self.file, free_port())
+        # hatch_sess com expiry no passado: expirado, re-exportar.
+        passado = int(time.time()) - 3600
+        self.file.write_text(
+            "# Netscape HTTP Cookie File\n"
+            f".muse.ai\tTRUE\t/\tTRUE\t{passado}\thatch_sess\told\n",
+            encoding="utf-8")
+        with self.assertRaisesRegex(app.SetupError, "expirou"):
+            app.preflight(self.root, self.file, free_port())
+        # session cookie (expiry 0): sem prazo para julgar, passa.
+        self.file.write_text(
+            "# Netscape HTTP Cookie File\n"
+            ".muse.ai\tTRUE\t/\tTRUE\t0\thatch_sess\tok\n",
+            encoding="utf-8")
+        app.preflight(self.root, self.file, free_port())
+        # expiry futuro passa.
+        futuro = int(time.time()) + 86400
+        self.file.write_text(
+            "# Netscape HTTP Cookie File\n"
+            f".muse.ai\tTRUE\t/\tTRUE\t{futuro}\thatch_sess\tok\n",
             encoding="utf-8")
         app.preflight(self.root, self.file, free_port())
 
