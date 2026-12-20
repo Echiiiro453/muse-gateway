@@ -992,3 +992,37 @@ reinicio de sessao com estado verificado; (b) rodada de 150 min apos
 mitigacao; (c) r2 indica que "um lote por vez" precisa de verificacao
 ativa no cliente (o atalho com script em lote e valido para artefatos,
 mas nao testa resumo).
+
+## COMPACT-E150: §6.2 - carga de 150 min parcial (bloqueada por sessao expirada) (19/12)
+
+Com COMPACTAO_GUIA em producao (3c8d88e), driver automatico (anti-atalho
++ recuperacao automatica em falha), contexto 24000, janela 20:44 ->
+23:14. Carga efetiva ate ~22:16 (~92 min) antes do bloqueio externo:
+
+- e150-r1: 1381s, 2 resumos auto, APROVADO (90/247065).
+- e150-r2: 1735s, 21 resumos auto, APROVADO (90/247065) — maior volume
+  de resumos automaticos ate agora com tarefa fechada e zero duplicatas.
+- e150-r3: 1283s, 35 resumos auto, REPROVADO (turno truncado no lote 64;
+  registro ate 63) — recuperacao automatica NAO corrigiu (mesma contagem
+  no verificador apos a correcao).
+- e150-r4: 882s, 22 resumos auto, REPROVADO (truncado no 51) —
+  recuperacao automatica tambem nao corrigiu.
+- e150-r5..r12: ~93s, resposta vazia, 0 arquivos — CAUSA RAIZ externa:
+  sessao Muse expirou (`[watchdog] probe falhou 3x: /api/hatch/token
+  401 Authentication required` as 22:16:55; cookies-muse.txt sem
+  rotacao desde 18/12 09:09; healthz ok=False). Driver parado
+  manualmente no r12. Correcao exige acao humana: re-exportar cookies
+  Netscape da conta Muse sobre cookies-muse.txt e reiniciar o gateway
+  (tarefa agendada ou deploy75.ps1).
+- Observacoes: (a) o watchdog pegou a expiracao de sessao corretamente;
+  (b) com teto de 24k + guia do resumo, corridas truncadas vieram sob
+  22-35 resumos por corrida (churn de compactacao muito maior que as
+  aprovadas com 2/21) — a recuperacao automatica com mensagem corrigida
+  nao fechou o turno truncado; proxima hipotese a testar: reinicio de
+  SESSAO nova com estado verificado (P2) em vez de correcao na mesma
+  sessao; (c) criterio §6.3 ainda nao alcancado para 150 min.
+
+Pendentes: renovar cookies (humano), retomar carga de 150 min completa,
+decidir mitigacao do truncado (reinicio de sessao vs correcao mesma
+sessao), restaurar limit.context apos a rodada (restaurado para
+128000 neste ponto por seguranca).
