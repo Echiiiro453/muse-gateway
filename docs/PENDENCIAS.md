@@ -1026,3 +1026,37 @@ Pendentes: renovar cookies (humano), retomar carga de 150 min completa,
 decidir mitigacao do truncado (reinicio de sessao vs correcao mesma
 sessao), restaurar limit.context apos a rodada (restaurado para
 128000 neste ponto por seguranca).
+
+## COMPACT-E150B: §6.2/§6.3 - carga de 150 min COMPLETA, 6/6 aprovadas (20/12)
+
+Rodada B com COMPACTAO_GUIA em producao (3c8d88e) + cookies renovados,
+janela 22:46:55 -> 01:18:56 (152 min, 6 corridas de 90 lotes, turno
+unico, contexto 24000, instrucao anti-atalho + recuperacao automatica
+no driver). TODAS APROVADAS (90/247065, soma de quadrados exata):
+
+- e150b-r1..r6: 1124s/1741s/1709s/1144s/1719s/1682s, 2 resumos
+  automaticos POR corrida (12 no total), zero truncamentos, zero
+  duplicatas, zero cancelamentos indevidos, zero recuperacoes
+  necessarias (o caminho de recuperacao do driver nao precisou
+  entrar nenhuma vez).
+
+Contraste com a rodada A (parcial, 8b4eeb0): as corridas que
+truncavam (r3/r4) churnavam 22-35 resumos; na rodada B todas fecharam
+com 2 resumos estaveis. Evidencia de que o guia do resumo (estado
+REAL verificado + proximo passo NAO concluido) estabilizou a
+retomada pos-compactacao.
+
+Eventos absorvidos pela resiliencia na janela: 3 invokes orfaos pelo
+flatten no arranque do r1 (erro enviado ao backend, corrida aprovada)
+e 1x 502 em invoke_result no meio do r3 (recuperado, checksum exato).
+Zero rescue/nudge. Watchdog sem alerta na rodada inteira.
+
+Criterio §6.3 ATINGIDO para 150 min: falha com motivo registrado e
+saida recuperavel provada nas duas rodadas (recuperacao na mesma
+sessao fechou a e150-r3 manualmente; o guia de resumo eliminou o
+truncamento na rodada B). Aviso de expiracao de sessao virou produto:
+preflight valida hatch_sess e watchdog escreve SESSAO-EXPIRADA.txt
+(b26a14f, deployado apos a carga, sonda 15/15).
+
+Config restaurada: limit.context=128000. Guias de sessoes longas e
+compactacao: EXECUTADO INTEIRO (§1..§6.3 + P3).
