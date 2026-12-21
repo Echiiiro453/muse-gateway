@@ -7,7 +7,11 @@ expectativas atualizadas para o POS-FIX (GOAL-REVIEW: review_buffer):
 partial_changed com stream agora CONTINUA de primeira (antes pausava
 apos 2 avaliacoes) e o texto entregue ao revisor e sempre o objeto
 unico recuperado, sem o fragmento interrompido concatenado.
-Python 3.11+ e Node 23+. Uso: python testar.py RAIZ_DO_MUSE_GATEWAY.
+POS-FIX v2 (21/12, endurecimento): o veredito bufferizado sai VALIDADO
+como objeto unico (two_objects agora continua de primeira com o ultimo
+objeto) e invokes emitidos no pedido de revisao sao BLOQUEADOS (o juiz
+nao executa ferramentas; a avaliacao termina em 1 geracao).
+Python 3.11+ e Node 23.6+. Uso: python testar.py RAIZ_DO_MUSE_GATEWAY.
 Nenhuma conta, dispositivo ou servico externo e necessario.
 """
 from __future__ import annotations
@@ -270,7 +274,7 @@ def cases(stream):
     yield "same_length_other_text",[TWIN,TWIN],"paused",2,{}
     yield "two_plain_answers",["O teste passou.","Tudo certo."],"paused",2,{}
     yield "two_missing_reasons",['{"verdict":"done"}']*2,"paused",2,{}
-    yield "two_objects",[(DONE+"\n"+CONT)]*2,"paused",2,{}
+    yield "two_objects",[(DONE+"\n"+CONT)],"continue",1,{}
     yield "invalid_enum",['{"verdict":"yes","reason":"ok"}']*2,"paused",2,{}
     yield "wait_without_shell",[WAIT,WAIT],"paused",2,{}
     yield "wait_with_shell",[WAIT],"wait",1,{"shell":True}
@@ -334,7 +338,11 @@ async def suite():
                             if name=="partial_isolated":
                                 assert rx[0]["text"]==BROKEN and rx[1]["text"]==CONT and len(gen)==2
                             if name=="valid_continue": assert rx[0]["text"]==CONT
-                            if name.startswith("tool_"): assert rx[0]["tools"] and not rx[0]["text"]
+                            if name=="two_objects": assert rx[0]["text"]==CONT and len(gen)==1
+                            if name.startswith("tool_"):
+                                # GOAL-REVIEW v2: invoke no pedido de revisao
+                                # e bloqueado - cliente nao ve tools nem texto
+                                assert not rx[0]["tools"] and not rx[0]["text"]
                             if name=="schema_second_ok": assert rx[0]["text"]==CONT and len(gen)==2
                             if name=="schema_persistent": assert len(gen)==4
                             if name=="long_context_valid": assert gen[0]["review"] and not gen[0]["evidence"]

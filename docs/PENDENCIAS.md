@@ -1174,3 +1174,56 @@ original do LEIA-ME, ainda nao implementadas):
    plugin ou rota Anthropic reativam o bug sem aviso; falso positivo:
    mensagem recente citando o prompt do juiz bufferiza turno normal -
    _review_request sem teste unitario dedicado).
+
+## GOAL-REVIEW v2: prioridades 1/2/4 do pacote + riscos implementados (21/12)
+
+Implementado o que a analise profunda registrou como pendencia de
+produto (mesmo dia):
+
+1. UNICO OBJETO VALIDADO (prioridade 1): o texto bufferizado do revisor
+   sai como UM objeto JSON utilizavel quando o texto contem um
+   (_review_verdict_final -> _extract_json type=json_object): cercas
+   markdown, preambulo em prose e objetos duplicados viram o ULTIMO
+   objeto valido (o veredito final). Sem JSON utilizavel (prosa pura,
+   fragmento quebrado): texto original segue ao juiz, com log +
+   contador review_invalido - NUNCA fabrica veredito. Vale nos DOIS
+   modos (stream bufferizado e no-stream). Cenarios que mudaram na
+   bateria: two_objects (de paused/2 para continue/1 nos dois modos).
+2. LOGS POR FASE (prioridade 2): [review] pedido detectado (review_requests
+   no /healthz), veredito validado (chars extraidos/originais), sem JSON
+   utilizavel, AVISO de teto de buffer (review_overflow) e invoke
+   bloqueado (cmd=...). Contadores: review_requests/review_valido/
+   review_invalido/review_overflow/review_invoke_bloqueado.
+3. LIMITE DE TENTATIVAS EM CONJUNTO (prioridade 3): decidido NAO capar
+   o nudge/retry de recuperacao (load-bearing: e o que estabilizou a
+   carga e150 e recupera turno interrupted - partial_changed/interrupted
+   dependem dele). O que virou produto: apos invoke BLOQUEADO a
+   avaliacao termina em 1 geracao (retry vazio e nudge suprimidos -
+   review_invoke_bloqueado), e o juiz tem as proprias 2 tentativas.
+   Teto teorico por avaliacao: 2 geracoes (1 + nudge de interrupted);
+   multiplicacao juiz x gateway continua mensuravel pelos contadores.
+4. TOOLS NO PEDIDO DE REVISAO (prioridade 4): (a) o prompt achatado do
+   revisor NAO inclui o mapa de tools (build_prompt); (b) client.invoke
+   emitido no pedido de revisao e BLOQUEADO nos 3 pontos da rodada
+   (continuacao, turno novo, nudge) - nada chega ao cliente, nada fica
+   pendente, avaliacao termina em 1 geracao; (c) resposta vazia da
+   avaliacao fecha LIMPA (no-stream: message content null + finish stop
+   em vez de 502 "resposta vazia"; stream: role + finish stop + [DONE])
+   - o juiz avalia como falha e usa a propria tentativa 2.
+
+Riscos residuais fechados:
+- Silencio SSE em turno bufferizado: chat_events ganhou
+  ping_until_output (hold_buf) - o ping de keepalive continua durante
+  review/json bufferizado (antes: 1o token do BACKEND armava got_output
+  e o SSE ficava mudo ate o flush, exposto a timeout de cliente/proxy).
+- Teto de buffer (266.240 chars): overflow na revisao agora loga AVISO
+  e conta (review_overflow) em vez de truncar em silencio.
+- Deteccao por marcador: so roles user/system contam (eco do marcador
+  em resposta do ASSISTANT nao bufferiza turno normal); protocolo
+  anthropic (/v1/messages, system + content blocks) tambem detectado.
+  Unitarios em tests/test_review_request.py (16 testes com
+  test_review_flag).
+
+Validacao: bateria vendida 84/84 x 5 rodadas; kill-switch reconstrui o
+pre-fix (76+8 divergencias, incluindo as v2 revertidas); repro isolado
+do invoke bloqueado fecha SSE limpo; suite 1141 passed, 3 skipped.
