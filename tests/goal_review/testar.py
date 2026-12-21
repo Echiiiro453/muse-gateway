@@ -1,6 +1,6 @@
 ﻿"""Teste local do /goal sobre o Muse Gateway (vendido de muse-testes-goal).
 
-Origem: pacote muse-testes-goal (20/12) que reproduziu o aviso
+Origem: pacote muse-testes-goal (21/12) que reproduziu o aviso
 "The goal reviewer gave no usable verdict" do plugin goal do OpenCode
 v2.6.6 contra o gateway 26c066b. Vendido como regressao de CI com as
 expectativas atualizadas para o POS-FIX (GOAL-REVIEW: review_buffer):
@@ -29,7 +29,7 @@ import httpx
 sys.dont_write_bytecode=True
 
 HERE = Path(__file__).resolve().parent
-PROJECT = Path(sys.argv[1]).resolve() if len(sys.argv)>1 else HERE.parent
+PROJECT = Path(sys.argv[1]).resolve() if len(sys.argv)>1 else HERE.parents[1]
 if not (PROJECT/"server.py").is_file():
     raise SystemExit("Informe a pasta do muse-gateway que contem server.py.")
 if not shutil.which("node"):

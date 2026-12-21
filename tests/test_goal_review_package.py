@@ -1,7 +1,7 @@
 """Regressao GOAL-REVIEW: roda a bateria vendida do pacote muse-testes-goal.
 
 A bateria (tests/goal_review/) reproduz o aviso "The goal reviewer gave
-no usable verdict" do plugin goal do OpenCode v2.66 contra o server.py
+no usable verdict" do plugin goal do OpenCode v2.6.6 contra o server.py
 real via ASGI, com o backend Muse simulado e o juiz (trechos TypeScript)
 rodando em Node. 84 verificacoes (42 cenarios x stream on/off).
 Expectativas vendidas sao as do POS-FIX review_buffer: partial_changed
@@ -26,6 +26,9 @@ ROOT = HERE.parent
 
 
 def _node_compativel():
+    # Type stripping de .mts sem flag so e padrao a partir do Node 23.6
+    # (23.0-23.5 exigiria --experimental-strip-types: falharia em vez de
+    # pular). Referencia validada: Node 24.
     node = shutil.which("node")
     if not node:
         return None
@@ -33,8 +36,11 @@ def _node_compativel():
         out = subprocess.check_output(["node", "--version"], text=True)
     except Exception:
         return None
-    m = re.match(r"v(\d+)", (out or "").strip())
-    return node if m and int(m.group(1)) >= 23 else None
+    m = re.match(r"v(\d+)\.(\d+)", (out or "").strip())
+    if not m:
+        return None
+    maior, menor = int(m.group(1)), int(m.group(2))
+    return node if (maior > 23 or (maior == 23 and menor >= 6)) else None
 
 
 NODE = _node_compativel()

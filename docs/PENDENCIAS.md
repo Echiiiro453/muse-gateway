@@ -1104,3 +1104,73 @@ WATCHDOG-ALERTA.txt, sem a instrucao de re-export. Agora client._api
 sinaliza 401/403 (metrics.note_auth_rejected) e o watchdog cruza o
 sinal numa janela de 900s mesmo sem o 401 no texto do erro do probe:
 SESSAO-EXPIRADA.txt com instrucao. Suite 1125 passed, 3 skipped.
+
+## GOAL-REVIEW: analise profunda do pacote + testes pesados (21/12)
+
+Analise completa do pacote muse-testes-goal (LEIA-ME linha a linha,
+42 cenarios, resultados/execucoes.json e resumo.csv) contra a
+integracao cfa3879/135a9b1, mais bateria pesada executada.
+
+Testes pesados executados (todos com a bateria vendida):
+- 10 rodadas seguidas = 840/840 verificacoes, 0 divergencias (36,5s).
+- Kill-switch MUSE_REVIEW_BUFFER=0 (copia da bateria com env injetado,
+  pois o testar.py apaga MUSE_*): 82 confirmadas + exatamente as 2
+  divergencias pre-fix (partial_changed stream volta a pausar apos 2
+  avaliacoes e interrupted_message_recovered stream volta a entregar
+  FRAGMENTO+recuperacao) - o caminho desligado reconstrui o bug.
+- Sonda REAL contra o gateway em producao (backend Muse real): pedido
+  normal = 2 deltas (TTFT 2,4s); pedido de revisao com judge.txt real =
+  exatamente 1 delta de 232 chars (TTFT 4,9s, finish=stop);
+  _RESCUE["review_buffer"] 0->1 no /healthz.
+
+Corrigido nesta rodada:
+- .strip() no parse de MUSE_REVIEW_BUFFER ("0 " com espaco deixava
+  ligado) + "disabled" aceito + teste unitario (tests/test_review_flag.py)
+  + documentado no README.pt-BR.md.
+- Vendido tests/goal_review/LEIA-ME.md (contexto/prioridades do pacote).
+- Runner: typo v2.66->v2.6.6; Node minimo 23.6 (type stripping sem flag
+  so e padrao a partir dai; 23.0-23.5 falharia em vez de pular);
+  cabeçalho do testar.py vendido 20/12->21/12; default de caminho do
+  testar.py sem argumento agora aponta a raiz do repo (era tests/).
+
+PENDENCIAS DE PRODUTO registradas do pacote (em ordem de prioridade
+original do LEIA-ME, ainda nao implementadas):
+1. "Unico objeto validado" e metade: a entrega e unica mas NAO
+   validada (sem response_format, veredito em prosa, dois objetos,
+   reason ausente, enum invalido continuam pausando apos 2 avaliacoes;
+   cenarios two_plain_answers/two_objects/two_missing_reasons/
+   invalid_enum intactos). Falta resgate JSON para pedido de revisao
+   sem schema.
+2. Logs do revisor separados por fase/tentativa/validacao: so ha o
+   contador agregado review_buffer; sem linha de log quando dispara,
+   sem resultado de validacao, sem correlacao tentativa 1x2 do juiz.
+3. Limite de tentativas em conjunto: juiz (2 avaliacoes) x gateway
+   (nudge/resgate, ate 2 turn-policy) multiplicam; gateway e stateless
+   por request e nao sabe a tentativa do juiz.
+4. Preservar progresso do executor: o review_buffer nao remove tools
+   nem forca tool_choice="none" no pedido de revisao - revisor pode
+   disparar ferramenta com efeito externo (tool_instead_of_verdict
+   pausa apos 2 invokes; testar.py isenta tool_* de pending vazio).
+   Tambem nao descarta discipline/lembrete de turno do prompt do juiz
+   (a variante isolated mostra serem dispensaveis).
+5. ok=true do SSE e fim de processamento, nao sucesso: correcao da
+   justificativa anterior - o juiz do OpenCode le so o TEXTO
+   (revisor.mts), phase/ok sao metricas internas do gateway; nos
+   resultados do pacote ha 4 failed/cancelled com ok=true.
+6. Outros comportamentos expostos sem tratamento: partial_isolated
+   (isolamento piora a recuperacao: 1a avaliacacao entrega so o
+   fragmento), empty_retry/schema_second_ok (2 geracoes dentro de 1
+   avaliacao, invisiveis ao plugin), long_context_valid (historico de
+   510k chars: a evidencia NAO chega ao prompt do juiz), transport_error
+   (502 aborta o juiz na simulacao; retries do SDK real nao simulados),
+   wait_without_shell/paused_no_user (vereditos semanticamente
+   invalidos descartados pelo juiz contam como no usable verdict).
+7. Riscos residuais do review_buffer: silencio SSE longo em revisao
+   demorada (ping so vale antes do 1o output; revisao longa fica muda
+   e exposta a timeout de cliente/proxy); teto de buffer 266.240 chars
+   trunca veredito silenciosamente no caminho de revisao (json_overflow
+   so e consumido pelo _json_finalize, que nao roda sem json_spec);
+   deteccao por marcador fragil (falso negativo: redacao nova do
+   plugin ou rota Anthropic reativam o bug sem aviso; falso positivo:
+   mensagem recente citando o prompt do juiz bufferiza turno normal -
+   _review_request sem teste unitario dedicado).

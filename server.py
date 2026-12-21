@@ -2043,8 +2043,10 @@ def _nudge_delivery(full: str, best: str) -> tuple[str, str]:
 # fragmento). TTFT degradado so no pedido de revisao (curto); streaming
 # normal do agente nao muda. MUSE_REVIEW_BUFFER=0 desativa.
 _REVIEW_PROMPT_MARKER = "You are now the reviewer"
-REVIEW_BUFFER_ENABLED = os.environ.get("MUSE_REVIEW_BUFFER", "1").lower() \
-    not in ("0", "false", "no", "off")
+# .strip(): "0 " (espaco sobrando no env) NAO pode deixar o buffer ligado;
+# "disabled" aceito por legibilidade (checado em campo 21/12).
+REVIEW_BUFFER_ENABLED = os.environ.get("MUSE_REVIEW_BUFFER", "1").strip() \
+    .lower() not in ("0", "false", "no", "off", "disabled")
 
 
 def _review_request(body: dict, protocol: str) -> bool:
