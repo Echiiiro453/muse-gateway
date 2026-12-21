@@ -757,7 +757,7 @@ neste ciclo com revisao metodologica do subagente Muse (TTFT renomeado
 "primeiro evento SSE"; continuacao em tabela propria com delta absoluto;
 semtool como controle negativo; sensibilidade sem rep 0).
 
-Resultado: invoke com tool � primeiro evento mediana 7383ms (ON) ->
+Resultado: invoke com tool — primeiro evento mediana 7383ms (ON) ->
 4273ms (OFF), -42%; p95 -28%; sensibilidade sem rep 0 mantem -28%.
 Prova do estado do gate: texto_antes_tool 0/6 reps no ON vs 287 chars
 em 4/6 reps no OFF (preamble vaza no stream sem o buffer). Controle
@@ -810,7 +810,7 @@ ensaio flatten corta em n=50 perdendo MARCADOR_INICIAL).
   .py 8 testes.
 
 Verificado: 3.12 1094+3, 3.11 1015+82, CI 50571852000 e 50573844600 success,
-deploy healthz=200, sonda estendida (cl�ssicos 10 + contrato 3 +
+deploy healthz=200, sonda estendida (clássicos 10 + contrato 3 +
 compactacao JSON/SSE 2) 15/15 sem ressalvas (sonda-2a76e52f8c.json), rajada
 de 8 compactacoes reais 8/8 sem 502. sonda.py ganhou caso "compactacao"
 (fora do repo): invoke pendente sem envelope -> resumo na mesma chave
@@ -1227,3 +1227,139 @@ Riscos residuais fechados:
 Validacao: bateria vendida 84/84 x 5 rodadas; kill-switch reconstrui o
 pre-fix (76+8 divergencias, incluindo as v2 revertidas); repro isolado
 do invoke bloqueado fecha SSE limpo; suite 1141 passed, 3 skipped.
+
+## GOAL-REVIEW v3: correcao total G01-G12 do plano (21/12)
+
+Implementacao das 12 metas de docs/PLANO-GOALS-PENDENCIAS.md. Esta
+secao CORRIGE as afirmacoes das rodadas anteriores e separa pendencias
+operacionais de codigo. Evidencia executada nesta rodada: bateria
+vendida estendida 95 verificacoes / 0 divergencias (48 cenarios x
+stream on/off); suite pytest 1169 passed / 3 skipped; unitarios novos
+de heartbeat (3) e contrato/rejeicao (8).
+
+Correcoes das afirmacoes v2 (o que o texto anterior dizia x o que e):
+
+- "Veredito VALIDADO como objeto unico" (secao GOAL-REVIEW v2, item 1):
+  a v2 validava so o PARSE JSON (_extract_json). A v3 valida o
+  CONTRATO do revisor (referencia revisor.mts v2.6.6): raiz objeto,
+  verdict em {done, continue, blocked, paused, wait}, reason string,
+  next_step string opcional, chaves extras permitidas. Categorias de
+  validacao: valid | invalid_json | missing_field | invalid_type |
+  invalid_enum | ambiguous | overflow. POLITICA MULTI-OBJETO: objetos
+  equivalentes (mesmo verdict/reason/next_step) normalizam para o
+  ultimo; CONTRADITORIOS sao ambiguous e o texto ORIGINAL segue ao
+  juiz (o parser de referencia le do 1o { ao ultimo } e falharia no
+  span multiplo — escolher "por posicao" declararia seguranca
+  semantica inexistente; o juiz usa a propria tentativa 2). O cenario
+  two_objects da bateria foi RECLASSIFICADO (continue/2 com texto
+  original na 1a avaliacao) — mudanca de expectativa justificada pela
+  politica acima, nao enfraquecimento.
+- "Tools removidas do pedido de revisao" (v2 item 4): a v2 removia o
+  MAPA do prompt e bloqueava o invoke sem resposta. A v3: (a) o juiz
+  nao registra capabilities em conexao FRIA (nasce sem device
+  commands); a conexao QUENTE (compartilhada com o executor) MANTem o
+  registro — remover quebraria turno concorrente na mesma sessao; o
+  bloqueio por swallow + REJEICAO EXPLICITA cobre o caminho quente;
+  (b) o invoke bloqueado recebe invoke_result(ok=False, code=
+  "review_forbidden") na conexao proprietaria (espera limitada 10s) —
+  o backend nao fica aguardando resultado que nunca vem; (c) o MAPA
+  historico de tools (build_tool_map) segue no prompt do juiz: e
+  ROTULAGEM de evidencias (tool_call_id -> nome), nao registro de
+  execução; remove-lo empobreceria a leitura das provas; (d)
+  tool_choice required em revisao e normalizado para "none" (sem
+  TOOL_NUDGE/force_call incitar execucao); "auto" e intocado (o nudge
+  de RECUPERACAO de turno interrompido continua disponivel —
+  partial_changed depende dele).
+- "Heartbeat resolvido" (v2 riscos residuais): o ping_until_output da
+  v2 so cobria o ramo NOT-DONE (backend ocioso). Com backend ATIVO
+  (task.status continuo), o clock de atividade `last` resetava a cada
+  iteracao e o SSE bufferizado ficava MUDO mesmo com a v2. A v3
+  adiciona clock PROPRIO de saida ao cliente (ping_clock) conferido em
+  TODA iteracao das pernas bufferizadas. Unitarios: backend ativo
+  pinge >=3x; ping continua APOS o 1o texto (got_output permanece
+  False por design no buffer); controle negativo sem buffer nao pinge.
+- "Teto de duas geracoes" (v2 item 3: "teto teorico"): agora e cap
+  REAL (_REVIEW_GEN_BUDGET=2 POR REQUEST — 1 inicial + 1 recuperacao;
+  retry vazio, nudge e resgate JSON consomem o MESMO orcamento; nudge
+  suprimido sem saldo — o cenario budget_nudge_cap falharia por fila
+  vazia se o teto furasse). O juiz mantem as proprias 2 tentativas
+  (cada request novo reinicia o orcamento).
+
+Fechado por meta (G01-G09):
+
+- G01 invoke rejeitado: _review_rejeita_invoke nos 4 pontos
+  (continuacao, rodada nova, nudge da rodada nova, resgate JSON);
+  revisao nao registra capabilities em conexao fria; tool_choice
+  required normalizado. Pendencia de produto 4 fechada.
+- G02 contrato do veredito: _review_valida_objeto + categorias;
+  unitarios 28 em tests/test_review_request.py. Pendencia 1 fechada.
+- G03 texto canonico unico: stream e no-stream entregam o MESMO texto
+  (review_canonico no motor; endpoints nao revalidam — uma validacao
+  por request; avaliacao com invoke bloqueado fecha LIMPA).
+- G04 heartbeat bufferizado: ping_clock proprio; pendencia 7
+  (silencio SSE) fechada.
+- G05 orcamento unico: cap real por request; pendencia 3 fechada (o
+  teto v2 era teorico).
+- G06 overflow explicito: texto truncado NUNCA vale veredito (mesmo
+  com objeto completo antes do corte — informacao corretiva pode ter
+  ficado depois do teto); categoria overflow; bateria overflow_
+  truncated com teto encurtado a 48 chars (entregue = prefixo DONE[:48],
+  juiz falha 2x honestamente). Pendencia 7 (truncagem silenciosa)
+  fechada.
+- G07 juiz sem disciplina de executor: revisao nao recebe
+  AGENT_DISCIPLINE/TURN_REMINDER nem instrucao JSON condicional de
+  agir; objetivo/estado/restricoes/evidencias do executor intactos.
+  Bateria base agora exige not discipline e not reminder (antes
+  exigia discipline True).
+- G08 deteccao endurecida + kill-switch documentado: whitelist de
+  roles user/system; protocolo anthropic; messages nao-lista => False
+  sem excecao. Contrato da flag MUSE_REVIEW_BUFFER (G08 item 5):
+  desliga O MODO DE REVISAO INTEIRO — deteccao, bufferizacao, bloqueio
+  de invoke e validacao do contrato; NAO ha flag separada de entrega x
+  isolamento (rollback conhecido = comportamento pre-GOAL-REVIEW).
+  Documentado em README.md/README.pt-BR.md/server.py.
+- G09 contadores em todos os modos: review_requests conta no-stream e
+  com schema tambem (antes so o ramo bufferizado era contado e o total
+  subestimava); log ev=detected modo=buffer|direto.
+
+G10 — bateria ampliada e matriz 12.2 (deterministico):
+
+- 42 cenarios originais PRESERVADOS; 6 novos: two_objects (ambiguous),
+  budget_nudge_cap, overflow_truncated, tool_in_nudge,
+  review_tool_choice_required, review_json_object,
+  review_then_execute. Regras 3 e 4 atendidas: pendencias VAZIAS
+  inclusive nos tool_* (invoke bloqueado nao registra pendencia
+  executavel) e rejeicao conferida AO BACKEND (ok=False +
+  review_forbidden, 1 rejeicao por geracao que emitiu invoke).
+- Matriz 12.2 coberta com backend simulado: schema explicito (variantes
+  schema/schema_shared existentes), response_format json_object,
+  tool_choice forcado, overflow, ferramenta residual no NUDGE,
+  revisao seguida de execucao normal na mesma conversa (capabilities
+  intactas), stream com eventos continuos (heartbeat, unitarios).
+  Cancelamento/erro pos-inicio de SSE: cubertos pelos testes
+  F-* pre-existentes (tests/test_bateria_falhas.py).
+- PENDENCIA OPERACIONAL (nao executada nesta rodada, separada de
+  codigo): 12.3 ciclo completo no OpenCode INSTALADO (exige app
+  instalado com provider/modelo, workspace dedicado e logs de acao) e
+  12.4 carga prolongada (30/60/150 min). O proprio plano marca 12.4
+  como planejado; nenhum resultado desses consta como obtido.
+
+G11 — isolamento e CI (rodada anterior, mantido): testes de
+review sem importlib.reload nem os.environ global (monkeypatch sobre
+a constante + restauracao dos contadores _RESCUE por fixture);
+bateria consome MUSE_* proprio em TEMP e roda fora do repo (execucoes-
+*.json no diretorio corrente); CI instala Node 24 explicito e falha
+sem ele.
+
+G12 — documentacao: esta secao; contrato real da flag nos 2 READMEs;
+LEIA-ME vendido mantido como historico com nota pos-fix e localizacao
+dos resultados (resultados/ do pacote NAO incorporado ao repo);
+encoding de docs/PENDENCIAS.md reparado: 2 bytes cp1252 orfaos
+(0x97 @43313 -> em-dash; 0xe1 @46616 -> a-agudo), resto do arquivo
+preservado byte a byte e validado UTF-8 integral.
+
+Validacao desta rodada (executada): bateria vendida 95 verificacoes /
+0 divergencias (48 cenarios, stream on/off, a partir de diretorio
+temporario fora do repo — execucoes.json gravado fora da raiz); suite
+pytest 1169 passed / 3 skipped (inclui 3 unitarios de heartbeat e os
+de contrato/rejeicao); py_compile server.py/muse/client.py OK.

@@ -7,10 +7,12 @@ expectativas atualizadas para o POS-FIX (GOAL-REVIEW: review_buffer):
 partial_changed com stream agora CONTINUA de primeira (antes pausava
 apos 2 avaliacoes) e o texto entregue ao revisor e sempre o objeto
 unico recuperado, sem o fragmento interrompido concatenado.
-POS-FIX v2 (21/12, endurecimento): o veredito bufferizado sai VALIDADO
-como objeto unico (two_objects agora continua de primeira com o ultimo
-objeto) e invokes emitidos no pedido de revisao sao BLOQUEADOS (o juiz
-nao executa ferramentas; a avaliacao termina em 1 geracao).
+POS-FIX v2 (21/12, endurecimento): o veredito bufferizado sai com o
+CONTRATO validado (verdict/reason/next_step; dois objetos CONTRADITORIOS
+sao ambiguous — o texto original segue ao juiz, que usa a tentativa 2
+dele) e invokes emitidos no pedido de revisao sao BLOQUEADOS e
+REJEITADOS ao backend (o juiz nao executa ferramentas; a avaliacao
+termina em 1 geracao, salvo recuperacao pelo orcamento unico).
 Python 3.11+ e Node 23.6+. Uso: python testar.py RAIZ_DO_MUSE_GATEWAY.
 Nenhuma conta, dispositivo ou servico externo e necessario.
 """
@@ -105,7 +107,11 @@ class FakeClient:
     def forget_session(self,sid): pass
     async def _register_device_commands_impl(self,commands,**kwargs): return {}
     async def invoke_result(self,inv_id,body,*args,**kwargs):
-        self.m.notifications.append(inv_id)
+        # G10 (regra 4): registra a RESPOSTA entregue ao backend, nao so
+        # o id — a rejeicao de invoke bloqueado (ok=False + review_forbidden)
+        # tem de ser conferida como entrega real, nao como ausencia.
+        self.m.notifications.append(dict(invoke_id=inv_id,ok=body is not None,
+                                         error=kwargs.get("error")))
     async def _cancel_chat(self,sid): pass
     async def chat(self,sid,prompt,items=None):
         async for ev in self.events(sid,prompt,"chat"): yield ev
@@ -212,7 +218,7 @@ async def main_steps(http,m,stream,answer="Conferi o teste. Resultado confirmado
     return history+[dict(role="assistant",content=post["text"])],post
 
 async def one(http,m,reviewer,stream,scenario,answers,variant="base",shell=False,user=None,
-              main_answer=None,long=False):
+              main_answer=None,long=False,**kwargs):
     prior,post=await main_steps(http,m,stream,*([main_answer] if main_answer else []))
     if long: prior.insert(-1,dict(role="assistant",content="z"*510000))
     start_at=len(m.calls); original=m.calls[0]["sid"]
@@ -229,6 +235,13 @@ async def one(http,m,reviewer,stream,scenario,answers,variant="base",shell=False
         if variant in ("no_tools","isolated","schema"):
             body.pop("tools")
             body["tool_choice"]="none"
+        if variant=="required":
+            # G01 item 4: cliente EXIGE chamada num pedido de revisao —
+            # o gateway normaliza para none (log ev=normalizado)
+            body["tool_choice"]={"type":"function",
+                                 "function":{"name":"read_demo"}}
+        if variant=="json_object":
+            body["response_format"]={"type":"json_object"}
         if variant in ("isolated","schema"):
             # Fixture sequential only. No toggling of production settings on the user's machine.
             body["user"]="review-demo-"+str(len(out))
@@ -241,11 +254,21 @@ async def one(http,m,reviewer,stream,scenario,answers,variant="base",shell=False
             step=dict(type="result",action="http_error",attempts=len(out),reason="HTTP "+str(r["http"]))
             break
         step=reviewer.step(text=r["text"])
+    if kwargs.get("post_execute"):
+        # G10 (12.2): apos a revisao, um turno NORMAL do executor na
+        # mesma conversa — a geracao executa, entrega texto e as tools
+        # seguem registradas na conexao (revisao nao desregistra, G01).
+        m.feed("Execucao normal apos a revisao.")
+        pos = await request(http, make(prior, stream))
+        assert pos["finish"] == "stop" and \
+            pos["text"] == "Execucao normal apos a revisao.", pos
+        assert m.calls[-1]["tools"] == 1, m.calls[-1]
     assert not m.queue,(scenario,variant,m.queue,step)
     assert step["attempts"]==len(out)
     return dict(scenario=scenario,stream=stream,variant=variant,action=step["action"],reason=step.get("reason"),
         attempts=len(out),executor=post,executor_sid=original,review=out,backend=m.calls[start_at:],
-        pending=len(s.state["pending_invokes"]),notifications=len(m.notifications))
+        pending=len(s.state["pending_invokes"]),notifications=len(m.notifications),
+        rejeicoes=[n for n in m.notifications if not n["ok"]])
 
 # Expected outcome is the behavior of the protocol, not a guarantee of correctness.
 def cases(stream):
@@ -274,7 +297,12 @@ def cases(stream):
     yield "same_length_other_text",[TWIN,TWIN],"paused",2,{}
     yield "two_plain_answers",["O teste passou.","Tudo certo."],"paused",2,{}
     yield "two_missing_reasons",['{"verdict":"done"}']*2,"paused",2,{}
-    yield "two_objects",[(DONE+"\n"+CONT)],"continue",1,{}
+    # G02: objetos CONTRADITORIOS sao ambiguous — o texto original segue
+    # ao juiz (o parser de referencia le do 1o { ao ultimo } e falharia
+    # no span multiplo); o juiz usa a propria tentativa 2 e o objeto
+    # unico limpo segue. Equivalentes (mesmo verdict/reason/next_step)
+    # continuam sendo normalizados.
+    yield "two_objects",[(DONE+"\n"+CONT),CONT],"continue",2,{}
     yield "invalid_enum",['{"verdict":"yes","reason":"ok"}']*2,"paused",2,{}
     yield "wait_without_shell",[WAIT,WAIT],"paused",2,{}
     yield "wait_with_shell",[WAIT],"wait",1,{"shell":True}
@@ -282,8 +310,39 @@ def cases(stream):
     yield "paused_by_user",[PAUSED],"paused",1,{"user":"Pause o objetivo."}
     yield "tool_instead_of_verdict",[RAW_TOOL,RAW_TOOL],"paused",2,{}
     yield "tool_then_valid",[RAW_TOOL,CONT],"continue",2,{}
+    # G01 (12.2): invoke emitido PELO NUDGE em revisao tambem e
+    # bloqueado e rejeitado ao backend (o buraco do nudge da rodada
+    # nova). Cada request tem o orcamento proprio de 2 (G05): o juiz
+    # faz 2 tentativas => 4 geracoes, e so a geracao 2 (nudge da 1a
+    # tentativa) emite invoke => 1 rejeicao.
+    yield "tool_in_nudge",[(BROKEN,"interrupted"),RAW_TOOL,
+                           (BROKEN,"interrupted"),
+                           (BROKEN,"interrupted")],"paused",2,{}
+    # G01 item 4 (12.2): tool_choice required no pedido de revisao e
+    # normalizado para none — sem TOOL_NUDGE/force_call, o veredito
+    # valido segue de primeira (pre-fix: REQUIRED_FAIL_WARNING).
+    yield "review_tool_choice_required",[CONT],"continue",1,{"variant":"required"}
+    # 12.2: response_format json_object com revisao — o modo JSON
+    # valida o agregado e a camada de contrato da revisao fica
+    # idempotente por cima.
+    yield "review_json_object",[CONT],"continue",1,{"variant":"json_object"}
+    # 12.2: revisao seguida de execucao normal na mesma conversa —
+    # capabilities do executor intactas (G01 nao desregistra).
+    yield "review_then_execute",[CONT],"continue",1,{"post_execute":True}
     yield "transport_error",["<transport-error>"],"http_error",1,{}
     yield "empty_retry",["",CONT],"continue",1,{}
+    # G05: nudge consome o orcamento UNICO por request (1 inicial + 1
+    # recuperacao) — o 2o nudge do MESMO request e suprimido SEM nova
+    # geracao. Sem o teto, o 5o turno levantaria "geracao adicional sem
+    # resposta programada" e o cenario falharia por si so.
+    yield "budget_nudge_cap",[(BROKEN,"interrupted")]*4,"paused",2,{}
+    # G06 (so stream: o teto atua no modo bufferizado): buffer curto
+    # trunca o veredito — texto cortado NUNCA vale veredito (G06); o
+    # juiz falha as duas proprias tentativas e pausa. O turn-policy
+    # ACEITA o texto truncado de 48 chars como entregavel (status
+    # completed) — sem nudge: 1 geracao por tentativa do juiz.
+    if stream:
+        yield "overflow_truncated",[DONE]*2,"paused",2,{"variant":"overflow"}
     yield "long_context_valid",[CONT],"continue",1,{"long":True}
     yield "long_context_invalid",[ERR,ERR],"paused",2,{"long":True}
     yield "omit_tools_same_connection",[ERR,ERR],"paused",2,{"variant":"no_tools"}
@@ -305,7 +364,14 @@ async def suite():
                 try:
                     with contextlib.redirect_stdout(log):
                         async with start() as (http,m):
-                            r=await one(http,m,rev,stream,name,answers,**kwargs)
+                            # G10/G06: a variante overflow encurta o teto do
+                            # buffer SOMENTE neste cenario (with garante o
+                            # restore mesmo com divergencia).
+                            cap=(patch.object(s,"_JSON_BUFFER_MAX_CHARS",48)
+                                 if kwargs.get("variant")=="overflow"
+                                 else contextlib.nullcontext())
+                            with cap:
+                                r=await one(http,m,rev,stream,name,answers,**kwargs)
                             assert (r["action"],r["attempts"])==(expected,count),r
                             rx=r["review"]; gen=r["backend"]
                             if expected=="paused" and count==2: assert r["reason"]==PAUSE
@@ -338,11 +404,73 @@ async def suite():
                             if name=="partial_isolated":
                                 assert rx[0]["text"]==BROKEN and rx[1]["text"]==CONT and len(gen)==2
                             if name=="valid_continue": assert rx[0]["text"]==CONT
-                            if name=="two_objects": assert rx[0]["text"]==CONT and len(gen)==1
+                            if name=="two_objects":
+                                # G02: eval 1 entrega o texto ORIGINAL
+                                # (ambiguous), juiz falha o parse e usa
+                                # a tentativa 2; eval 2 entrega o objeto
+                                # unico limpo
+                                assert rx[0]["text"]==DONE+"\n"+CONT \
+                                    and rx[1]["text"]==CONT and len(gen)==2
                             if name.startswith("tool_"):
-                                # GOAL-REVIEW v2: invoke no pedido de revisao
-                                # e bloqueado - cliente nao ve tools nem texto
-                                assert not rx[0]["tools"] and not rx[0]["text"]
+                                # GOAL-REVIEW v2: invoke no pedido de
+                                # revisao e bloqueado — o cliente NUNCA ve
+                                # tools (o texto segue quando a geracao o
+                                # produziu: tool_in_nudge entrega o
+                                # fragmento interrompido do turno principal)
+                                assert not rx[0]["tools"] and \
+                                    not any(v["tools"] for v in rx)
+                                # G10 regra 4: a rejeicao chega AO BACKEND em
+                                # toda geracao que emitiu invoke — ok=False +
+                                # code=review_forbidden (nao basta ausencia de
+                                # tools na resposta ao cliente)
+                                tools_gen=[g for g in gen if g["event"]=="tool"]
+                                assert tools_gen, (name,gen)
+                                assert len(r["rejeicoes"])==len(tools_gen), \
+                                    (name,len(r["rejeicoes"]),len(tools_gen))
+                                assert all(not n["ok"] and n["error"]
+                                           and n["error"]["code"]=="review_forbidden"
+                                           for n in r["rejeicoes"]), r["rejeicoes"]
+                            if name in ("tool_instead_of_verdict",
+                                        "tool_then_valid"):
+                                # geracao PURAMENTE invoke (o invoke veio no
+                                # turno principal): nada de texto ao cliente
+                                assert not rx[0]["text"]
+                            if name=="budget_nudge_cap":
+                                # G05: exatamente 2 geracoes por request
+                                # (inicial + 1 recuperacao); o 2o nudge e
+                                # suprimido — e todas as geracoes chegaram
+                                # como turno interrompido
+                                assert len(gen)==4, len(gen)
+                                assert all(g["event"]=="interrupted" for g in gen)
+                            if name=="overflow_truncated":
+                                # G06: entregue e o PREFIXO do teto (48),
+                                # nunca veredito valido fabricado; as 2
+                                # tentativas do juiz falham sobre texto
+                                # truncado identico (1 geracao por
+                                # tentativa — turn-policy aceita o texto
+                                # truncado como entregavel completed)
+                                assert len(gen)==2, len(gen)
+                                assert all(v["text"]==DONE[:48] for v in rx), rx
+                            if name=="tool_in_nudge":
+                                # G01: a rejeicao parte do NUDGE (gen 1 e o
+                                # turno interrompido; gen 2 emite invoke) e
+                                # o orcamento por request (G05) limita a 2
+                                # geracoes por tentativa do juiz (4 no
+                                # total); so o nudge da 1a tentativa emitiu
+                                # invoke => 1 rejeicao review_forbidden
+                                assert len(gen)==4, len(gen)
+                                assert gen[1]["event"]=="tool", gen[1]
+                                assert len(r["rejeicoes"])==1 and \
+                                    r["rejeicoes"][0]["error"]["code"]=="review_forbidden", \
+                                    r["rejeicoes"]
+                            if name=="review_tool_choice_required":
+                                # G01 item 4: sem TOOL_NUDGE (1 geracao) e
+                                # o veredito limpo segue de primeira
+                                assert len(gen)==1 and \
+                                    rx[0]["text"]==CONT, (len(gen),rx)
+                            if name=="review_json_object":
+                                assert len(gen)==1 and \
+                                    rx[0]["text"]==CONT, (len(gen),rx)
                             if name=="schema_second_ok": assert rx[0]["text"]==CONT and len(gen)==2
                             if name=="schema_persistent": assert len(gen)==4
                             if name=="long_context_valid": assert gen[0]["review"] and not gen[0]["evidence"]
@@ -350,9 +478,25 @@ async def suite():
                                 assert all(v["sid"]!=r["executor_sid"] and not v["discipline"] and not v["reminder"]
                                            and v["tools"]==0 for v in gen)
                             else:
-                                assert gen[0]["sid"]==r["executor_sid"] and gen[0]["discipline"] and gen[0]["tools"]==1
+                                # GOAL-REVIEW v3 (G07): o juiz NAO recebe a
+                                # disciplina de execucao nem o lembrete de
+                                # turno (instrucoes de AGIR) — base e
+                                # isolada agora coincidem nesse ponto; a
+                                # sessao segue COMPARTILHADA na base (mesmo
+                                # sid) e a conexao quente mantem as
+                                # capabilities do executor (tools==1 —
+                                # revisao nao desregistra para nao quebrar
+                                # turno concorrente; invoke e bloqueado
+                                # por swallow+rejeicao).
+                                assert gen[0]["sid"]==r["executor_sid"] \
+                                    and not gen[0]["discipline"] \
+                                    and not gen[0]["reminder"] \
+                                    and gen[0]["tools"]==1
                             assert not any(en.in_flight for en in s.state["pool"].entries.values())
-                            if not name.startswith("tool_"): assert not r["pending"]
+                            # G10 regra 3: pendencias VAZIAS inclusive nos
+                            # casos tool_* — invoke bloqueado nao registra
+                            # pendencia executavel (G01)
+                            assert not r["pending"]
                             results.append(r)
                 except Exception as e:
                     print("FAIL",name,stream,str(e)[:440],file=sys.stderr)

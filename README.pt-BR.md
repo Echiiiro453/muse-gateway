@@ -321,7 +321,7 @@ schemas de funcao achatados pelo backend.
 | `MUSE_TURNS_JOURNAL` | ligado | Use `0`, `off` ou `false` para desativar o append em `turns_journal.jsonl` |
 | `MUSE_DEBUG_ROUTES` | (vazia / desligada) | Use `1` para ligar `GET /debug/tasks` (expoe caminhos absolutos; desligada por padrao) |
 | `MUSE_TOOLS_LIST` | `0` | Experimental: injeta lista de tools registradas no system prompt (`1` liga; desligado por padrao) |
-| `MUSE_REVIEW_BUFFER` | ligado | Pedido de revisao do plugin `goal` do OpenCode (marcador `You are now the reviewer`) com stream sai bufferizado em UM delta no fim (GOAL-REVIEW: evita fragmento interrompido concatenado no veredito do juiz). `0`, `false`, `no`, `off` ou `disabled` desliga (espacos em volta sao ignorados) |
+| `MUSE_REVIEW_BUFFER` | ligado | Modo de revisao do plugin `goal` do OpenCode (marcador `You are now the reviewer`): turno com stream sai bufferizado em UM delta, o CONTRATO do veredito (`verdict`/`reason`/`next_step`) e validado antes da entrega, invokes sao bloqueados e REJEITADOS ao backend (`review_forbidden`) e o orcamento e de 2 geracoes por request (GOAL-REVIEW v3). `0`, `false`, `no`, `off` ou `disabled` desliga O MODO INTEIRO (deteccao, bufferizacao, bloqueio de invoke e validacao do veredito) — o gateway volta ao comportamento pre-GOAL-REVIEW (deltas ao vivo, invokes legitimados, sem validacao); espacos em volta sao ignorados |
 | `MUSE_CHAT_TIMEOUT` | `300.0` | Timeout total em segundos para um turno de chat do Muse |
 | `MUSE_CHAT_IDLE` | `90.0` | Timeout de inatividade em segundos aguardando o proximo evento do Muse |
 | `MUSE_INVOKE_TTL` | `110` | Segundos antes de notificar invoke sem resposta como expirado (fase 1) |

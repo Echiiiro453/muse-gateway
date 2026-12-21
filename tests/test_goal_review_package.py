@@ -3,7 +3,8 @@
 A bateria (tests/goal_review/) reproduz o aviso "The goal reviewer gave
 no usable verdict" do plugin goal do OpenCode v2.6.6 contra o server.py
 real via ASGI, com o backend Muse simulado e o juiz (trechos TypeScript)
-rodando em Node. 84 verificacoes (42 cenarios x stream on/off).
+rodando em Node. 95 verificacoes (48 cenarios x stream on/off, exceto
+o de overflow que e stream-only).
 Expectativas vendidas sao as do POS-FIX review_buffer: partial_changed
 com stream continua de primeira e o revisor recebe sempre o objeto
 unico recuperado (pre-fix: pausava apos 2 avaliacoes com o fragmento
@@ -50,7 +51,11 @@ NODE = _node_compativel()
 
 
 class TestGoalReviewPackage(unittest.TestCase):
-    def test_bateria_goal_review_84_casos(self):
+    def test_bateria_goal_review_95_casos(self):
+        # G10: a bateria preserva os 42 cenarios originais e acrescenta
+        # os casos G01-G09 (orcamento, overflow, invoke no nudge,
+        # tool_choice forcado, json_object, revisao->execucao) — 48
+        # cenarios x stream on/off = 95 verificacoes
         if NODE is None:
             msg = ("Node >= 23.6 nao encontrado no PATH: a bateria "
                    "goal_review e obrigatoria (CI instala Node 24). "
@@ -71,7 +76,7 @@ class TestGoalReviewPackage(unittest.TestCase):
         self.assertEqual(
             r.returncode, 0,
             "stdout: " + r.stdout[-1500:] + "\nstderr: " + r.stderr[-1500:])
-        self.assertIn("84 verificacoes confirmadas", r.stdout)
+        self.assertIn("95 verificacoes confirmadas", r.stdout)
         self.assertIn("0 divergencias", r.stdout)
 
 

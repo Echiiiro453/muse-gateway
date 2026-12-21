@@ -321,6 +321,7 @@ flattened by the backend.
 | `MUSE_CHAT_IDLE` | `90.0` | Idle stream timeout in seconds waiting for the next Muse event |
 | `MUSE_INVOKE_TTL` | `110` | Seconds before an unanswered invoke notifies the backend as expired (phase 1) |
 | `MUSE_INVOKE_TTL_FULL` | `360` | Seconds before an unanswered invoke record is purged completely (phase 2) |
+| `MUSE_REVIEW_BUFFER` | `1` | Review mode for the OpenCode `goal` plugin's judge requests (marker `You are now the reviewer`): streaming turns are buffered into ONE delta, the verdict contract (`verdict`/`reason`/`next_step`) is validated before delivery, tool invokes are blocked and explicitly rejected to the backend (`review_forbidden`), and generation budget is capped at 2 per request (GOAL-REVIEW v3). `0`, `false`, `no`, `off` or `disabled` disables the ENTIRE review mode (detection, buffering, invoke blocking and verdict validation) — the gateway returns to pre-GOAL-REVIEW behavior (live deltas, legitimized invokes, no validation). Surrounding whitespace is ignored |
 
 `GET /healthz` (requires the API key) reports VM status, Noise state and pool
 statistics. `GET /debug/tasks` (same API key, disabled by default; enable with

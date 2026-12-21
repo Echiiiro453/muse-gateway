@@ -1,5 +1,11 @@
 # Goals: pendências reais e plano detalhado de conclusão
 
+> **Atualização após a base deste documento:** `f7c1043` implementou o núcleo
+> de G11 (isolamento dos testes e Node 24 obrigatório no CI). Conferir a
+> validação desse commit antes de refazer o item. O inventário ampliado do
+> proxy, incluindo goals e essa atualização, está em
+> [PLANO-GERAL-PROXY.md](PLANO-GERAL-PROXY.md).
+
 ## 1. Referência e escopo
 
 Este documento descreve **o que falta, por que falta, onde alterar, como implementar e como comprovar** a conclusão da integração do pacote `muse-testes-goal`.
@@ -539,18 +545,18 @@ Mudança exclusivamente documental não requer reiniciar o gateway.
 
 Só declarar o trabalho de goals concluído quando:
 
-- [ ] G01: todos os caminhos de invoke estão protegidos e testados.
-- [ ] G02: contrato do veredito é validado de verdade.
-- [ ] G03: texto canônico consistente nas três APIs.
-- [ ] G04: heartbeat funciona com backend continuamente ativo.
-- [ ] G05: orçamento único de recuperação é demonstrado.
-- [ ] G06: overflow não aparece como sucesso.
-- [ ] G07: revisão recebe as evidências necessárias sem disciplina executora.
-- [ ] G08: identificação e rollback têm contrato claro.
-- [ ] G09: registros explicam as falhas sem expor conteúdo sensível.
-- [ ] G10: regressões ampliadas e goals reais/prolongados têm relatórios.
-- [ ] G11: testes isolados e execução obrigatória da bateria no CI.
-- [ ] G12: documentação reconciliada com os resultados.
-- [ ] Commit e SHA de deploy identificados; CI e sondas conferidos.
+- [x] G01: todos os caminhos de invoke estão protegidos e testados (rejeição `review_forbidden` ao backend nos 4 pontos; bateria regra 4; pendências vazias inclusive `tool_*`).
+- [x] G02: contrato do veredito é validado de verdade (28 unitários; política multi-objeto justificada na seção v3 de `docs/PENDENCIAS.md`).
+- [x] G03: texto canônico consistente nas três APIs (motor finaliza; endpoints não revalidam).
+- [x] G04: heartbeat funciona com backend continuamente ativo (3 unitários em `tests/test_keepalive.py`).
+- [x] G05: orçamento único de recuperação é demonstrado (cenário `budget_nudge_cap` falha por fila vazia se o teto furar).
+- [x] G06: overflow não aparece como sucesso (unitário + cenário `overflow_truncated`).
+- [x] G07: revisão recebe as evidências necessárias sem disciplina executora (bateria base exige `not discipline`/`not reminder`; mapa histórico preservado).
+- [x] G08: identificação e rollback têm contrato claro (whitelist user/system + anthropic; flag desliga o modo inteiro — READMEs).
+- [x] G09: registros explicam as falhas sem expor conteúdo sensível (`ev=detected|verdict|budget`; contadores em todos os modos).
+- [x] G10: regressões ampliadas executadas (48 cenários, 95 verificações, 0 divergências; matriz 12.2 determinística). **Pendência operacional separada:** 12.3 (ciclo real no OpenCode instalado) e 12.4 (carga prolongada 30/60/150 min) NÃO executados.
+- [x] G11: testes isolados e execução obrigatória da bateria no CI (Node 24 explícito; sem `importlib.reload`/`os.environ` global).
+- [x] G12: documentação reconciliada com os resultados (seção GOAL-REVIEW v3 em `docs/PENDENCIAS.md`; encoding reparado; LEIA-ME histórico com nota pós-fix; READMEs com o contrato real da flag).
+- [ ] Commit e SHA de deploy identificados; CI e sondas conferidos (commit local feito nesta rodada; CI só é verificável após push — fora do escopo desta tarefa).
 
-**Próximo passo concreto:** corrigir o isolamento dos testes e adicionar regressões para invoke no nudge da rodada nova e no resgate JSON. Esses dois caminhos contradizem diretamente a garantia anterior de que o revisor nunca encaminha ferramentas.
+**Próximo passo concreto:** executar 12.3 (ciclo completo no OpenCode instalado) e 12.4 (carga prolongada) — pendências operacionais que exigem o aplicativo instalado e horas de sessão; o código e a bateria determinística estão fechados e documentados.

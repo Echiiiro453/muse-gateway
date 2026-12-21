@@ -56,3 +56,16 @@ python .\testar.py "C:\projetos\muse-gateway"
 ```
 
 O script cria um diretório temporário para o estado e grava um novo arquivo de resultados na pasta atual. Não precisa iniciar o gateway nem fornecer uma conta. A cópia do projeto é carregada como código Python, então use uma versão de confiança. O pacote inclui a licença MIT dos trechos do OpenCode em `LICENSE-OpenCode`.
+
+---
+
+## Nota pós-fix (GOAL-REVIEW v3, 21/12) — documento histórico
+
+Este LEIA-ME é o documento ORIGINAL do pacote muse-testes-goal, preservado como histórico. As prioridades listadas acima foram implementadas no gateway em três rodadas (v1/v2/v3, mesmo dia):
+
+- **"Um único objeto validado por revisão"**: entregue e SUPERADO — a validação hoje é do CONTRATO do veredito (verdict/reason/next_step, enum fechado), não apenas do parse JSON. Dois objetos equivalentes normalizam para o último; contraditórios são `ambiguous` e o texto original segue ao juiz. A tabela acima (`partial_changed` com streaming pausando) descreve o comportamento PRÉ-fix — hoje o cenário continua de primeira com o objeto único recuperado.
+- **Logs por fase/tentativa/validação**: feito (`[review] ev=detected|verdict|budget`, contadores `review_requests/review_valido/review_invalido/review_overflow/review_invoke_bloqueado` no `/healthz`), sem gravar conversas.
+- **Tentativas em conjunto**: orçamento REAL de 2 gerações por request (1 inicial + 1 recuperação; retry vazio, nudge e resgate consomem o mesmo teto — nudge suprimido sem saldo). Invoke emitido em revisão é BLOQUEADO e REJEITADO ao backend (`ok=false`, code `review_forbidden`) — nada com efeito externo executa.
+- **`ok=true`**: segue como sinal de fim de processamento do gateway (correção de justificativa registrada no docs/PENDENCIAS.md).
+
+A bateria vendida (`testar.py`) tem as expectativas PÓS-fix; os resultados de cada execução ficam no `execucoes-*.json` gravado no diretório corrente. Os resultados ORIGINAIS citados em `resultados/` NÃO foram incorporados a este repositório (não constam no Git) — a reprodução local regenera equivalentes. Detalhes de cada rodada: `docs/PENDENCIAS.md` (seções GOAL-REVIEW).

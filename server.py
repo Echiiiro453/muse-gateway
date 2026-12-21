@@ -2049,6 +2049,12 @@ _REVIEW_PROMPT_MARKER = "You are now the reviewer"
 # "disabled" aceito por legibilidade (checado em campo 21/12).
 REVIEW_BUFFER_ENABLED = os.environ.get("MUSE_REVIEW_BUFFER", "1").strip() \
     .lower() not in ("0", "false", "no", "off", "disabled")
+# G05: orcamento UNICO de geracoes por avaliacao do juiz — 1 inicial +
+# 1 recuperacao (retry vazio, nudge ou resgate JSON consomem o MESMO
+# orcamento; o que vier primeiro vence). Sem o teto, retry(2) x nudge(2)
+# x resgate multiplicavam geracoes escondidas. A 2a avaliacao do juiz
+# (tentativa propria dele) nao passa por aqui.
+_REVIEW_GEN_BUDGET = 2
 
 
 def _review_request(body: dict, protocol: str) -> bool:
@@ -2058,23 +2064,33 @@ def _review_request(body: dict, protocol: str) -> bool:
     literal; kickoff e continuacao do objetivo NAO o contem — so o juiz.
     Varre as ultimas mensagens (o judge vem na ultima user; partes
     multimodais entram pelo type=text). Endurecido 21/12 (riscos do
-    pacote): so roles user/system contam (eco do marcador numa resposta
-    do ASSISTANT — ex. objetivo que cita o prompt do juiz — nao bufferiza
-    um turno normal do agente) e o protocolo anthropic (/v1/messages,
-    system + blocks) tambem e detectado.
+    pacote): ONLY roles user/system contam (whitelist — eco do marcador
+    numa resposta do ASSISTANT ou mensagem de role exotica nao bufferiza
+    um turno normal do agente), o protocolo anthropic (/v1/messages,
+    system + blocks) tambem e detectado, e shapes inesperados nao
+    derrubam (messages nao-lista => False).
+
+    Contrato da flag MUSE_REVIEW_BUFFER (G08 item 5): "0"/"false"/"no"/
+    "off"/"disabled" DESLIGA O MODO DE REVISAO INTEIRO — deteccao,
+    bufferizacao, bloqueio de invoke e validacao do veredito — e nao
+    apenas o buffer. Nao ha flag separada de entrega x isolamento: o
+    rollback conhecido volta o gateway ao comportamento pre-GOAL-REVIEW
+    (deltas ao vivo, invokes legitimados, sem validacao de contrato).
     """
     if not REVIEW_BUFFER_ENABLED or protocol not in ("openai", "anthropic") \
             or not isinstance(body, dict):
         return False
     msgs = body.get("messages") or []
+    if not isinstance(msgs, list):
+        return False  # shape inesperado nao derruba (G08: sem excecao)
     if protocol == "anthropic":
         candidatas = [body.get("system")]
     else:
         candidatas = []
     for msg in reversed(msgs[-4:]):
         role = msg.get("role") if isinstance(msg, dict) else None
-        if role in ("assistant", "tool"):
-            continue
+        if role not in ("user", "system"):
+            continue  # whitelist: so user/system sao autoridade do modo
         candidatas.append(msg.get("content") if isinstance(msg, dict)
                           else None)
     for content in candidatas:
@@ -2089,30 +2105,137 @@ def _review_request(body: dict, protocol: str) -> bool:
     return False
 
 
-def _review_verdict_final(texto: str) -> str:
-    """GOAL-REVIEW prioridade 1 do pacote: "envio de um unico objeto
-    validado por revisao". O texto bufferizado do revisor sai como UM
-    objeto JSON utilizavel quando o texto contem um: cercas markdown,
-    preambulo em prose e objetos duplicados viram o ULTIMO objeto
-    valido (o veredito final — mesmo criterio do _extract_json do JSON
-    mode). Sem JSON utilizavel (prosa pura, fragmento quebrado): texto
-    original segue ao juiz, como hoje, com log e contador pra
-    diagnostico em campo — NUNCA fabrica veredito.
+_REVIEW_VERDICTS = ("done", "continue", "blocked", "paused", "wait")
+
+
+def _review_valida_objeto(obj) -> str | None:
+    """Contrato do veredito (decoder de referencia revisor.mts v2.6.6):
+    raiz objeto; verdict em {done, continue, blocked, paused, wait};
+    reason: string; next_step: string opcional. Chaves EXTRAS sao
+    permitidas (o Schema.Struct de referencia nao e exhaustive — exigir
+    esquema fechado introduziria incompatibilidade silenciosa).
+    Retorna None se valido, senao a categoria de invalidade (G02)."""
+    if not isinstance(obj, dict):
+        return "invalid_type"
+    if "verdict" not in obj:
+        return "missing_field"
+    if not isinstance(obj.get("verdict"), str):
+        return "invalid_type"
+    if obj["verdict"] not in _REVIEW_VERDICTS:
+        return "invalid_enum"
+    if "reason" not in obj:
+        return "missing_field"
+    if not isinstance(obj.get("reason"), str):
+        return "invalid_type"
+    ns = obj.get("next_step")
+    if ns is not None and not isinstance(ns, str):
+        return "invalid_type"
+    return None
+
+
+def _review_verdict_final(texto: str, *, overflow: bool = False,
+                          turn_id: str = "") -> tuple[str, str]:
+    """GOAL-REVIEW G02/G06: valida o CONTRATO do veredito, nao apenas o
+    parse JSON. Retorna (texto_final, categoria) com categoria em:
+    valid | invalid_json | missing_field | invalid_type | invalid_enum |
+    ambiguous | overflow.
+
+    Politica multi-objeto (justificada — aceite G02):
+    - UM objeto valido: sai o substring ORIGINAL dele (bytes intactos —
+      v2 entregava o span extraido; mesma escolha).
+    - Varios objetos validos EQUIVALENTES (mesmo verdict/reason/
+      next_step): normalizados — sai o ultimo (duplicacao de cerca/
+      prefacio nao esconde o veredito).
+    - Varios objetos validos CONTRADITORIOS: AMBIGUOS — o texto ORIGINAL
+      segue ao juiz intacto. O parser de referencia le do 1o { ate o
+      ultimo } e falharia no span multiplo; escolher "por posicao"
+      declararia seguranca semantica que nao existe (o juiz usa a
+      propria tentativa 2 dele).
+    - Objeto invalido (parseado mas fora do contrato) NAO oculta um
+      objeto valido anterior ("valido seguido de {}" entrega o valido);
+      sozinho => categoria da invalidade, texto original ao juiz.
+    - Sem objeto utilizavel (prosa pura, fragmento quebrado): texto
+      original segue ao juiz — NUNCA fabrica veredito.
+    Overflow (G06): estado EXPLICITO — texto truncado NUNCA conta como
+    veredito valido, mesmo com {"verdict":"done",...} completo antes do
+    corte (informacao corretiva pode ter ficado depois do teto).
     """
+    if overflow:
+        _RESCUE["review_invalido"] += 1
+        _RESCUE["review_overflow"] += 1
+        print(f"[{_now()}] [review] ev=verdict validacao=overflow "
+              f"turn={turn_id or '-'} chars={len(texto)} - texto truncado "
+              f"NAO e veredito; original segue ao juiz", flush=True)
+        return texto, "overflow"
+    if not texto or not texto.strip():
+        _RESCUE["review_invalido"] += 1
+        print(f"[{_now()}] [review] ev=verdict validacao=invalid_json "
+              f"turn={turn_id or '-'} chars=0", flush=True)
+        return texto, "invalid_json"
     try:
-        extraido = _extract_json(texto, {"type": "json_object"})
+        scanned, spans = _scan_json_spans(texto)
     except Exception:
-        extraido = None
-    if extraido:
-        _RESCUE["review_valido"] += 1
-        print(f"[{_now()}] [review] veredito entregue como objeto unico "
-              f"validado ({len(extraido)}/{len(texto)} chars)", flush=True)
-        return extraido
-    _RESCUE["review_invalido"] += 1
-    print(f"[{_now()}] [review] SEM objeto JSON utilizavel no veredito "
-          f"({len(texto)} chars originais) - texto original segue ao "
-          f"juiz", flush=True)
-    return texto
+        scanned, spans = texto, []
+    validos: list[tuple[str, dict]] = []
+    ultima_invalidade = ""
+    for start, end in spans:
+        sub = scanned[start:end]
+        try:
+            obj = json.loads(sub)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue  # array na raiz nao e veredito (contrato: objeto)
+        cat = _review_valida_objeto(obj)
+        if cat is None:
+            validos.append((sub, obj))
+        else:
+            ultima_invalidade = cat
+    if not validos:
+        _RESCUE["review_invalido"] += 1
+        cat = ultima_invalidade or "invalid_json"
+        print(f"[{_now()}] [review] ev=verdict validacao={cat} "
+              f"turn={turn_id or '-'} chars={len(texto)} - texto original "
+              f"segue ao juiz", flush=True)
+        return texto, cat
+    semantica = {(o.get("verdict"), o.get("reason"), o.get("next_step"))
+                 for _s, o in validos}
+    if len(semantica) > 1:
+        _RESCUE["review_invalido"] += 1
+        print(f"[{_now()}] [review] ev=verdict validacao=ambiguous "
+              f"turn={turn_id or '-'} objetos={len(validos)} "
+              f"contraditorios - texto original segue ao juiz", flush=True)
+        return texto, "ambiguous"
+    _sub, _obj = validos[-1]
+    _RESCUE["review_valido"] += 1
+    print(f"[{_now()}] [review] ev=verdict validacao=valid "
+          f"turn={turn_id or '-'} chars={len(_sub)}/{len(texto)} "
+          f"objetos={len(validos)}", flush=True)
+    return _sub, "valid"
+
+
+async def _review_rejeita_invoke(entry, ev) -> None:
+    """G01: invoke bloqueado em revisao recebe REJEICAO EXPLICITA na
+    conexao proprietaria — o backend nao pode ficar aguardando um
+    resultado que nunca vem (hoje o bloqueio so nao registrava locally).
+    Espera limitada (10s); qualquer falha nao derruba o turno (o juiz
+    avalia a avaliacao vazia e usa a tentativa 2 dele). Nao registra
+    pendencia nem argumentos de ferramenta."""
+    p = ev.get("payload") or {}
+    inv_id = p.get("invoke_id") or ""
+    if not inv_id or entry is None:
+        return
+    try:
+        await asyncio.wait_for(entry.client.invoke_result(
+            inv_id, None,
+            error={"code": "review_forbidden",
+                   "message": "operacao nao autorizada nesta revisao "
+                              "(goal reviewer nao executa ferramentas)"}),
+            timeout=10)
+    except Exception as exc:
+        print(f"[{_now()}] [review] rejeicao do invoke {inv_id[:8]} nao "
+              f"entregue ({type(exc).__name__}) - geracao segue sem "
+              f"resultado", flush=True)
 
 
 # ---------- response_format: JSON mode / structured outputs ----------
@@ -2632,14 +2755,17 @@ def _json_buffer_append(buf: str, chunk: str) -> tuple[str, bool]:
 
 
 async def _json_rescue_turn(request, client, session_id, spec, pending,
-                            key, entry, media_seen, turn_id, out: dict):
+                            key, entry, media_seen, turn_id, out: dict,
+                            review: bool = False):
     """UM turno de rescate JSON na mesma sessao (maquinaria do nudge).
 
     Yields ('ping', None) enquanto espera; preenche out com {'text',
     'calls', 'saw_media', 'saw_commentary', 'md_status'}. Invoke
     durante o rescate e chamada legitima: registrada em pending
-    como nos nudges existentes. Midia gerada no rescate e rastreada
-    igual ao turno principal (o finalizador bloqueia JSON por cima).
+    como nos nudges existentes — EXCETO em pedido de revisao (G01:
+    bloqueado e rejeitado ao backend, sem pendencia executavel).
+    Midia gerada no rescate e rastreada igual ao turno principal (o
+    finalizador bloqueia JSON por cima).
     """
     out.update({"text": "", "calls": None, "saw_media": False,
                 "saw_commentary": False, "md_status": "",
@@ -2647,7 +2773,9 @@ async def _json_rescue_turn(request, client, session_id, spec, pending,
     async for kind, ev in chat_events(
             request, client, _json_rescue_prompt(spec),
             session_id=session_id, media_seen=media_seen,
-            turn_id=turn_id):
+            turn_id=turn_id,
+            # G04: rescate bufferizado nao deixa o SSE mudo
+            ping_until_output=True):
         if kind == "ping":
             yield ("ping", None)
             continue
@@ -2656,6 +2784,15 @@ async def _json_rescue_turn(request, client, session_id, spec, pending,
             continue
         if ev.get("type") == "event":
             if ev.get("event") == "client.invoke":
+                if review:
+                    # G01: revisao nao registra invoke como legitimo
+                    _RESCUE["review_invoke_bloqueado"] += 1
+                    print(f"[{_now()}] [review] client.invoke BLOQUEADO "
+                          f"no resgate JSON (cmd="
+                          f"{(ev.get('payload') or {}).get('command_id')}) "
+                          f"- juiz nao executa ferramentas", flush=True)
+                    await _review_rejeita_invoke(entry, ev)
+                    continue
                 p = ev.get("payload", {})
                 inv_id = p.get("invoke_id") or ""
                 call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
@@ -2687,7 +2824,7 @@ async def _json_rescue_turn(request, client, session_id, spec, pending,
 async def _json_finalize(request, client, session_id, spec, pending,
                          key, entry, media_seen, turn_id, streamed,
                          base, block_rescue, is_stream, out: dict,
-                         overflow: bool = False):
+                         overflow: bool = False, review: bool = False):
     """Fecha um turno com response_format: valida, resgata 1x, ou marca.
 
     Em stream o motor BUFFERIZOU os deltas (nada parcial saiu): aqui
@@ -2745,7 +2882,7 @@ async def _json_finalize(request, client, session_id, spec, pending,
     rescue: dict = {}
     async for item in _json_rescue_turn(
             request, client, session_id, spec, pending, key, entry,
-            media_seen, turn_id, rescue):
+            media_seen, turn_id, rescue, review=review):
         yield item
     if rescue.get("calls"):
         # Decisao: preamble com calls e DESCARTADO nos dois modos
@@ -2871,7 +3008,13 @@ async def build_prompt(body: dict, protocol: str,
             body.get("tools"))
         norm = bridge.anthropic_messages_to_norm(
             body.get("system"), body.get("messages", []))
-    if AGENT_DISCIPLINE_ENABLED and not compaction:
+    # G07: montagem especifica de revisao — o juiz NAO recebe a
+    # disciplina de execucao do executor (AGENT_DISCIPLINE/TURN_REMINDER
+    # sao instrucoes de agir) nem a lista de ferramentas registradas.
+    # Objetivo, estado, restricoes do usuario e as evidencias do
+    # executor (pares chamada/resultado) seguem intactos.
+    _revisao = (not compaction) and _review_request(body, protocol)
+    if AGENT_DISCIPLINE_ENABLED and not compaction and not _revisao:
         _inject_agent_discipline(norm, tools)
     json_spec = None if compaction else _json_spec_from_body(body, protocol)
     if json_spec and not _json_force_call(body, protocol):
@@ -2882,13 +3025,12 @@ async def build_prompt(body: dict, protocol: str,
     items, dropped = await _resolve_attachment_items_with_status(
         bridge.last_user_attachments(norm))
     ctx_stats: dict = {}
-    # GOAL-REVIEW (prioridade 4 do pacote): pedido de revisao nao ve
-    # definicoes de tools no prompt - o judge manda decidir SEM agir ou
-    # chamar ferramentas; se o backend mesmo assim emitir um invoke,
-    # a rodada bloqueia a entrega (review_invoke_bloqueado).
-    prompt = bridge.flatten(
-        norm, {} if _review_request(body, protocol)
-        else bridge.build_tool_map(norm), stats=ctx_stats)
+    # G01 item 6: o mapa build_tool_map e APENAS rotulagem de resultados
+    # historicos (tool_call_id -> nome) — nao reabilita execucao (isso e
+    # registro de capabilities) e REMOVE-lo empobreceria a leitura das
+    # evidencias do executor pelo juiz. Revisao usa o mesmo mapa.
+    prompt = bridge.flatten(norm, bridge.build_tool_map(norm),
+                            stats=ctx_stats)
     if items or dropped:
         # reconciliacao pos-resolve: placeholder do parse e neutro;
         # so aqui o prompt afirma o que foi entregue / o que nao foi
@@ -2900,7 +3042,7 @@ async def build_prompt(body: dict, protocol: str,
             status.append("NOT delivered (you cannot read them, do not "
                           "claim to have read them): " + ", ".join(dropped) + ".")
         prompt += "\n\n[attachment status] " + " ".join(status)
-    if AGENT_DISCIPLINE_ENABLED and not compaction:
+    if AGENT_DISCIPLINE_ENABLED and not compaction and not _revisao:
         prompt += TURN_REMINDER
     _ctx_pressure_log(ctx_stats, len(prompt), compaction)
     return prompt, tools, items
@@ -3485,6 +3627,12 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     # output). Pares SSE-comment sao seguros nos 3 protocolos.
     media_tail = False
     last_client_out = time.monotonic()
+    # G04: prazo de heartbeat baseado na SAIDA AO CLIENTE — em turno
+    # bufferizado (revisao/JSON mode) nada sai ao vivo, e eventos
+    # continuos do backend (tokens/task.status) resetam `last` a cada
+    # iteracao, matando o ping do ramo not-done. O clock proprio abaixo
+    # dispara a cada `idle` INDEPENDENTE da atividade do backend.
+    ping_clock = time.monotonic()
     nxt = asyncio.ensure_future(agen.__anext__())
     completed = False
     disconnected = False
@@ -3501,6 +3649,14 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     mrw = _make_media_rewriter(request) if state.get("media_proxy") else None
     try:
         while True:
+            # G04: heartbeat bufferizado — conferido em TODA iteracao
+            # (ramo com eventos e ramo not-done); ping e comentario SSE,
+            # nao conta como output/TTFT/conteudo.
+            agora = time.monotonic()
+            if ping_until_output and idle > 0 and agora - ping_clock > idle:
+                ping_clock = agora
+                last_client_out = agora
+                yield ("ping", None)
             # desconexao so aborta se nao ha evento pronto: um client.invoke
             # entregue em nxt morria sem ser lido se o check rodasse antes
             if not nxt.done() and await request.is_disconnected():
@@ -3514,7 +3670,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 wait_t = min(1.0, max(0.01, idle))
             done, _ = await asyncio.wait({nxt}, timeout=wait_t)
             if not done:
-                if (idle > 0 and not got_output
+                if (idle > 0 and not got_output and not ping_until_output
                         and time.monotonic() - last > idle):
                     last = time.monotonic()
                     yield ("ping", None)
@@ -4928,15 +5084,28 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     review_buffer = bool(not json_spec and body.get("stream")
                          and not json_force and review_req)
     hold_buf = json_buffer or review_buffer
-    if review_buffer:
+    if review_req:
+        # G09: conta TODOS os pedidos de revisao — antes so o ramo
+        # bufferizado (stream sem schema) era contado e o total
+        # subestimava revisoes no-stream/com schema.
         _RESCUE["review_requests"] += 1
-        print(f"[{_now()}] [review] pedido de revisao detectado - entrega "
-              f"unica ao fim (sem streaming ao vivo neste turno)", flush=True)
+        if review_buffer:
+            print(f"[{_now()}] [review] ev=detected modo=buffer "
+                  f"schema={bool(json_spec)} - entrega unica validada ao "
+                  f"fim (sem streaming ao vivo neste turno)", flush=True)
+        else:
+            print(f"[{_now()}] [review] ev=detected modo=direto "
+                  f"schema={bool(json_spec)} - validacao na finalizacao",
+                  flush=True)
     # GOAL-REVIEW prioridade 4: invoke emitido no pedido de revisao e
     # BLOQUEADO (o judge manda decidir sem agir); apos o bloqueio a
     # avaliacao termina em 1 geracao (sem nudge - o juiz tem as proprias
     # 2 tentativas e comando com efeito externo nao pode ser executado).
     review_invoke_bloqueado = False
+    # G05: geracoes desta avaliacao — 1 inicial + 1 recuperacao no teto
+    # (_REVIEW_GEN_BUDGET); retry vazio, nudge e resgate consomem o
+    # mesmo orcamento.
+    review_ger = 0
     # estado de entrega compartilhado pelas duas pernas (continuacao
     # inicializa de novo; rodada nova depende destes defaults quando a
     # perna de continuacao nao roda)
@@ -5062,6 +5231,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     nudge_entregou = False
                     json_final = False
                     json_overflow = False
+                    # G03: texto canônico entregue (revisão) — o result
+                    # segue o MESMO texto do stream/armazenamento
+                    review_canonico = None
                     # muse A1/M1: flags de media do round — turno que
                     # entregou presentation (markdown sintetico) ou viu
                     # commentary nao ganha nudge (regeneracao/concorrencia
@@ -5073,6 +5245,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     # do turno do invoke na continuacao (pre_text) e o
                     # cliente via o preambulo 2x (dogfood trunc B1)
                     reann = _reannouncer(pre_text)
+                    if review_req:
+                        review_ger += 1  # G05: geracao inicial da perna
                     async for kind, ev in chat_events(
                             request, entry.client, "", listen_only=True,
                             session_id=session_id,
@@ -5096,6 +5270,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                           f"{(ev.get('payload') or {}).get('command_id')}) "
                                           f"- juiz nao executa ferramentas",
                                           flush=True)
+                                    # G01: rejeicao explicita ao backend na
+                                    # conexao proprietaria (espera limitada)
+                                    await _review_rejeita_invoke(entry, ev)
                                     continue
                                 p = ev.get("payload", {})
                                 inv_id = p.get("invoke_id") or ""
@@ -5225,6 +5402,16 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         nudge_saw_media = False
                         nudge_saw_commentary = False
                         for n_att in range(2):
+                            # G05: nudge consome o orcamento unico — sem
+                            # orcamento restante, nenhuma geracao nova
+                            if review_req and review_ger >= _REVIEW_GEN_BUDGET:
+                                print(f"[{_now()}] [review] ev=budget "
+                                      f"geracoes={review_ger}/"
+                                      f"{_REVIEW_GEN_BUDGET} esgotado - "
+                                      f"nudge suprimido", flush=True)
+                                break
+                            if review_req:
+                                review_ger += 1
                             if n_att:
                                 print(f"[round] nudge tentativa 1 "
                                       f"status={nudge_status} "
@@ -5256,6 +5443,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                                   f"(cmd={(ev.get('payload') or {}).get('command_id')}) "
                                                   f"- juiz nao executa "
                                                   f"ferramentas", flush=True)
+                                            # G01: rejeicao ao backend
+                                            await _review_rejeita_invoke(
+                                                entry, ev)
                                             continue
                                         p = ev.get("payload", {})
                                         inv_id = p.get("invoke_id") or ""
@@ -5525,7 +5715,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 saw_media or (saw_commentary
                                               and not md_status),
                                 bool(body.get("stream")), jout,
-                                overflow=json_overflow):
+                                overflow=json_overflow,
+                                review=review_req):
                             yield item
                         if jout.get("calls"):
                             calls = jout["calls"]
@@ -5542,30 +5733,41 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     # buffer (mesmo contrato do _json_finalize pro JSON
                     # mode). O cliente nao viu NADA ao vivo neste turno:
                     # sai o entregavel final inteiro (nudge entregou ->
-                    # best limpo), validado como objeto unico quando o
-                    # texto contem um (prioridade 1 do pacote).
+                    # best limpo) com o CONTRATO do veredito validado
+                    # (G02) e overflow como estado explicito (G06).
                     if review_buffer and not calls and not json_final:
                         entregue = (streamed if (reann_suprimiu
                                                  and not nudge_entregou)
                                     else full)
                         if entregue:
-                            if json_overflow:
-                                _RESCUE["review_overflow"] += 1
-                                print(f"[{_now()}] [review] AVISO: teto de "
-                                      f"buffer atingido ({len(entregue)} "
-                                      f"chars) - texto pode estar truncado",
-                                      flush=True)
                             _RESCUE["review_buffer"] += 1
-                            entregue = _review_verdict_final(entregue)
+                            entregue, _rev_cat = _review_verdict_final(
+                                entregue, overflow=json_overflow,
+                                turn_id=turn_id)
+                            # G03: canônico único — stream e result
+                            # carregam o MESMO texto
+                            review_canonico = entregue
                             yield ("text", entregue)
                 finally:
                     # achado 7 do review: sem entrega do nudge, o texto
                     # no-stream tem que ser o que o cliente VIU (pos-filtro,
                     # pos-reann) — full bruto teria o re-anuncio duplicado
-                    result["text"] = (streamed if (reann_suprimiu and
-                                                   not nudge_entregou and
-                                                   not json_final)
-                                      else full)
+                    if review_canonico is not None:
+                        result["text"] = review_canonico
+                    else:
+                        result["text"] = (streamed if (reann_suprimiu and
+                                                       not nudge_entregou and
+                                                       not json_final)
+                                          else full)
+                        # G03: revisao no-stream finaliza no motor —
+                        # uma validacao por request (camada de contrato
+                        # da revisao; _json_finalize ja tratou schema)
+                        if review_req and not calls and result["text"]:
+                            result["text"], _rev_cat = \
+                                _review_verdict_final(
+                                    result["text"],
+                                    overflow=json_overflow,
+                                    turn_id=turn_id)
                     result["calls"] = calls
                     result["truncated"] = truncated
                     if _tp_incomplete:
@@ -5604,10 +5806,17 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                           f"de clientes distintos que compartilham a API "
                           f"key e o prefixo caem na MESMA sessao", flush=True)
             try:
-                if tools and needs_open:
+                if tools and needs_open and not review_req:
                     # register-capabilities e global (nao depende do sid):
                     # roda em paralelo com open_session e economiza ~2 RTTs
-                    # no caminho frio de conversa nova
+                    # no caminho frio de conversa nova.
+                    # G01: revisao NAO registra capabilities — conexao nova
+                    # do juiz nasce SEM device commands (o backend nao tem
+                    # o que invocar). Conexao QUENTE (compartilhada com o
+                    # executor) mantem o registro existente: remover
+                    # capabilities quebraria turno concorrente na mesma
+                    # sessao — o bloqueio por invoke (swallow + rejeicao)
+                    # cobre o caminho quente.
                     reg_task = asyncio.ensure_future(
                         ensure_tools_registered(entry, tools))
                 if needs_open:
@@ -5634,10 +5843,12 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 if reg_task is not None and not reg_task.done():
                     reg_task.cancel()
                 raise
-        if tools and reg_task is None:
+        if tools and reg_task is None and not review_req:
             # registro sequencial: caminho fixo, ou caminho auto quente
             # (sessao cacheada) sem spawn paralelo. Idempotente: no-op
             # barato se a conexao ja tem os commands registrados.
+            # G01: revisao nao (re)registra — ver comentario do caminho
+            # paralelo acima (capabilities nao mudam sob o juiz).
             await ensure_tools_registered(entry, tools)
         if tools:
             print(f"[round] tools registradas: "
@@ -5650,6 +5861,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             streamed = ""  # o que o cliente EFETIVAMENTE recebeu
             calls_via_nudge = False
             json_overflow = False
+            # G03: texto canônico entregue (revisão) — o result segue o
+            # MESMO texto do stream/armazenamento
+            review_canonico = None
             # muse A1/M1: flags de media do round (ver continuacao) —
             # turno que entregou presentation ou viu commentary nao ganha
             # nudge (regeneracao/concorrencia com geracao pendente)
@@ -5664,6 +5878,10 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 # nao pode vazar pro attempt 1 (achado 6 do review)
                 md_status = ""
                 truncated = False
+                if review_req:
+                    # G05: cada geracao (inicial ou retry vazio) consome o
+                    # orcamento unico da avaliacao
+                    review_ger += 1
                 async for kind, ev in chat_events(request, client, prompt,
                                                   session_id=session_id,
                                                   items=items,
@@ -5685,6 +5903,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                   f"BLOQUEADO (cmd="
                                   f"{(ev.get('payload') or {}).get('command_id')}) "
                                   f"- juiz nao executa ferramentas", flush=True)
+                            # G01: rejeicao explicita ao backend na
+                            # conexao proprietaria (espera limitada)
+                            await _review_rejeita_invoke(entry, ev)
                             continue
                         p = ev.get("payload", {})
                         inv_id = p.get("invoke_id") or ""
@@ -5749,6 +5970,10 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 print(f"[round] resposta vazia — retry 1/1 "
                       f"session={session_id[:8]}", flush=True)
                 _RESCUE["retry_vazio"] += 1
+                if review_req:
+                    print(f"[{_now()}] [review] ev=budget geracoes="
+                          f"{review_ger + 1}/{_REVIEW_GEN_BUDGET} (retry "
+                          f"vazio consome a recuperacao unica)", flush=True)
             # resgate de turno NOVO: o modelo anuncia e encerra sem
             # entregavel (falso-sucesso A/A2) ou o backend corta no meio
             # (interrupted). Mesma maquinaria da continuacao pos-tool —
@@ -5762,7 +5987,21 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             # turno novo: na continuacao pos-tool o modelo já cumpriu as
             # chamadas e o texto E o entregavel final esperado.
             tc = body.get("tool_choice")
-            tc_mode = _tool_choice_mode(tc, protocol)
+            # G01 item 4: revisao nao pode simultaneamente PROIBIR
+            # execucao (invokes bloqueados) e EXIGIR chamada. Contrato:
+            # tool_choice required/forcado em pedido de revisao e
+            # normalizado para "none" (sem TOOL_NUDGE, sem force_call —
+            # o nudge de ferramenta exigida incitaria execucao). "auto"/
+            # ausente NAO e tocado: o nudge de RECUPERACAO (turno
+            # interrompido/vazio) continua disponivel em revisao —
+            # partial_changed depende dele. Logado quando normalizado.
+            if review_req and _tool_choice_mode(tc, protocol) == "required":
+                print(f"[{_now()}] [review] tool_choice required "
+                      f"normalizado para none (revisao nao exige "
+                      f"execucao)", flush=True)
+                tc_mode = "none"
+            else:
+                tc_mode = _tool_choice_mode(tc, protocol)
             # `not tool_results`: na perna de RESULTS (fallback achatado
             # quando a continuacao fica inviavel, review gemini achado 4)
             # o modelo já cumpriu as chamadas — texto E o entregavel
@@ -5839,6 +6078,15 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     nudge_prompt += (f' A ferramenta exigida é '
                                       f'"{forced_name}" — nenhuma outra.')
                 for n_att in range(2):
+                    # G05: nudge consome o orcamento unico — sem orcamento
+                    # restante, nenhuma geracao nova
+                    if review_req and review_ger >= _REVIEW_GEN_BUDGET:
+                        print(f"[{_now()}] [review] ev=budget "
+                              f"geracoes={review_ger}/{_REVIEW_GEN_BUDGET} "
+                              f"esgotado - nudge suprimido", flush=True)
+                        break
+                    if review_req:
+                        review_ger += 1
                     if n_att:
                         print(f"[round] nudge tentativa 1 "
                               f"status={nudge_status} text_len={len(best)} "
@@ -5860,6 +6108,21 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             continue
                         if ev.get("type") == "event":
                             if ev.get("event") == "client.invoke":
+                                # G01: nudge da rodada nova tambem bloqueia
+                                # invoke em revisao (buraco fechado — antes
+                                # virava calls + pendencia executavel)
+                                if review_req:
+                                    _RESCUE[
+                                        "review_invoke_bloqueado"] += 1
+                                    review_invoke_bloqueado = True
+                                    print(f"[{_now()}] [review] client.invoke "
+                                          f"BLOQUEADO no nudge da rodada "
+                                          f"nova (cmd="
+                                          f"{(ev.get('payload') or {}).get('command_id')}) "
+                                          f"- juiz nao executa ferramentas",
+                                          flush=True)
+                                    await _review_rejeita_invoke(entry, ev)
+                                    continue
                                 p = ev.get("payload", {})
                                 inv_id = p.get("invoke_id") or ""
                                 call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
@@ -6109,7 +6372,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         streamed, full,
                         saw_media or (saw_commentary and not md_status),
                         bool(body.get("stream")), jout,
-                        overflow=json_overflow):
+                        overflow=json_overflow, review=review_req):
                     yield item
                 if jout.get("calls"):
                     calls = jout["calls"]
@@ -6123,28 +6386,39 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 if jout.get("truncated") is not None:
                     truncated = bool(jout["truncated"])
             # GOAL-REVIEW: entrega UNICA do texto que ficou no buffer
-            # na rodada nova (idem continuacao, com validacao de objeto
-            # unico e aviso de overflow). Nudge entregou -> full e o
-            # entregavel limpo; sem nudge -> texto do turno.
+            # na rodada nova (idem continuacao: contrato do veredito
+            # validado, overflow estado explicito). Nudge entregou ->
+            # full e o entregavel limpo; sem nudge -> texto do turno.
             if review_buffer and not calls:
                 entregue = (streamed if (reann_suprimiu
                                          and not nudge_entregou)
                             else full)
                 if entregue:
-                    if json_overflow:
-                        _RESCUE["review_overflow"] += 1
-                        print(f"[{_now()}] [review] AVISO: teto de buffer "
-                              f"atingido ({len(entregue)} chars) - texto "
-                              f"pode estar truncado", flush=True)
                     _RESCUE["review_buffer"] += 1
-                    entregue = _review_verdict_final(entregue)
+                    entregue, _rev_cat = _review_verdict_final(
+                        entregue, overflow=json_overflow, turn_id=turn_id)
+                    # G03: canônico único — stream e result carregam o
+                    # MESMO texto
+                    review_canonico = entregue
                     yield ("text", entregue)
         finally:
             # achado 10 do review: texto confabulado streamado ANTES do
             # TOOL_NUDGE produzir calls não vira conteúdo da resposta
             # (no-stream; em SSE já saiu — dedup/mitigação é o máximo
             # possível depois do unsend impossível)
-            result["text"] = "" if calls_via_nudge else full
+            if review_canonico is not None:
+                result["text"] = review_canonico
+            else:
+                result["text"] = "" if calls_via_nudge else full
+                # G03: revisao no-stream (ou com schema/json_object)
+                # finaliza no motor — uma validacao por request; o texto
+                # que _json_finalize entregou (schema/json_object) passa
+                # pela camada de contrato da revisao (idempotente quando
+                # schema e o proprio contrato do veredito)
+                if review_req and not calls and result["text"]:
+                    result["text"], _rev_cat = _review_verdict_final(
+                        result["text"], overflow=json_overflow,
+                        turn_id=turn_id)
             result["calls"] = calls
             result["truncated"] = truncated
             if _tp_incomplete:
@@ -6602,12 +6876,12 @@ async def oa_chat(request: Request):
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
-    # GOAL-REVIEW v2: no-stream tambem entrega o objeto unico validado;
-    # avaliacao com invoke bloqueado pode vir vazia e fecha limpa (o
-    # juiz avalia como falha e usa a propria tentativa 2) em vez de 502.
+    # GOAL-REVIEW v2 -> G03: o MOTOR finalizou o texto canonico da
+    # revisao no result (uma validacao por request; stream e no-stream
+    # entregam o mesmo texto). Avaliacao com invoke bloqueado pode vir
+    # vazia e fecha limpa (o juiz avalia como falha e usa a propria
+    # tentativa 2) em vez de 502.
     review_req = _review_request(body, "openai")
-    if review_req and not calls and text:
-        text = _review_verdict_final(text)
     if not text and not calls and not review_req:
         return _oa_err(502, "resposta vazia do Muse", "api_error")
 
@@ -7279,10 +7553,9 @@ async def responses_api(request: Request):
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
-    # GOAL-REVIEW v2 (Responses): mesmo contrato do chat/completions
+    # GOAL-REVIEW (Responses): G03 — o motor finalizou o texto canonico
+    # da revisao no result; aqui so resta a politica de vazio
     review_req = _review_request(chat, "openai")
-    if review_req and not calls and text:
-        text = _review_verdict_final(text)
     if not text and not calls and not review_req:
         return _oa_err(502, "resposta vazia do Muse", "api_error")
     violation = _responses_tool_call_violation(meta, calls)

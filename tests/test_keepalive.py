@@ -487,6 +487,100 @@ def test_sse_keepalive_durante_tail_de_media(monkeypatch):
     assert "ping" in kinds[first_event:]
 
 
+# ---------- G. GOAL-REVIEW G04: heartbeat de turno bufferizado ----------
+
+def test_sse_keepalive_bufferizado_com_backend_ativo(monkeypatch):
+    # G04: em turno bufferizado (revisao/JSON mode) nada sai ao vivo e
+    # eventos continuos do backend (task.status) resetam o clock de
+    # atividade `last` a cada iteracao — o heartbeat tem de ser regido por
+    # um clock PROPRIO de saida ao cliente (ping_clock), senao o SSE fica
+    # mudo enquanto o backend trabalha e cliente/proxy derruba a geracao.
+    monkeypatch.setenv("MUSE_SSE_KEEPALIVE_S", "0.03")
+
+    class BusyClient:
+        async def chat(self, session_id, prompt, items=None):
+            for _ in range(20):
+                # backend ATIVO: evento a cada ~20ms por 400ms, sem texto
+                yield {"type": "event", "event": "task.status",
+                       "payload": {"session_id": session_id,
+                                   "status": "running"}}
+                await asyncio.sleep(0.02)
+            yield {"type": "event", "event": "delta.text_append",
+                   "payload": {"session_id": session_id, "text": "oi"}}
+            yield {"type": "event", "event": "delta.message_done",
+                   "payload": {"session_id": session_id,
+                               "status": "completed"}}
+
+    async def collect():
+        return [item async for item in server.chat_events(
+            FakeRequest(), BusyClient(), "ola", session_id="sid-123456",
+            ping_until_output=True)]
+
+    items = asyncio.run(collect())
+    kinds = [k for k, _ in items]
+    assert kinds.count("ping") >= 3, kinds
+
+
+def test_sse_keepalive_bufferizado_continua_apos_texto(monkeypatch):
+    # G04: no buffer o texto NAO chega ao cliente (got_output permanece
+    # False por design — `got_output = not ping_until_output`) — o ping
+    # continua DEPOIS do 1o texto enquanto o turno durar.
+    monkeypatch.setenv("MUSE_SSE_KEEPALIVE_S", "0.03")
+
+    class SlowTextClient:
+        async def chat(self, session_id, prompt, items=None):
+            await asyncio.sleep(0.08)
+            yield {"type": "event", "event": "delta.text_append",
+                   "payload": {"session_id": session_id, "text": "a"}}
+            await asyncio.sleep(0.08)
+            yield {"type": "event", "event": "delta.text_append",
+                   "payload": {"session_id": session_id, "text": "b"}}
+            await asyncio.sleep(0.08)
+            yield {"type": "event", "event": "delta.message_done",
+                   "payload": {"session_id": session_id,
+                               "status": "completed"}}
+
+    async def collect():
+        return [item async for item in server.chat_events(
+            FakeRequest(), SlowTextClient(), "ola", session_id="sid-123456",
+            ping_until_output=True)]
+
+    items = asyncio.run(collect())
+    kinds = [k for k, _ in items]
+    first_event = kinds.index("event")
+    assert "ping" in kinds[:first_event]
+    assert "ping" in kinds[first_event:]
+
+
+def test_sse_sem_buffer_backend_ativo_nao_pinge(monkeypatch):
+    # G04 (controle negativo): fora do modo bufferizado o heartbeat
+    # pre-output continua atado a OCIOSIDADE DO BACKEND — eventos
+    # continuos NAO geram ping (o stream real alimenta o cliente; o clock
+    # proprio so existe com ping_until_output).
+    monkeypatch.setenv("MUSE_SSE_KEEPALIVE_S", "0.03")
+
+    class BusyClient:
+        async def chat(self, session_id, prompt, items=None):
+            for _ in range(12):
+                yield {"type": "event", "event": "task.status",
+                       "payload": {"session_id": session_id,
+                                   "status": "running"}}
+                await asyncio.sleep(0.02)
+            yield {"type": "event", "event": "delta.text_append",
+                   "payload": {"session_id": session_id, "text": "oi"}}
+            yield {"type": "event", "event": "delta.message_done",
+                   "payload": {"session_id": session_id,
+                               "status": "completed"}}
+
+    async def collect():
+        return [item async for item in server.chat_events(
+            FakeRequest(), BusyClient(), "ola", session_id="sid-123456")]
+
+    items = asyncio.run(collect())
+    kinds = [k for k, _ in items]
+    assert "ping" not in kinds, kinds
+
+
 # ---------- F. COOKIE-01..04 ----------
 
 @pytest.mark.parametrize("updates", [
