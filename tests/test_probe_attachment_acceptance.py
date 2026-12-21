@@ -121,6 +121,43 @@ def test_run_scenario_ingested_e_sem_vazamento():
     # registro NÃO carrega marcador/base64/cookie
     flat = json.dumps(rec, ensure_ascii=False)
     assert marker not in flat and "data_base64" not in flat
+    # P09: contadores de transporte presentes no registro; fake sem
+    # _send => nenhum POST contado, retries inconclusivo (None)
+    assert rec["chat_stream_posts"] == 0
+    assert rec["transport_retries"] is None
+
+
+def test_p09_contador_chat_stream_posts_com_send():
+    # wrapper do probe conta POST /chat/stream do client real (cada
+    # reconnect reenvia o POST); fake com _send de assinatura real
+    class FakeComSend(_FakeClient):
+        def __init__(self, events):
+            super().__init__(events)
+            self.sends = 0
+
+        async def _send(self, method, path, body=b""):
+            self.sends += 1
+            return 200
+
+        async def chat(self, sid, prompt, items=None, timeout=None,
+                       idle_timeout=None, _retries=2):
+            self.chats.append({"items": items})
+            # 2 posts = 1 reconnect de transporte (antes de qualquer
+            # emissao, sem eventos reemitidos aqui — unidade do CONTADOR)
+            await self._send("POST", "/chat/stream", b"x")
+            await self._send("POST", "/chat/stream", b"x")
+            for ev in self.events:
+                yield ev
+
+    marker = probe.new_marker()
+    client = FakeComSend([
+        _ev("delta.text_append", {"text": "token: " + marker}),
+        _ev("delta.message_done", {"status": "completed"}),
+    ])
+    rec = asyncio.run(probe.run_scenario(client, "txt", marker, 10, 5))
+    assert client.sends == 2  # _send original restaurado e contado
+    assert rec["chat_stream_posts"] == 2
+    assert rec["transport_retries"] == 1
 
 
 def test_run_scenario_rejeicao_http_e_not_tested():

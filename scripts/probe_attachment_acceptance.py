@@ -580,6 +580,11 @@ async def run_scenario(client: MuseClient, scenario: str, marker: str,
         "events_seen": [],
         "elapsed_s": None,
         "error_excerpt": None,
+        # P09: retries de TRANSPORTE observados no probe (POST /chat/stream
+        # reenviado = reconnect do chat()). 0 = geracao unica. O contador
+        # e do WRAPPER abaixo (probe-local): nao muda o contrato do client.
+        "chat_stream_posts": 0,
+        "transport_retries": None,
     }
     if scenario == "image":
         # controle: tipo sabidamente aceito, mas o arquivo não tem o
@@ -602,6 +607,23 @@ async def run_scenario(client: MuseClient, scenario: str, marker: str,
     text_parts: list[str] = []
     events: list[str] = []
     done_status: str | None = None
+    # P09: retries e saidas anteriores a falha — posts de /chat/stream
+    # contados no proprio client (cada reconnect reenvia o POST; 1 post
+    # = geracao unica). events_seen abaixo ja registra o que saiu antes
+    # de qualquer excecao. O wrapper e DEFENSIVO: client sem _send
+    # (fakes de teste) ou assinatura divergente NUNCA quebram o cenario
+    # (probe de diagnostico nao pode virar vítima do proprio contador).
+    _orig_send = getattr(client, "_send", None)
+    _send_state = {"chat_stream": 0}
+    _wraps = callable(_orig_send)
+
+    if _wraps:
+        async def _counting_send(method, path, body=b""):
+            if path == "/chat/stream":
+                _send_state["chat_stream"] += 1
+            return await _orig_send(method, path, body=body)
+
+        client._send = _counting_send
     try:
         # Inclui conexão/materialização e todas as tentativas de chat.
         async with asyncio.timeout(timeout):
@@ -625,6 +647,9 @@ async def run_scenario(client: MuseClient, scenario: str, marker: str,
                     done_status = raw_status if isinstance(raw_status, str) else None
     except Exception as e:
         error = e
+    finally:
+        if _wraps:
+            client._send = _orig_send
     elapsed = time.monotonic() - t0
     text = "".join(text_parts)
     cls, extras = classify(error, events, text, done_status, marker,
@@ -647,6 +672,11 @@ async def run_scenario(client: MuseClient, scenario: str, marker: str,
                         for e in events[:40]],
         "elapsed_s": round(elapsed, 2),
         "error_excerpt": type(error).__name__ if error else None,
+        # P09: posts reais de /chat/stream e retries de transporte
+        # (posts - 1). None so se o cenario nem abriu sessao.
+        "chat_stream_posts": _send_state["chat_stream"],
+        "transport_retries": (max(0, _send_state["chat_stream"] - 1)
+                              if _send_state["chat_stream"] else None),
     })
     return rec
 

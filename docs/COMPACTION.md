@@ -42,7 +42,13 @@ Na rota de compactacao o gateway:
 - atribui journal, metricas de turno e consumo agregado a sessao
   `compact:<conv_key>` (ou `__fixed__` se nao houver conv_key), sem
   misturar o resumo com o turno principal na observabilidade;
-- faz uma unica chamada ao modelo e entrega o texto como veio;
+- faz uma unica chamada ao modelo e entrega o texto como veio — com uma
+  excecao documentada: o gateway ANEXA o `COMPACTAO_GUIA` (linha 4890),
+  instrucao de resumo que exige objetivo, restricoes, estado REAL
+  verificado e o PROXIMO PASSO NAO CONCLUIDO. O pedido do cliente nao
+  e reescrito (historico segue intacto); a instrucao entra APOS o
+  prompt porque resumo sem ela encerrava o turno no meio (falha
+  observada na bateria §6.2 endurance-r3);
 - remove `tools` e `tool_choice` do encaminhamento e nao registra
   device commands;
 - nao injeta disciplina de agente, lembrete de politica de turno,
@@ -133,5 +139,6 @@ prefixo, `muse-compaction`, quando o cliente o envia dessa forma.
 - Como cada resumo usa sessao nova, o pedido precisa trazer o historico
   que deve ser resumido; a rota nao le a sessao principal para completa-lo.
 - Resposta vazia ou incompleta nao gera nova tentativa. No nivel da
-  rodada ela e entregue como veio; endpoints nao-stream mantem seu
-  comportamento normal para resposta vazia.
+  rodada ela e entregue como veio (com o `COMPACTAO_GUIA` anexado ao
+  prompt, ver acima); endpoints nao-stream mantem seu comportamento
+  normal para resposta vazia.

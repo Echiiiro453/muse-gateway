@@ -13,10 +13,16 @@ import time
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
-BASE = "http://127.0.0.1:18081"
+# P13: overrides de teste (defaults identicos ao contrato de producao —
+# a automacao nao define estas variaveis e segue usando 18081/key real).
+BASE = os.environ.get("MUSE_MONITOR_BASE",
+                      "http://127.0.0.1:18081").rstrip("/")
+MON_PORT = urlparse(BASE).port or (443 if BASE.startswith("https") else 80)
 # Caminho do deploy local onde o monitor e executado pela automacao.
-KEY_PATH = r"C:\Users\andrey\Documents\Projeto Padrão\muse-gateway\gateway-api-key.txt"
+KEY_PATH = (os.environ.get("MUSE_MONITOR_KEY_PATH")
+            or r"C:\Users\andrey\Documents\Projeto Padrão\muse-gateway\gateway-api-key.txt")
 LOG = os.path.join(os.environ.get("LOCALAPPDATA", "."), "Temp", "opencode",
                    "stability_monitor.log")
 
@@ -72,7 +78,7 @@ except Exception as e:
 # ESCUTA a 18081 (autoritativo; CommandLine pode casar processo errado)
 try:
     ps = (
-        "$p = (Get-NetTCPConnection -LocalPort 18081 -State Listen | "
+        f"$p = (Get-NetTCPConnection -LocalPort {MON_PORT} -State Listen | "
         "Select-Object -First 1).OwningProcess\n"
         "if (-not $p) { Write-Output 'NOPROC' } else {\n"
         "  $p1 = Get-Process -Id $p\n"

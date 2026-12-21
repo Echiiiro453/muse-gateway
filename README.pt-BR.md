@@ -90,6 +90,7 @@ http://127.0.0.1:18081
   POST /v1/messages/count_tokens
   POST /v1/images/generations (Images API da OpenAI)
   GET  /v1/models | GET /healthz (inclui estatisticas do pool)
+  GET  /readyz                (readiness: 200 somente com backend utilizavel)
   GET  /media/<token>         (bytes do anexo gerado, sem API key —
                                o token de 144 bits E a autorizacao)
 ```
@@ -328,9 +329,45 @@ schemas de funcao achatados pelo backend.
 | `MUSE_INVOKE_TTL_FULL` | `360` | Segundos antes de remover o registro do invoke sem resposta (fase 2) |
 
 `GET /healthz` (exige a API key) devolve status da VM, estado do Noise e
-estatisticas do pool. `GET /debug/tasks` (mesma API key, desligada por padrao;
+estatisticas do pool. Sempre responde HTTP 200 com `ok=true/false`; o campo
+`status` separa o QUE esta acontecendo: `ready` (backend respondeu),
+`busy` (pool saturado por turnos legitimos — `ok=false`, mas NAO e doenca
+de sessao nem "auth invalida") e `unavailable`. `build_sha` aparece so com
+fonte confiavel (`MUSE_BUILD_SHA` no ambiente do servico; nunca inferido
+pelo diretorio do repo, pois o processo rodando pode ser mais velho).
+**Readiness** para deploy/monitor: `GET /readyz` (mesma API key) responde
+200 somente com backend utilizavel e 503 com `status` `busy`/
+`unavailable` — HTTP 200 sozinho prova apenas que o PROCESSO responde.
+Toda resposta traz header `x-request-id` (id curto aleatorio) para
+correlacionar logs do cliente e do gateway. `GET /debug/tasks` (mesma API
+key, desligada por padrao;
 ligar com `MUSE_DEBUG_ROUTES=1`) despeja as stacks das tasks asyncio suspensas
 e o estado de cada entrada do pool — use para diagnosticar handlers travados.
+
+### Contrato de parametros (inventario P08)
+
+O backend expoe exatamente um modelo; knobs de amostragem sao dele, nao do
+gateway. Inventario honesto dos parametros de request:
+
+| Parametro | O que o gateway faz |
+|---|---|
+| `model` | Aceito e normalizado para rotulagem (backend unico) |
+| `messages` / `input` | Mapeado (validado; ausente/invalido → 400 no shape de erro OpenAI) |
+| `stream` | Mapeado (SSE; turnos de revisao/JSON saem bufferizados em UM delta por design) |
+| `tools`, `tool_choice` | Mapeado com validacao: `required` sem tools, nome forcado inexistente e tipos nao suportados recebem 400; turnos do juiz tem tools bloqueadas |
+| `response_format` (`json_object` / JSON Schema) | Mapeado; keywords de schema nao suportadas recebem rejeicao explicita (nunca validacao fingida) |
+| `user` / `metadata.user_id` | Mapeado para identidade de conversa (chave `conv:` estavel) |
+| `metadata` (envelope de tarefa `gateway_task`) | Mapeado para o contrato opt-in de tarefas (sinais `gateway_turn`) |
+| imagem `size` | Aceito e ignorado — o modelo escolhe o tamanho (documentado no endpoint de Images) |
+| imagem `response_format` | Mapeado (`url` via proxy por padrao / `b64_json`) |
+| `temperature`, `top_p`, `max_tokens`, `n`, `seed`, `logprobs`, `frequency_penalty`, `presence_penalty` | Ignorados silenciosamente — o backend nao os expoe; o gateway nunca finge o contrario |
+| `stop` / `stop_sequences` | Nao suportado: o backend nao expoe stop sequences (limitacao registrada, nao recurso do gateway) |
+
+Contrato de erro: toda negacao/falha de validacao responde no shape do SDK
+do proprio protocolo (`/v1/messages` → Anthropic `{"type":"error","error":{...}}`,
+demais → `{"error":{"message","type","code"}}`), traz `x-request-id`, e apos
+os headers de SSE enviados os adaptadores emitem evento terminal em vez de
+tentar trocar o status HTTP.
 
 ## Presenca persistente (node pareado read-only)
 

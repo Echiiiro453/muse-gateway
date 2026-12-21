@@ -2170,3 +2170,89 @@ def test_request_full_end_body_normal_completa():
 
     st, data, complete = asyncio.run(go())
     assert (st, data, complete) == (200, b"abc", True)
+
+
+# ---------------------------------------------------------------------
+# P06 (mapeamento 21/12): espera no pool sob saturacao.
+
+def _satura_recente(pool: ConnPool, n: int) -> None:
+    """Satura n/max_conns slots com bloqueios RECENTES (turnos em
+    andamento) — fail-fast NAO dispara (last_used < SATURATED_WAIT_S)."""
+    pool._free_slots = []
+    for i in range(n):
+        e = PoolEntry(f"conv:c{i}", FakeClient("dummy"), f"node-{i}", i)
+        e.in_flight = 1
+        e.last_used = time.monotonic()
+        pool.entries[e.key] = e
+
+
+def test_espera_acorda_quando_blocker_libera_slot(pool):
+    # "pool cheio + resposta tardia"/"desconexao em espera": waiter
+    # preso no _slot_cond ACORDA quando um bloqueio libera (turno
+    # terminou, desconexao fez _drop) — sem 429 prematuro.
+    async def go():
+        pool.SATURATED_WAIT_S = 5.0
+        _satura_recente(pool, 2)
+        assert len(pool._free_slots) == 0
+
+        async def waiter():
+            async with pool.acquire("conv:nova"):
+                return "ok"
+
+        t = asyncio.create_task(waiter())
+        await asyncio.sleep(0.05)
+        assert not t.done()  # ainda esperando (burst recente, sem fail-fast)
+        # bloqueio libera: mesmo caminho de queda de conexao/erro de sessao
+        await pool._drop(pool.entries["conv:c0"])
+        assert await asyncio.wait_for(t, timeout=5) == "ok"
+        # estado consistente: nova entry assumiu o slot liberado, sem
+        # duplicidade e com a contagem certa
+        assert "conv:nova" in pool.entries
+        assert "conv:c0" not in pool.entries
+        assert pool.entries["conv:nova"].slot == 0  # slot do c0 liberado
+        assert pool._free_slots == []  # c1 e conv:nova ocupam os 2 slots
+        st = pool.stats()
+        assert st["entries"] == 2  # conv:nova + conv:c1
+        # conv:c1 segue em turno (entry manual do teste); conv:nova foi
+        # liberada pelo contextmanager
+        assert pool.entries["conv:c1"].in_flight == 1
+    asyncio.run(go())
+
+
+def test_waiter_cancelado_nao_vaza_slot(pool):
+    # Cancelamento do ESPERADOR (probe com wait_for, shutdown, cliente
+    # foi embora): nenhum slot tomado, nenhum envelope criado, pool
+    # continua utilizavel e consistente apos a liberacao de um bloqueio.
+    async def go():
+        pool.SATURATED_WAIT_S = 5.0
+        _satura_recente(pool, 2)
+        slots_antes = sorted(pool._free_slots)
+        entries_antes = dict(pool.entries)
+
+        async def waiter():
+            async with pool.acquire("conv:nova"):
+                return "ok"
+
+        t = asyncio.create_task(waiter())
+        await asyncio.sleep(0.05)
+        assert not t.done()
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(t, timeout=5)
+        # nada vazou: mesmos slots e entries de antes do cancelamento
+        assert sorted(pool._free_slots) == slots_antes
+        assert set(pool.entries) == set(entries_antes)
+        # pool ainda funciona: libera um bloqueio e adquirie normalmente
+        slot_liberado = pool.entries["conv:c0"].slot
+        await pool._drop(pool.entries["conv:c0"])
+        async with pool.acquire("conv:depois-do-cancel") as e:
+            # slot liberado pelo _drop foi reatribuido a nova entry
+            assert e.slot == slot_liberado
+        assert pool.entries["conv:depois-do-cancel"].in_flight == 0
+        # slot voltou p/ lista livre? NAO no release normal: o slot fica
+        # com a entry (reuso por chave); so _drop/sweeper/devolucao de
+        # falha o recoloca. Sem duplicidade e contagem fechada.
+        assert pool._free_slots == []
+        assert pool.entries["conv:depois-do-cancel"].slot == slot_liberado
+        assert len(pool.entries) == 2  # conv:depois-do-cancel + conv:c1
+    asyncio.run(go())

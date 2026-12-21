@@ -10,8 +10,13 @@ valendo depois dela, com a MESMA politica do store antigo: FIFO de
 
 E so um atalho pra cliente incremental: falha de disco aqui NUNCA pode
 derrubar um turno, entao put/get degradam pra False/None com log em
-vez de levantar. DB corrompido e recriado (o arquivo velho e movido
-pra .corrupt-<ts>, nao apagado: pode ser a unica pista da queda).
+vez de levantar. Recuperacao CONSERVADORA (P01): quarentena
+(.corrupt-<ts>) so para erro com marcador de corrupcao/schema real —
+lock, acesso negado e I/O (OperationalError herda de DatabaseError!)
+NAO provam corrupcao e degradam com o banco saudavel no lugar; o
+fallback destrutivo (unlink na quarentena falha) foi removido: o
+arquivo velho e movido pra .corrupt-<ts>, nunca apagado (pode ser a
+unica pista da queda), e db/-wal/-shm sao movidos como conjunto.
 """
 
 from __future__ import annotations
@@ -65,6 +70,9 @@ class ResponseStore:
         self.ttl_s = ttl_s
         self._lock = threading.RLock()
         self._recreated = False  # quarentena/recriacao: uma vez so
+        # P01: diagnostico do motivo de store morto (conn=None) —
+        # put/get degradam em silencio; a causa fica aqui e no log.
+        self.degraded_reason: str | None = None
         self._conn = self._open()
 
     # ---------- abertura / recuperacao ----------
@@ -96,27 +104,48 @@ class ResponseStore:
         return conn
 
     def _open(self):
-        """Abre o DB; em OSError transitório degrada sem destruir nada.
+        """Abre o DB separando CORRUPCAO de INDISPONIBILIDADE (P01).
 
-        Quarentena (.corrupt-<ts>) SÓ para DatabaseError — erro de
-        sqlite provável de corrupção real (queda no meio do write).
-        OSError (antivírus segurando o arquivo, permissão momentânea,
-        disco sumindo) NÃO prova corrupção e não pode mandar um DB
-        saudável pra quarentena — nesse caso degrada: conn=None faz
-        put/get devolverem False/None e o turno segue normal.
+        - DatabaseError com marcador de corrupcao/schema ("not a
+          database", "malformed", "file is encrypted", schema ausente)
+          = quarentena (.corrupt-<ts>, evidencia preservada) + recria 1x.
+        - Qualquer OUTRO sqlite3.DatabaseError — OperationalError de
+          lock ("database is locked"), acesso negado, disco indisponivel
+          ("disk I/O error", "unable to open database file") — NAO prova
+          corrupcao: OperationalError HERDA de DatabaseError, e o
+          caminho antigo mandava um banco SAUDAVEL pra quarentena por
+          um lock momentaneo. Degrada: conn=None faz put/get
+          devolverem False/None e o turno segue normal.
+        - OSError (antivirus segurando o arquivo, permissao momentanea,
+          rede sumindo) idem: degrada sem quarentena.
         """
         try:
             return self._connect()
         except sqlite3.DatabaseError as e:
-            _log(f"responses_store.db ilegivel ({e!r}); quarentena e recriando")
-            return self._quarantine_and_reconnect()
+            if self._is_schema_error(e):
+                _log(f"responses_store.db corrompido/schema incompativel "
+                     f"({e!r}); quarentena e recriando")
+                return self._quarantine_and_reconnect()
+            self.degraded_reason = repr(e)[:200]
+            _log(f"responses_store.db indisponivel ({e!r}); degradando "
+                 "sem quarentena (lock/acesso/IO nao provam corrupcao; "
+                 "arquivo preservado no lugar)")
+            return None
         except OSError as e:
+            self.degraded_reason = repr(e)[:200]
             _log(f"responses_store.db inacessivel ({e!r}); "
                  "degradando sem quarentena (arquivo preservado)")
             return None
 
     def _quarantine_and_reconnect(self):
-        """Move o DB pra .corrupt-<ts> e recria; falha = degrada.
+        """Move o CONJUNTO db/wal/shm pra .corrupt-<ts> e recria (P01).
+
+        db, -wal e -shm sao um conjunto: mover so o db deixaria um WAL
+        orfao colado no banco recriado. Falha de I/O em QUALQUER parte
+        aborta a quarentena inteira — o fallback destrutivo (unlink do
+        arquivo que nao moveu) foi REMOVIDO: evidencia nunca e apagada,
+        o que ja saiu segue preservado como .corrupt-*, o resto fica no
+        lugar e o store degrada com diagnostico (degraded_reason).
 
         A reconexao pos-quarentena tambem pode falhar (disco cheio,
         permissao): nunca levanta pro construtor/chamador — store
@@ -124,19 +153,27 @@ class ResponseStore:
         """
         self._recreated = True
         stamp = time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
-        for suffix in ("", "-wal", "-shm"):
-            f = Path(str(self.path) + suffix)
+        conjunto = [Path(str(self.path) + sfx) for sfx in ("", "-wal", "-shm")]
+        conjunto = [f for f in conjunto if f.exists()]
+        movidos = []
+        for f in conjunto:
             try:
-                if f.exists():
-                    os.replace(f, Path(str(f) + f".corrupt-{stamp}"))
-            except OSError:
-                try:
-                    f.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                os.replace(f, Path(str(f) + f".corrupt-{stamp}"))
+                movidos.append(f.name)
+            except OSError as e:
+                # P01: nada de unlink — o arquivo corrompido/velho e a
+                # unica pista da queda e fica onde esta.
+                self.degraded_reason = (
+                    f"quarentena abortada movendo {f.name}: {e!r} "
+                    f"(movidos: {movidos or 'nenhum'}; evidencia "
+                    "preservada no lugar)")
+                _log(f"responses_store.db quarentena INCOMPLETA: "
+                     f"{self.degraded_reason}; degradando sem recriar")
+                return None
         try:
             return self._connect()
         except Exception as e:
+            self.degraded_reason = f"recriacao pos-quarentena falhou: {e!r}"
             _log(f"responses_store.db nao recriou ({e!r}); "
                  "degradando (store morto)")
             return None

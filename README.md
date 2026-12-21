@@ -89,6 +89,7 @@ http://127.0.0.1:18081
   POST /v1/messages/count_tokens
   POST /v1/images/generations (OpenAI Images API)
   GET  /v1/models | GET /healthz (includes pool statistics)
+  GET  /readyz                (readiness: 200 only with usable backend)
   GET  /media/<token>         (generated attachment bytes, no API key —
                                the 144-bit token is the capability)
 ```
@@ -324,9 +325,45 @@ flattened by the backend.
 | `MUSE_REVIEW_BUFFER` | `1` | Review mode for the OpenCode `goal` plugin's judge requests (marker `You are now the reviewer`): streaming turns are buffered into ONE delta, the verdict contract (`verdict`/`reason`/`next_step`) is validated before delivery, tool invokes are blocked and explicitly rejected to the backend (`review_forbidden`), and generation budget is capped at 2 per request (GOAL-REVIEW v3). `0`, `false`, `no`, `off` or `disabled` disables the ENTIRE review mode (detection, buffering, invoke blocking and verdict validation) — the gateway returns to pre-GOAL-REVIEW behavior (live deltas, legitimized invokes, no validation). Surrounding whitespace is ignored |
 
 `GET /healthz` (requires the API key) reports VM status, Noise state and pool
-statistics. `GET /debug/tasks` (same API key, disabled by default; enable with
+statistics. It always answers HTTP 200 with `ok=true/false`; the `status`
+field separates what is happening: `ready` (backend answered), `busy`
+(pool saturated by legitimate turns — `ok=false`, but NOT a session
+illness nor "auth invalid") and `unavailable`. `build_sha` appears only
+when a trusted source provides it (`MUSE_BUILD_SHA` env in the service
+environment; never inferred from the repo directory, since the running
+process may be older). **Readiness** for deploys/monitors: `GET /readyz`
+(same API key) answers 200 only with a usable backend and 503 with
+`status` `busy`/`unavailable` — an HTTP 200 alone only proves the
+PROCESS is up. Every response carries an `x-request-id` header (short
+random id) to correlate client/gateway logs. `GET /debug/tasks` (same
+API key, disabled by default; enable with
 `MUSE_DEBUG_ROUTES=1`) dumps suspended asyncio task stacks and per-entry pool
 state — use it to diagnose hung handlers.
+
+### Parameter contract (P08 inventory)
+
+The backend exposes exactly one model; sampling knobs belong to it, not the
+gateway. Honest inventory of request parameters:
+
+| Parameter | What the gateway does |
+|---|---|
+| `model` | Accepted and normalized for labeling (single backend) |
+| `messages` / `input` | Mapped (validated; missing/invalid → 400 in the OpenAI error shape) |
+| `stream` | Mapped (SSE; review/JSON turns buffer into ONE delta by design) |
+| `tools`, `tool_choice` | Mapped with validation: `required` without tools, forced unknown name and unsupported types are rejected with 400; judge turns have tools blocked |
+| `response_format` (`json_object` / JSON Schema) | Mapped; unsupported schema keywords are rejected explicitly (never pretended as full validation) |
+| `user` / `metadata.user_id` | Mapped to conversation identity (stable `conv:` key) |
+| `metadata` (task envelope `gateway_task`) | Mapped for the opt-in task contract (`gateway_turn` signals) |
+| image `size` | Accepted and ignored — the model picks the size (documented at the Images endpoint) |
+| image `response_format` | Mapped (`url` default proxy / `b64_json`) |
+| `temperature`, `top_p`, `max_tokens`, `n`, `seed`, `logprobs`, `frequency_penalty`, `presence_penalty` | Silently ignored — the backend does not expose them; the gateway never pretends otherwise |
+| `stop` / `stop_sequences` | Not supported: the backend does not expose stop sequences (recorded limitation, not a gateway feature) |
+
+Error contract: every denial/validation failure answers in the protocol's
+own SDK shape (`/v1/messages` → Anthropic `{"type":"error","error":{...}}`,
+others → `{"error":{"message","type","code"}}`), carries `x-request-id`,
+and after SSE headers were sent the adapters emit a terminal event instead
+of trying to change the HTTP status.
 
 ## Persistent presence (read-only paired node)
 

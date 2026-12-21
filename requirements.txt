@@ -3,6 +3,8 @@ uvicorn>=0.30,<1.0
 cryptography>=43,<52
 websockets>=13,<18
 requests>=2.31,<3.0
-# GOAL-REVIEW: bateria vendida (tests/goal_review/testar.py) chama o app
-# via httpx.ASGITransport (mesmo transport do TestClient do starlette).
-httpx>=0.27,<1.0
+# P15: httpx era listado aqui mas e dependencia de TESTE (bateria
+# goal_review e contratos isolam o app via ASGITransport — o servidor
+# nunca o importa). Movido para requirements-dev.txt junto com os SDKs
+# openai/anthropic e o pytest. A bateria roda com:
+#   pip install -r requirements.txt -r requirements-dev.txt

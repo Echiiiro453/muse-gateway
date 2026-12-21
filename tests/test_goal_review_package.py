@@ -73,6 +73,19 @@ class TestGoalReviewPackage(unittest.TestCase):
                 [sys.executable, str(GOAL / "testar.py"), str(ROOT)],
                 cwd=td, env=env, capture_output=True, text=True,
                 timeout=1200)
+            if r.returncode != 0:
+                # G11 (relatorios sanitizados no CI): divergencias NAO
+                # morrem com o temp dir — copiadas pra execucoes-falha-ci/
+                # na raiz do repo; o CI (upload-artifact if: failure())
+                # publica. Conteudo e SINTETICO (FakeClient: strings
+                # DONE/CONT/nome de cenario) — sem dado real de conversa.
+                destino = ROOT / "execucoes-falha-ci"
+                try:
+                    destino.mkdir(exist_ok=True)
+                    for f in Path(td).glob("execucoes-*.json"):
+                        (destino / f.name).write_bytes(f.read_bytes())
+                except OSError:
+                    pass  # best-effort: o traceback segue no assert
         self.assertEqual(
             r.returncode, 0,
             "stdout: " + r.stdout[-1500:] + "\nstderr: " + r.stderr[-1500:])

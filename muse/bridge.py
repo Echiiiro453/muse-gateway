@@ -45,6 +45,18 @@ MAX_ATTACHMENTS_PER_MESSAGE = 20
 # teto de contagem): 20 x 10MB decodificados nao podem coexistir.
 MAX_ATTACHMENTS_TOTAL_BYTES = 30 * 1024 * 1024
 
+# P12 (item 8): anexo observado POR FASE — ACEITACAO e aqui
+# (validate_attachment_bytes e a fronteira da whitelist: mime, bytes,
+# magic); INGESTAO (download pelo tunel) e LEITURA (GET /media) ficam
+# em server._MEDIA_STATS (fetches/serves). Nunca levanta.
+_ATTACH_STATS = {"aceitos": 0, "rejeitados": 0, "bytes": 0}
+
+
+def attach_stats() -> dict:
+    """Copias dos contadores de aceitacao p/ /healthz e snapshots —
+    caller que guarda/muta o retorno nao pode corromper o global."""
+    return dict(_ATTACH_STATS)
+
 _EXT_BY_MIME = {
     "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
     "image/gif": ".gif", "image/bmp": ".bmp", "image/heic": ".heic",
@@ -277,9 +289,13 @@ def validate_attachment_bytes(kind: str, mime: str, raw: bytes,
     mime = _norm_mime(mime)
     allowed = IMAGE_MIMES if kind == "image" else FILE_MIMES
     if mime not in allowed or not raw or len(raw) > MAX_ATTACHMENT_BYTES:
+        _ATTACH_STATS["rejeitados"] += 1
         return None
     if not _sniff_ok(mime, raw):
+        _ATTACH_STATS["rejeitados"] += 1
         return None
+    _ATTACH_STATS["aceitos"] += 1
+    _ATTACH_STATS["bytes"] += len(raw)
     fallback = f"{kind}_{idx}{_EXT_BY_MIME.get(mime, '')}"
     return {"type": kind, "mime_type": mime,
             "data_base64": base64.b64encode(raw).decode(),

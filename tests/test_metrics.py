@@ -30,17 +30,27 @@ class FakeReq:
 
 @pytest.fixture(autouse=True)
 def _reset_protocol_stats():
+    # AUTH_REJEITADA tambem: rejeicao de auth de outro teste (janela
+    # monotonic de 15 min) cruzava no alerta do watchdog e mudava qual
+    # marcador era escrito (SESSAO em vez de generico) — isolamento,
+    # nao enfraquecimento de assert.
     before = dict(metrics.PROTOCOL_STATS)
     wd_before = dict(metrics.WATCHDOG)
+    auth_before = dict(metrics.AUTH_REJEITADA)
     metrics.PROTOCOL_STATS.update({"total": 0, "eventos": {},
                                    "desconhecidos": {},
+                                   "novos_no_prefixo": {},
                                    "ultimo_desconhecido": None})
     metrics.WATCHDOG.update({"probes": 0, "falhas_consecutivas": 0,
                              "alertas": 0, "ultimo_ok_ts": None,
-                             "ultimo_erro": None})
+                             "ultimo_erro": None, "marker_atual": None,
+                             "ultimo_probe_busy": False})
+    metrics.AUTH_REJEITADA.update({"ultimo_ts": 0.0,
+                                   "ultimo_status": None})
     yield
     metrics.PROTOCOL_STATS.update(before)
     metrics.WATCHDOG.update(wd_before)
+    metrics.AUTH_REJEITADA.update(auth_before)
 
 
 def test_note_event_conhecidos_e_desconhecidos():
@@ -62,6 +72,27 @@ def test_note_event_lixo_nao_exploda():
     for lixo in (None, 7, "", {}, ["x"], b"delta.x"):
         metrics.note_event(lixo)
     assert metrics.PROTOCOL_STATS["total"] == 0
+
+
+def test_note_event_nome_novo_em_prefixo_conhecido_visivel():
+    # P09 (tripwire complementar): rename DENTRO de familia conhecida
+    # (delta.text_append -> delta.texto_append) nao e "desconhecido"
+    # (nao e prefixo novo) mas o drift TEM que ficar visivel — antes do
+    # complemento ele sumia se nao entrasse no top 8.
+    metrics.note_event("delta.texto_append")
+    metrics.note_event("delta.texto_append")
+    metrics.note_event("delta.text_append")  # nome legado: nao e novo?
+    st = metrics.PROTOCOL_STATS
+    assert st["desconhecidos"] == {}
+    assert st["novos_no_prefixo"]["delta.texto_append"] == 2
+    # o legado tambem aparece (primeiro sighting do processo) — o
+    # contrato e visibilidade, nao whitelist manual
+    assert st["novos_no_prefixo"]["delta.text_append"] == 1
+    resumo = metrics.protocol_summary()
+    assert resumo["novos_no_prefixo"]["delta.texto_append"] == 2
+    # copia: mutar o retorno nao corrompe o estado global
+    resumo["novos_no_prefixo"]["hack"] = 99
+    assert "hack" not in metrics.PROTOCOL_STATS["novos_no_prefixo"]
 
 
 def test_note_event_nao_cresce_sem_teto():
@@ -276,6 +307,172 @@ def test_watchdog_timeout_com_401_observado_vira_marker_sessao(
     assert not sessao.is_file()
 
 
+# ---------- P03: ciclo de alerta de auth ----------
+
+_WD_LIMPO = {"probes": 0, "falhas_consecutivas": 0, "alertas": 0,
+             "ultimo_ok_ts": None, "ultimo_erro": None,
+             "ultimo_probe_busy": False}
+
+
+def test_auth_sinal_categoria_e_limpeza_explicita():
+    """P03: 401/403 guardam categoria; sucesso autenticado limpa o
+    sinal EXPLICITAMENTE — erro posterior na janela nao herda."""
+    monkey_free = metrics.AUTH_REJEITADA  # restaura no fim (dict mutavel)
+    try:
+        metrics.note_auth_rejected(401)
+        assert metrics._auth_recente() is True
+        assert metrics.AUTH_REJEITADA["ultimo_status"] == 401
+        metrics.note_auth_rejected(403)
+        assert metrics.AUTH_REJEITADA["ultimo_status"] == 403
+        # status diferente de 401/403 nao sobrescreve a categoria
+        metrics.note_auth_rejected(500)
+        assert metrics.AUTH_REJEITADA["ultimo_status"] == 403
+        metrics.note_auth_ok()
+        assert metrics._auth_recente() is False
+        assert metrics.AUTH_REJEITADA["ultimo_status"] is None
+    finally:
+        metrics.AUTH_REJEITADA = monkey_free
+        metrics.note_auth_ok()
+
+
+def test_marker_403_tem_instrucao_de_permissao(monkeypatch, tmp_path):
+    """P03: 403 NAO e 'expirado' — marcador de sessao com instrucao de
+    permissao/estado de conta, sem mandar re-exportar cookies cego."""
+    monkeypatch.setenv("MUSE_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(metrics, "AUTH_REJEITADA",
+                        {"ultimo_ts": 0.0, "ultimo_status": None})
+    metrics.note_auth_rejected(403)
+
+    async def probe_403():
+        raise RuntimeError("API /api/session falhou: 403: Forbidden")
+
+    async def roda():
+        tarefa = asyncio.create_task(metrics.watchdog_loop(
+            probe_403, None, None, interval=0.02, max_fails=3))
+        await asyncio.sleep(0.12)
+        tarefa.cancel()
+        try:
+            await tarefa
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(roda())
+    texto = (tmp_path / metrics.MARKER_SESSAO).read_text(encoding="utf-8")
+    assert "403" in texto and "permissao" in texto
+    assert "expirados ou invalidos" not in texto
+
+
+def test_alerta_generico_promove_para_sessao_no_episodio(monkeypatch,
+                                                        tmp_path):
+    """P03: auth aparecendo DEPOIS do alerta generico promove o
+    marcador no MESMO episodio (probe caiu por rede; o 401 so
+    apareceu no client depois) — e o marcador e o estado atual:
+    escrever um tipo remove o outro."""
+    monkeypatch.setenv("MUSE_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(metrics, "AUTH_REJEITADA",
+                        {"ultimo_ts": 0.0, "ultimo_status": None})
+    monkeypatch.setattr(metrics, "WATCHDOG", dict(_WD_LIMPO))
+    falhas = {"n": 0}
+
+    async def probe():
+        falhas["n"] += 1
+        if falhas["n"] <= 3:
+            raise RuntimeError("rede caiu sem auth")  # generico
+        # episodio continua e agora o client viu 401:
+        metrics.note_auth_rejected(401)
+        raise TimeoutError()
+
+    async def roda():
+        tarefa = asyncio.create_task(metrics.watchdog_loop(
+            probe, None, None, interval=0.02, max_fails=3))
+        await asyncio.sleep(0.16)
+        tarefa.cancel()
+        try:
+            await tarefa
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(roda())
+    assert falhas["n"] >= 4
+    # 3a falha: generico; 4a falha: PROMOVIDO pra sessao (401 na janela)
+    assert (tmp_path / metrics.MARKER_SESSAO).is_file()
+    assert not (tmp_path / metrics.MARKER_ALERTA).is_file()
+
+
+def test_probe_ok_por_pool_busy_nao_apaga_marker(monkeypatch, tmp_path):
+    """P03: probe ok POR POOL OCUPADO nao e prova de recovery — o
+    marcador de auth NAO pode ser apagado por saturacao."""
+    monkeypatch.setenv("MUSE_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(metrics, "WATCHDOG", dict(_WD_LIMPO))
+    marcador = tmp_path / metrics.MARKER_SESSAO
+    marcador.write_text("alerta antigo\n", encoding="utf-8")
+
+    async def probe_busy():
+        # replica o _watchdog_probe: PoolBusy -> ok, mas busy=True
+        metrics.WATCHDOG["ultimo_probe_busy"] = True
+        return True
+
+    async def roda():
+        tarefa = asyncio.create_task(metrics.watchdog_loop(
+            probe_busy, None, None, interval=0.02))
+        await asyncio.sleep(0.1)
+        tarefa.cancel()
+        try:
+            await tarefa
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(roda())
+    assert marcador.is_file()  # saturacao nao apaga evidencia
+
+
+def test_probe_ok_real_limpa_marker_pos_restart(monkeypatch, tmp_path):
+    """P03: limpeza em recovery CONFIRMADO inclusive apos restart — o
+    contador em memoria comeca zerado (havia_falha=False no codigo
+    antigo) e um marcador velho da execucao anterior ficava para
+    sempre no disco. Probe ok REAL apaga."""
+    monkeypatch.setenv("MUSE_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(metrics, "WATCHDOG", dict(_WD_LIMPO))
+    marcador = tmp_path / metrics.MARKER_SESSAO
+    marcador.write_text("da execucao anterior\n", encoding="utf-8")
+
+    async def probe_ok_real():
+        # replica o _watchdog_probe no caminho identity 200
+        metrics.WATCHDOG["ultimo_probe_busy"] = False
+        return True
+
+    async def roda():
+        tarefa = asyncio.create_task(metrics.watchdog_loop(
+            probe_ok_real, None, None, interval=0.02))
+        await asyncio.sleep(0.1)
+        tarefa.cancel()
+        try:
+            await tarefa
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(roda())
+    assert not marcador.is_file()
+
+
+def test_keepalive_ok_limpa_sinal_de_auth(monkeypatch):
+    """P03: renew de cookies com 200 = recovery autenticado confirmado
+    fora do _api tambem (server._keepalive_once)."""
+    monkeypatch.setattr(metrics, "AUTH_REJEITADA",
+                        {"ultimo_ts": 0.0, "ultimo_status": None})
+    metrics.note_auth_rejected(401)
+    assert metrics._auth_recente() is True
+
+    class KeepaliveFake:
+        def renew_session_cookies(self):
+            return 200, False
+
+    ok = asyncio.run(server._keepalive_once(KeepaliveFake()))
+    assert ok is True
+    assert metrics._auth_recente() is False
+    assert metrics.AUTH_REJEITADA["ultimo_status"] is None
+
+
 def test_watchdog_probe_devolvendo_falso_conta_como_falha():
     async def probe():
         return False
@@ -438,6 +635,129 @@ def test_healthz_exposta_as_chaves_novas(monkeypatch):
     assert out["ok"] is False
     for k in ("media", "protocol", "watchdog"):
         assert k in out
+
+
+# ---------- P02: readiness, status e identidade do build ----------
+
+def test_healthz_erro_tem_versao_real_e_status(monkeypatch):
+    """P02: o ramo de erro nao usa versao literal '0.5.0' (mentia se a
+    build fosse outra) e o status separa unavailable de busy."""
+    class PoolFake:
+        def stats(self):
+            return {}
+
+        def acquire(self, key):
+            raise RuntimeError("sem rede")
+
+    monkeypatch.setitem(server.state, "pool", PoolFake())
+    out = asyncio.run(server.healthz())
+    assert out["ok"] is False
+    assert out["status"] == "unavailable"
+    assert out["version"] == server.MUSE_GATEWAY_VERSION
+    assert "build_sha" in out
+
+
+def test_healthz_pool_saturado_e_busy_nao_auth(monkeypatch):
+    """P02: PoolBusyError = estado OCUPADO (ok=false, status busy) —
+    nao 'auth invalida' nem prova de backend saudavel."""
+    class PoolBusy:
+        def stats(self):
+            return {"entries": 6}
+
+        def acquire(self, key):
+            raise server.PoolBusyError(
+                "pool ocupado (6/6 conexoes em uso)")
+
+    monkeypatch.setitem(server.state, "pool", PoolBusy())
+    out = asyncio.run(server.healthz())
+    assert out["ok"] is False
+    assert out["status"] == "busy"
+    assert "ocupado" in out["error"]
+
+
+def test_readyz_pronto_so_com_backend_utilizavel(monkeypatch):
+    """P02: /readyz 200 SOMENTE com ok=true + status ready (identity
+    respondeu); busy e unavailable sao 503 com o codigo certo."""
+    class ClienteFake:
+        _vm_id = "vm123456"
+        ws = None
+
+        async def request(self, method, path, timeout=15):
+            return 200, {"vm_id": self._vm_id}
+
+    class Entrada:
+        client = ClienteFake()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class PoolOK:
+        def stats(self):
+            return {}
+
+        def acquire(self, key):
+            return Entrada()
+
+    class PoolBusy:
+        def stats(self):
+            return {}
+
+        def acquire(self, key):
+            raise server.PoolBusyError("pool ocupado (6/6)")
+
+    class PoolDoente:
+        def stats(self):
+            return {}
+
+        def acquire(self, key):
+            raise RuntimeError("sessao rejeitada")
+
+    monkeypatch.setitem(server.state, "pool", PoolOK())
+    ok = asyncio.run(server.readyz())
+    import json as _json
+    if isinstance(ok, dict):
+        corpo = ok  # FastAPI serializa dict puro como 200
+    else:
+        assert ok.status_code == 200
+        corpo = _json.loads(ok.body)
+    assert corpo["ok"] is True and corpo["status"] == "ready"
+
+    monkeypatch.setitem(server.state, "pool", PoolBusy())
+    busy = asyncio.run(server.readyz())
+    assert busy.status_code == 503
+    corpo = _json.loads(busy.body)
+    assert corpo["ok"] is False and corpo["status"] == "busy"
+
+    monkeypatch.setitem(server.state, "pool", PoolDoente())
+    doente = asyncio.run(server.readyz())
+    assert doente.status_code == 503
+    corpo = _json.loads(doente.body)
+    assert corpo["ok"] is False and corpo["status"] == "unavailable"
+
+
+def test_build_sha_so_de_fonte_confiavel(monkeypatch):
+    """P02: MUSE_BUILD_SHA do ambiente do servico e reportada; sem env,
+    None (nao se infere pelo git do diretorio — processo pode ser
+    velho)."""
+    monkeypatch.setattr(server, "_BUILD_SHA", None)
+    monkeypatch.setitem(server.state, "pool", PoolFakeErro())
+    out = asyncio.run(server.healthz())
+    assert out["build_sha"] is None
+
+    monkeypatch.setattr(server, "_BUILD_SHA", "abc1234def5678")
+    out = asyncio.run(server.healthz())
+    assert out["build_sha"] == "abc1234def5678"
+
+
+class PoolFakeErro:
+    def stats(self):
+        return {}
+
+    def acquire(self, key):
+        raise RuntimeError("sem rede")
 
 
 def test_metrics_endpoint_tail_e_agregados(monkeypatch):
@@ -749,3 +1069,104 @@ def test_watchdog_timeout_negativo_nao_falha_todo_probe(monkeypatch):
     asyncio.run(go())
     assert metrics.WATCHDOG["probes"] >= 2
     assert metrics.WATCHDOG["falhas_consecutivas"] == 0
+
+
+# ---------- P09: tempos por fase e sanitizacao de excecao ----------
+
+def test_note_phase_timing_media_e_max():
+    zerado = {"samples": 0, "pool_wait_ms": 0.0, "backend_ms": 0.0,
+              "pool_wait_ms_max": 0.0, "backend_ms_max": 0.0,
+              "pool_wait_ms_ultimo": None, "backend_ms_ultimo": None}
+    saved = dict(metrics.TIMING)
+    try:
+        metrics.TIMING.clear()
+        metrics.TIMING.update(zerado)
+        metrics.note_phase_timing(pool_wait_ms=10.0, backend_ms=100.0)
+        metrics.note_phase_timing(pool_wait_ms=30.0, backend_ms=200.0)
+        s = metrics.timing_summary()
+        assert s["samples"] == 2
+        assert s["pool_wait_ms_media"] == 20.0
+        assert s["backend_ms_media"] == 150.0
+        assert s["pool_wait_ms_max"] == 30.0
+        assert s["backend_ms_max"] == 200.0
+        assert s["pool_wait_ms_ultimo"] == 30.0
+        # media sem amostra = None (nao finge numero)
+        metrics.TIMING.clear()
+        metrics.TIMING.update(zerado)
+        s = metrics.timing_summary()
+        assert s["pool_wait_ms_media"] is None
+        assert s["backend_ms_media"] is None
+    finally:
+        metrics.TIMING.clear()
+        metrics.TIMING.update(saved)
+
+
+def test_sanitize_exc_redige_rodada_longa_e_preserva_curto():
+    segredo = "datr=" + "A" * 60
+    msg = metrics.sanitize_exc(f"falha com {segredo} e vm123456")
+    assert "A" * 60 not in msg
+    assert "[redacted]" in msg
+    assert "vm123456" in msg
+    assert metrics.sanitize_exc("pool ocupado (6/6)") == "pool ocupado (6/6)"
+    assert metrics.sanitize_exc(None) == ""
+
+
+def test_healthz_erro_sanitizado_e_timing_presente(monkeypatch):
+    saved = dict(metrics.TIMING)
+
+    class PoolSegredo:
+        def stats(self):
+            return {}
+
+        def acquire(self, key):
+            raise RuntimeError("vazou " + "B" * 60)
+
+    monkeypatch.setitem(server.state, "pool", PoolSegredo())
+    try:
+        out = asyncio.run(server.healthz())
+        assert ("B" * 60) not in out["error"]
+        assert "[redacted]" in out["error"]
+        assert "timing" in out
+        # P12: contadores de aceitacao de anexo expostos por fase
+        assert out["anexos"]["aceitos"] >= 0
+        assert out["anexos"]["rejeitados"] >= 0
+    finally:
+        metrics.TIMING.clear()
+        metrics.TIMING.update(saved)
+
+
+def test_healthz_identity_nao_200_e_unavailable(monkeypatch):
+    saved = dict(metrics.TIMING)
+
+    class Cliente503:
+        _vm_id = "vm-x"
+        ws = None
+
+        async def request(self, method, path, timeout=15):
+            return 503, {}
+
+    class Entrada:
+        client = Cliente503()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class Pool503:
+        def stats(self):
+            return {}
+
+        def acquire(self, key):
+            return Entrada()
+
+    monkeypatch.setitem(server.state, "pool", Pool503())
+    try:
+        out = asyncio.run(server.healthz())
+        assert out["ok"] is False
+        assert out["status"] == "unavailable"
+        assert out["error"] == "identity HTTP 503"
+    finally:
+        metrics.TIMING.clear()
+        metrics.TIMING.update(saved)

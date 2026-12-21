@@ -8,6 +8,7 @@ aponta os turnos que morreram em voo.
 
 import asyncio
 import json
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -185,6 +186,155 @@ def test_oserror_degrada_sem_quarentena(tmp_path, monkeypatch):
     # arquivo nem chegou a ser criado pelo _connect que falhou antes
     # do open; o segundo _connect (via put/get) nao acontece porque
     # conn=None degrada. Arquivo preservado = nada em quarentena.
+
+
+# ---------- P01: corrupcao x indisponibilidade operacional ----------
+
+def test_operational_lock_degrada_sem_quarentena(tmp_path, monkeypatch):
+    """OperationalError('database is locked') na abertura NAO e
+    corrupcao (OperationalError herda de DatabaseError — o caminho
+    antigo mandava banco SAUDAVEL pra quarentena por lock momentaneo):
+    sem .corrupt-*, store degradado com diagnostico explícito."""
+    path = tmp_path / "responses_store.db"
+
+    def connect_locked(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ResponseStore, "_connect", connect_locked)
+    s = ResponseStore(path)
+    try:
+        assert s._conn is None
+        assert s.put("resp_1", MSGS) is False
+        assert s.get("resp_1") is None
+        assert len(s) == 0
+        assert "locked" in (s.degraded_reason or "")
+    finally:
+        s.close()
+    assert not list(tmp_path.glob("*corrupt-*"))
+
+
+def test_operational_io_degrada_sem_quarentena(tmp_path, monkeypatch):
+    """'disk I/O error' pode ser disco indisponivel (transitorio), nao
+    prova banco corrompido: degrada sem mover nada (P01)."""
+    def connect_ioerr(self):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(ResponseStore, "_connect", connect_ioerr)
+    path = tmp_path / "responses_store.db"
+    s = ResponseStore(path)
+    try:
+        assert s._conn is None
+        assert "disk I/O" in (s.degraded_reason or "")
+    finally:
+        s.close()
+    assert not list(tmp_path.glob("*corrupt-*"))
+
+
+def test_quarentena_falha_nao_apaga_evidencia(tmp_path, monkeypatch):
+    """P01: fallback destrutivo REMOVIDO — se os.replace falha na
+    quarentena, o arquivo continua no lugar (evidencia), nada e
+    apagado, e o store degrada com diagnostico da parte que falhou."""
+    path = tmp_path / "responses_store.db"
+    lixo = b"isto nao e um sqlite" * 50
+    path.write_bytes(lixo)
+
+    def replace_quebrado(src, dst):
+        raise OSError(5, "falha de rename simulada")
+
+    monkeypatch.setattr("muse.response_store.os.replace", replace_quebrado)
+    s = ResponseStore(path)
+    try:
+        assert s._conn is None
+        assert s.put("resp_1", MSGS) is False
+        assert s.get("resp_1") is None
+        assert "quarentena abortada" in (s.degraded_reason or "")
+    finally:
+        s.close()
+    # evidencia intacta byte a byte, sem .corrupt-* parcial
+    assert path.read_bytes() == lixo
+    assert not list(tmp_path.glob("*corrupt-*"))
+
+
+def test_wal_shm_movidos_em_conjunto(tmp_path, monkeypatch):
+    """P01: db, -wal e -shm sao um conjunto — a quarentena move os tres
+    com o mesmo carimbo; recriado nasce sem WAL orfao colado.
+
+    Nota de probe: o sqlite PROPRIo ja remove sidecars orfaos quando
+    toca um db invalido (NOTADB) — por isso o 1o _connect e injetado
+    (raise puro, sem tocar nos arquivos) e o real so roda APOS a
+    quarentena: os tres sidecars chegam juntos na movimentacao."""
+    path = tmp_path / "responses_store.db"
+    path.write_bytes(b"nao-e-sqlite" * 40)
+    (tmp_path / "responses_store.db-wal").write_bytes(b"wal-lixo")
+    (tmp_path / "responses_store.db-shm").write_bytes(b"shm-lixo")
+    real_connect = ResponseStore._connect
+    chamadas = {"n": 0}
+
+    def connect_notadb_1a(self):
+        chamadas["n"] += 1
+        if chamadas["n"] == 1:
+            raise sqlite3.DatabaseError("file is not a database")
+        return real_connect(self)
+
+    monkeypatch.setattr(ResponseStore, "_connect", connect_notadb_1a)
+    s = ResponseStore(path)
+    try:
+        assert s.put("resp_1", MSGS) is True
+        assert s.get("resp_1") == MSGS
+    finally:
+        s.close()
+    preservados = [p.name for p in tmp_path.iterdir()
+                   if ".corrupt-" in p.name]
+    assert len(preservados) == 3, preservados
+    # o db recriado e VALIDO no mesmo caminho (put/get acima provou);
+    # nenhum sidecar do conjunto ANTIGO sobrou fora de .corrupt-*
+    assert not any(p.name.endswith(("-wal", "-shm"))
+                   for p in tmp_path.iterdir()
+                   if ".corrupt-" not in p.name)
+
+
+def test_recriacao_falha_degrada_com_diagnostico(tmp_path, monkeypatch):
+    """Quarentena OK, recriacao falha (disco cheio): evidencia fica em
+    .corrupt-*, store morto com motivo — put/get False/None."""
+    path = tmp_path / "responses_store.db"
+    path.write_bytes(b"nao-e-sqlite" * 40)
+    real_connect = ResponseStore._connect
+    chamadas = {"n": 0}
+
+    def connect_falha_apos_quarentena(self):
+        chamadas["n"] += 1
+        if chamadas["n"] >= 2:
+            raise OSError(28, "disco cheio simulado")
+        return real_connect(self)
+
+    monkeypatch.setattr(ResponseStore, "_connect",
+                        connect_falha_apos_quarentena)
+    s = ResponseStore(path)
+    try:
+        assert s._conn is None
+        assert "disco cheio" in (s.degraded_reason or "")
+        assert s.put("resp_1", MSGS) is False
+    finally:
+        s.close()
+    assert any(".corrupt-" in p.name for p in tmp_path.iterdir())
+
+
+def test_schema_incompativel_quarentena_uma_vez(tmp_path):
+    """Schema pre-existente que nao casa (INSERT falha 'no column') =
+    corrupcao/schema: quarentena preserva o banco velho e recria UMA
+    vez — put volta a funcionar na mesma instancia."""
+    path = tmp_path / "responses_store.db"
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE TABLE responses (seq INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    s = ResponseStore(path)
+    try:
+        assert s.put("resp_1", MSGS) is True
+        assert s.get("resp_1") == MSGS
+    finally:
+        s.close()
+    assert any(".corrupt-" in p.name for p in tmp_path.iterdir())
 
 
 def test_default_path_respeita_env(monkeypatch, tmp_path):

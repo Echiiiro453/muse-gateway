@@ -248,3 +248,108 @@ def test_task_signal_survives_stream_consumer_task_switch(gateway_env):
         return result
 
     assert asyncio.run(go())["text"] == FINAL
+
+
+# ---------- P05 (lacunas do mapeamento 21/12): identidade trocada,
+# revisao paralela e deadline enquanto espera o lock do escopo ----------
+
+def _scope_of(identity: str) -> str:
+    import hashlib
+    return hashlib.sha256(
+        ("gateway-task:" + identity).encode()).hexdigest()
+
+
+def test_identidade_trocada_nao_bypassa_hold_nao_vaza_estado(gateway_env):
+    # Mesmo id de tarefa sob OUTRA identidade = escopo novo: begin
+    # proprio (orcamento/recibos zerados). Nao herda o hold de A e
+    # NAO limpa o hold de A — o executor original continua travado
+    # ate receita explicita.
+    held, _ = asyncio.run(_run_round(body(task(writing_uncertain=True))))
+    assert held["incomplete"]["reason"] == "verification_required"
+    assert held["incomplete"]["side_effect_unknown"] is True
+
+    ledger = server._task_ledger()
+    scope_a = _scope_of("executor-task-1")
+    assert ledger.has_active(scope_a)
+
+    # executor B com o MESMO task id: escopo isolado, rodada completa
+    gateway_env.chat_script.append(_text_events(FINAL))
+    other, _ = asyncio.run(_run_round(_tool_body(
+        "Work on the disposable file.", user="executor-outro",
+        gateway_task=task(pending_step=""))))
+    assert not other.get("incomplete"), other.get("incomplete")
+    assert len(gateway_env.recorded_chats) == 1
+    scope_b = _scope_of("executor-outro")
+    assert not ledger.has_active(scope_b)  # B fechou a propria tarefa
+    assert ledger.has_active(scope_a)  # hold de A intacto
+
+    # A volta a pedir a MESMA tarefa: hold persiste, nenhuma geracao
+    gateway_env.chat_script.append(_text_events(FINAL))
+    again, _ = asyncio.run(_run_round(body()))
+    assert again["incomplete"]["reason"] == "verification_required"
+    assert len(gateway_env.recorded_chats) == 1  # so B chamou o modelo
+
+
+def test_judge_paralelo_sem_envelope_nao_corrompe_tarefa_ativa(gateway_env):
+    # Revisao paralela: o juiz do goal-review chega no MESMO escopo
+    # (mesma identidade) SEM envelope enquanto a tarefa tem invoke
+    # pendente. O guard para o pedido ANTES de qualquer geracao — o
+    # veredito do juiz nao pode passar por cima do estado do executor.
+    gateway_env.chat_script.append(_invoke_events("write-1"))
+    first, _ = asyncio.run(_run_round(body()))
+    assert [c["id"] for c in first["calls"]] == ["write-1"]
+
+    judge = _tool_body("You are now the reviewer. Report the verdict.",
+                       user="executor-task-1")
+    judge_result, _ = asyncio.run(_run_round(judge))
+    assert len(gateway_env.recorded_chats) == 1  # juiz NAO gerou modelo
+    assert judge_result["incomplete"]["reason"] == "task_state_required"
+    assert judge_result["incomplete"]["task_id"] is None
+
+    # estado intacto: a continuacao legitima com recibo completa
+    cont = _continuation_body("Continue the task.")
+    cont["user"] = "executor-task-1"
+    for message in cont["messages"]:
+        for call in message.get("tool_calls") or []:
+            call["id"] = "write-1"
+        if message.get("role") == "tool":
+            message["tool_call_id"] = "write-1"
+    cont["gateway_task"] = task(
+        pending_step="", last_verified_step="edit-1", verification="executed")
+    gateway_env.continue_script.append(_text_events(FINAL))
+    final, _ = asyncio.run(_run_round(cont))
+    assert final["text"] == FINAL
+    assert not final.get("incomplete")
+
+
+def test_deadline_enquanto_espera_lock_para_sem_gerar(gateway_env):
+    # Outro request do MESMO escopo segura o lock; o deadline do relatorio
+    # limita a ESPERA na fila (nao a tarefa em si). Estourou: halt alto,
+    # zero geracoes, lock do escopo removido e escopo reutilizavel.
+    ident = "executor-task-1"
+    scope = _scope_of(ident)
+
+    async def hold():
+        locks = server.state.setdefault("task_scope_locks", {})
+        rec = locks.setdefault(scope, [asyncio.Lock(), 0])
+        await rec[0].acquire()
+        return rec
+
+    rec = asyncio.run(hold())
+    try:
+        gateway_env.chat_script.append(_text_events(FINAL))
+        result, _ = asyncio.run(_run_round(body(task(deadline_seconds=1))))
+        assert len(gateway_env.recorded_chats) == 0
+        assert result["incomplete"]["reason"] == "task_lock_timeout"
+        assert result["incomplete"]["task_id"] == "task-1"
+        assert result["incomplete"]["action"] == "incomplete"
+        assert scope not in server.state.get("task_scope_locks", {})
+    finally:
+        if rec[0].locked():
+            rec[0].release()
+
+    # escopo voltou a ser utilizavel: lock novo, tarefa roda ate o fim
+    gateway_env.chat_script.append(_text_events(FINAL))
+    ok, _ = asyncio.run(_run_round(body(task(pending_step=""))))
+    assert ok["text"] == FINAL
+    assert not ok.get("incomplete")

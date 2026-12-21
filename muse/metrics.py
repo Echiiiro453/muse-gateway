@@ -30,6 +30,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import time
 from collections import deque
 from pathlib import Path
@@ -41,12 +42,16 @@ from pathlib import Path
 # NOTA (muse M3 r-obs): RENAME dentro de prefixo conhecido
 # (delta.text_append -> delta.texto_append) NAO entra em desconhecidos —
 # o tripwire cobre prefixo NOVO e eventos de somimento via top_eventos.
+# P09 (complemento do tripwire): nome novo DENTRO de prefixo conhecido
+# agora tambem e visivel, em "novos_no_prefixo" (drift de familia sem
+# virar desconhecido; mesmo teto anti-crescimento de _conta).
 KNOWN_PREFIXES = ("delta.", "task.", "client.", "media.", "presence.",
                   "command.", "session.")
 _MAX_EVENT_NAMES = 64  # teto anti-crecimento (payload adversario)
 _MAX_EVENT_NAME_LEN = 64
 
 PROTOCOL_STATS = {"total": 0, "eventos": {}, "desconhecidos": {},
+                  "novos_no_prefixo": {},
                   "ultimo_desconhecido": None}
 
 
@@ -75,6 +80,10 @@ def note_event(name) -> None:
     st["total"] += 1
     _conta(st["eventos"], name)
     if name.startswith(KNOWN_PREFIXES):
+        # P09: familia conhecida, nome possivelmente novo (rename do
+        # backend). Nao e "desconhecido" (nao e familia nova), mas o
+        # primeiro sighting precisa ficar visivel pra deteccao de drift.
+        _conta(st["novos_no_prefixo"], name)
         return
     _conta(st["desconhecidos"], name)
     st["ultimo_desconhecido"] = {"event": name[:_MAX_EVENT_NAME_LEN],
@@ -90,6 +99,7 @@ def protocol_summary() -> dict:
     top = sorted(ev.items(), key=lambda kv: -kv[1])[:8]
     return {"total": PROTOCOL_STATS["total"],
             "desconhecidos": desc,
+            "novos_no_prefixo": dict(PROTOCOL_STATS["novos_no_prefixo"]),
             "ultimo_desconhecido": dict(PROTOCOL_STATS["ultimo_desconhecido"])
             if PROTOCOL_STATS["ultimo_desconhecido"] else None,
             "top_eventos": top}
@@ -197,12 +207,21 @@ class MetricsHistory:
 MARKER_ALERTA = "WATCHDOG-ALERTA.txt"
 MARKER_SESSAO = "SESSAO-EXPIRADA.txt"
 _MARKERS = (MARKER_ALERTA, MARKER_SESSAO)
-_INSTR_SESSAO = (
+_INSTR_SESSAO_401 = (
     "A sessao Muse foi rejeitada com 401 (cookies expirados ou invalidos).\n"
     "Re-exporte os cookies da conta Muse (formato Netscape) sobre o\n"
     "arquivo de cookies do gateway e reinicie o gateway (tarefa\n"
     "agendada ou iniciar_gateway.bat). Este arquivo some sozinho quando\n"
     "a sessao volta a responder.\n")
+# P03: 403 nao e "expirado" — pode ser permissao ou estado da conta
+# (ban/limite); instrucao propria em vez de mandar re-exportar cego.
+_INSTR_SESSAO_403 = (
+    "A sessao Muse foi rejeitada com 403 (permissao ou estado da conta —\n"
+    "nao necessariamente cookies expirados). Verifique o estado da conta\n"
+    "no navegador (ban, limites de uso) antes de re-exportar cookies;\n"
+    "se os cookies realmente expirarem, re-exporte sobre o arquivo do\n"
+    "gateway e reinicie. Este arquivo some sozinho quando a sessao volta\n"
+    "a responder.\n")
 
 # Sinal observado FORA do probe: 401/403 em qualquer chamada de API
 # (keepalive, presence, prewarm, turno). O probe pode ver TimeoutError
@@ -210,14 +229,39 @@ _INSTR_SESSAO = (
 # achado em campo 21/12: sessao morta gerou WATCHDOG-ALERTA.txt
 # generico em vez de SESSAO-EXPIRADA.txt. O marcador de sessao cruza
 # este sinal mesmo assim (janela: rejeicao recente basta).
-AUTH_REJEITADA = {"ultimo_ts": 0.0}
+# P03: categoria explícita (401 expirou x 403 permissao/estado de
+# conta — instrucao de marcador diferente) e janela em time.monotonic
+# (duracao entre observacoes; wall clock salta com NTP e uma janela de
+# 900s mediria errado).
+AUTH_REJEITADA = {"ultimo_ts": 0.0, "ultimo_status": None}
 AUTH_REJEITADA_JANELA_S = 900.0
 
 
-def note_auth_rejected(now=None):
-    """Registra 401/403 observado fora do watchdog (client._api)."""
-    AUTH_REJEITADA["ultimo_ts"] = (time.time() if now is None
+def note_auth_rejected(status=None, now=None):
+    """Registra 401/403 observado fora do watchdog (client._api).
+
+    `status` guarda a categoria (401 x 403) pra instrucao do marcador;
+    `now` segue aceito pra testes — agora em relogio MONOTONICO por
+    padrao (janela de duracao)."""
+    AUTH_REJEITADA["ultimo_ts"] = (time.monotonic() if now is None
                                    else float(now))
+    if status in (401, 403):
+        AUTH_REJEITADA["ultimo_status"] = status
+
+
+def note_auth_ok():
+    """Sucesso autenticado observado (2xx em API protegida, renew de
+    cookies OK): limpa o sinal de rejeicao EXPLICITAMENTE (P03) — um
+    erro posterior dentro da janela nao herda classificacao antiga
+    sem evidencia propria."""
+    AUTH_REJEITADA["ultimo_ts"] = 0.0
+    AUTH_REJEITADA["ultimo_status"] = None
+
+
+def _auth_recente() -> bool:
+    """Rejeicao de auth observada dentro da janela (relogio monotonic)."""
+    return (time.monotonic() - AUTH_REJEITADA["ultimo_ts"]) \
+        < AUTH_REJEITADA_JANELA_S
 
 
 def _marker_dir() -> Path:
@@ -231,10 +275,25 @@ def _escrever_marker(nome: str, err: str) -> None:
     try:
         d = _marker_dir()
         d.mkdir(parents=True, exist_ok=True)
+        instr = ""
+        if nome == MARKER_SESSAO:
+            # P03: 401 e 403 tem instrucoes diferentes (expirou x
+            # permissao/estado de conta)
+            instr = (_INSTR_SESSAO_403
+                     if AUTH_REJEITADA.get("ultimo_status") == 403
+                     else _INSTR_SESSAO_401)
         (d / nome).write_text(
             f"{time.strftime('%Y-%m-%d %H:%M:%S')} — probe falhou: {err}\n"
-            + (_INSTR_SESSAO if nome == MARKER_SESSAO else ""),
+            + instr,
             encoding="utf-8")
+        # P03: o marcador e o estado ATUAL — escrever um tipo remove o
+        # outro (dois marcadores contraditorios em disco confundem o
+        # operador sobre qual alerta esta valendo).
+        outro = MARKER_ALERTA if nome == MARKER_SESSAO else MARKER_SESSAO
+        try:
+            (d / outro).unlink()
+        except OSError:
+            pass
     except OSError:
         pass  # best-effort: sem I/O de marker, o fluxo segue
 
@@ -248,8 +307,58 @@ def _limpar_markers() -> None:
 
 
 # Contadores expostos no /healthz ("watchdog") e nos snapshots.
+# P03: ultimo_probe_busy distingue probe ok REAL (identity respondeu —
+# prova de recovery, apaga marcador) de probe ok POR POOL OCUPADO
+# (turnos legitimos em curso — NAO apaga evidencia de auth).
 WATCHDOG = {"probes": 0, "falhas_consecutivas": 0, "alertas": 0,
-            "ultimo_ok_ts": None, "ultimo_erro": None}
+            "ultimo_ok_ts": None, "ultimo_erro": None,
+            "ultimo_probe_busy": False}
+
+
+# P09 (observabilidade): separacao de tempos por fase — espera de POOL
+# vs resposta do BACKEND. O /healthz amostro a cada probe (deploy,
+# watchdog interno, monitor) e a rodada nova de geracao amostra a
+# espera de pool. So numeros (ms): nenhum conteudo de conversa.
+TIMING = {"samples": 0, "pool_wait_ms": 0.0, "backend_ms": 0.0,
+          "pool_wait_ms_max": 0.0, "backend_ms_max": 0.0,
+          "pool_wait_ms_ultimo": None, "backend_ms_ultimo": None}
+
+
+def note_phase_timing(pool_wait_ms: float | None = None,
+                      backend_ms: float | None = None) -> None:
+    """Amostra tempos de fase em ms. pool_wait_ms presente abre amostra
+    nova; backend_ms pode ser amostrado junto ou depois (probe)."""
+    if pool_wait_ms is not None:
+        TIMING["samples"] += 1
+        TIMING["pool_wait_ms"] += pool_wait_ms
+        TIMING["pool_wait_ms_max"] = max(TIMING["pool_wait_ms_max"],
+                                         pool_wait_ms)
+        TIMING["pool_wait_ms_ultimo"] = round(pool_wait_ms, 1)
+    if backend_ms is not None:
+        TIMING["backend_ms"] += backend_ms
+        TIMING["backend_ms_max"] = max(TIMING["backend_ms_max"], backend_ms)
+        TIMING["backend_ms_ultimo"] = round(backend_ms, 1)
+
+
+def timing_summary() -> dict:
+    """Medias/maximos por amostra (copia, sem exposer o dict mutavel)."""
+    n = TIMING["samples"]
+    return {**TIMING,
+            "pool_wait_ms_media":
+                round(TIMING["pool_wait_ms"] / n, 1) if n else None,
+            "backend_ms_media":
+                round(TIMING["backend_ms"] / n, 1) if n else None}
+
+
+# P09 (sanitizacao): mensagens de excecao NAO podem levar segredo pra
+# superficie compartilhavel (/healthz, /readyz, logs de script). Rodadas
+# longas de token (valores de cookie, credenciais) sao redigidas; texto
+# curto legitimo de diagnostico (vm_id, portas, contagens) passa.
+_TOKEN_RUN_RE = re.compile(r"[A-Za-z0-9_+\-/=]{40,}")
+
+
+def sanitize_exc(msg) -> str:
+    return _TOKEN_RUN_RE.sub("[redacted]", str(msg or ""))
 
 
 async def _probe_once(probe, timeout: float | None = None) -> tuple[
@@ -334,27 +443,43 @@ async def watchdog_loop(probe, history: MetricsHistory | None,
                "probe_ms": dur_ms, "erro": err}
         if ok:
             havia_falha = wd["falhas_consecutivas"] > 0
+            busy = bool(wd.get("ultimo_probe_busy"))
             wd["falhas_consecutivas"] = 0
             wd["ultimo_ok_ts"] = time.time()
             wd["ultimo_erro"] = None
-            if havia_falha:
+            wd["ultimo_probe_busy"] = False
+            # P03: limpeza em recovery CONFIRMADO, inclusive pos-restart
+            # (o contador em memoria comeca zerado e a condicao antiga
+            # `havia_falha` deixava marcador velho da execucao anterior
+            # para sempre no disco). Probe ok REAL = identity respondeu
+            # = recovery provado. Probe ok POR POOL OCUPADO nao e prova
+            # de recovery — nao apaga evidencia de auth (janela segue).
+            if not busy:
                 _limpar_markers()
         else:
             wd["falhas_consecutivas"] += 1
             wd["ultimo_erro"] = err
+            erro_txt = str(err) or ""
+            auth_recente = _auth_recente()
             if wd["falhas_consecutivas"] == max_fails:
                 wd["alertas"] += 1
                 print(f"[{_now()}] [watchdog] *** ALERTA *** probe falhou "
                       f"{max_fails}x consecutivas: {err}", flush=True)
-                erro_txt = str(err)
-                auth_recente = (time.time()
-                                - AUTH_REJEITADA["ultimo_ts"]) \
-                    < AUTH_REJEITADA_JANELA_S
-                _escrever_marker(
-                    MARKER_SESSAO if ("401" in erro_txt or auth_recente)
-                    else MARKER_ALERTA, erro_txt)
+                sessao = ("401" in erro_txt or "403" in erro_txt
+                          or auth_recente)
+                wd["marker_atual"] = MARKER_SESSAO if sessao \
+                    else MARKER_ALERTA
+                _escrever_marker(wd["marker_atual"], erro_txt)
                 rec["ev"] = "watchdog_alerta"
                 rec["falhas_consecutivas"] = wd["falhas_consecutivas"]
+            elif wd["falhas_consecutivas"] > max_fails and auth_recente:
+                # P03: auth aparecendo DEPOIS do alerta generico (ex.:
+                # probe caiu por rede, o 401 so apareceu no log do
+                # client depois) PROMOVE o marcador no mesmo episodio —
+                # anti-spam: so reescreve se o atual nao e o de sessao.
+                if wd.get("marker_atual") != MARKER_SESSAO:
+                    wd["marker_atual"] = MARKER_SESSAO
+                    _escrever_marker(MARKER_SESSAO, erro_txt)
         if snapshot_fn is not None:
             try:
                 rec["stats"] = snapshot_fn()

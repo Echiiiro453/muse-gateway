@@ -313,6 +313,28 @@ def test_ooxml_valido_e_ativo_rejeitado():
                                      b"%PDF-1.4", 1, "a.pdf") is None
 
 
+def test_p12_contadores_aceitacao_por_fase():
+    # P12 (item 8): ACEITACAO contada na fronteira da whitelist de
+    # anexos (mime/bytes/magic); INGESTAO e LEITURA seguem separadas em
+    # server._MEDIA_STATS (fetches/serves) — fases distintas, sem
+    # converter falha de download em rejeicao nem o contrario.
+    from muse import bridge
+    docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    antes = bridge.attach_stats()
+    ok = bridge.validate_attachment_bytes("file", docx, _docx(), 1, "a.docx")
+    assert ok is not None
+    rejeito = bridge.validate_attachment_bytes(
+        "file", "application/pdf", b"isto nao e um pdf", 2, "a.pdf")
+    assert rejeito is None
+    depois = bridge.attach_stats()
+    assert depois["aceitos"] == antes["aceitos"] + 1
+    assert depois["rejeitados"] == antes["rejeitados"] + 1
+    assert depois["bytes"] == antes["bytes"] + len(_docx())
+    # copia: mutar o retorno nao corrompe o estado global
+    depois["aceitos"] = -1
+    assert bridge.attach_stats()["aceitos"] >= 0
+
+
 class _FakeSock:
     def __init__(self, data):
         self.data = data; self.sent = b""

@@ -1363,3 +1363,273 @@ Validacao desta rodada (executada): bateria vendida 95 verificacoes /
 temporario fora do repo — execucoes.json gravado fora da raiz); suite
 pytest 1169 passed / 3 skipped (inclui 3 unitarios de heartbeat e os
 de contrato/rejeicao); py_compile server.py/muse/client.py OK.
+
+## PLANO-GERAL-PROXY rodada P01-P03/P08/P13 (21/12, commit desta secao)
+
+Escopo: docs/PLANO-GERAL-PROXY.md (inventario do proxy inteiro) na
+ordem recomendada. Base: 6a919a6 (G01-G12 ja fechados na secao acima).
+Pendencias operacionais continuam separadas de codigo.
+
+P01 — recuperacao SQLite conservadora (muse/response_store.py):
+- _open agora separa CORRUPCAO de INDISPONIBILIDADE: quarentena
+  (.corrupt-<ts> + recria 1x) so para DatabaseError com marcador de
+  corrupcao/schema ("not a database", "malformed", "file is
+  encrypted", schema ausente). OperationalError herda de
+  DatabaseError — o caminho antigo mandava banco SAUDAVEL pra
+  quarentena por lock momentaneo; agora lock/acesso/IO degradam com
+  diagnostico (novo atributo degraded_reason) e o arquivo fica no
+  lugar.
+- Fallback destrutivo REMOVIDO: falha de os.replace na quarentena nao
+  faz unlink; evidencia fica onde esta, quarentena aborta, store
+  degrada com motivo.
+- db/-wal/-shm movidos como CONJUNTO (mesmo carimbo; falha em
+  qualquer parte aborta tudo — sem WAL orfao colado no recriado).
+  Nota de probe: o sqlite proprio remove sidecars orfaos ao tocar um
+  db NOTADB; o teste de conjunto injeta o DatabaseError antes.
+- TTL/capacidade intocados. Testes: 6 novos em
+  tests/test_response_store.py (lock, disk I/O, replace falhando,
+  conjunto, recriacao falha, schema incompativel) — 33/33.
+
+P02 — liveness x readiness x identidade (server.py):
+- /healthz preserva o contrato HTTP 200 + ok=true/false e ganha
+  status: ready | busy | unavailable. PoolBusyError agora cai no
+  ramo PROPRIO (antes: except generico parecia doenca/auth).
+- Novo GET /readyz (mesma API key): 200 so com backend utilizavel
+  (identity 200); 503 com status busy/unavailable. Deploy/monitor
+  externo deve exigir ESTE endpoint ou ok=true no corpo — HTTP 200
+  sozinho prova so o processo.
+- Versao literal "0.5.0" do ramo de erro substituida por
+  MUSE_GATEWAY_VERSION; build_sha reportado so com fonte confiavel
+  (MUSE_BUILD_SHA no ambiente do SERVICO — nunca inferido pelo git
+  do diretorio, processo pode estar velho).
+- Procedimento autorizado de deploy (deploy75.ps1, fora do repo)
+  atualizado: exige /readyz 200 ou healthz 200 COM ok=true no corpo.
+  Testes: 4 novos em tests/test_metrics.py (versao/status no erro,
+  busy nao e auth, readyz 200/503x2, build_sha).
+
+P03 — ciclo de alerta de auth (muse/metrics.py, muse/client.py,
+server.py):
+- Sinal de auth ganha categoria (401 expirou x 403 permissao/estado
+  de conta) e janela em time.monotonic (wall clock salta com NTP).
+- note_auth_ok: 2xx autenticado em _api e renew de cookies 200 limpa
+  o sinal EXPLICITAMENTE — erro posterior na janela nao herda
+  classificacao antiga.
+- Marcador: escrever um tipo remove o outro (estado atual unico);
+  instrucao 403 propria (nao manda re-exportar cookies cego); auth
+  aparecendo DEPOIS do alerta generico PROMOVE o marcador no mesmo
+  episodio (anti-spam: uma vez por rajada).
+- Limpeza: probe ok REAL apaga marcador velho mesmo pos-restart (o
+  contador em memoria comeca zerado e a condicao havia_falha deixava
+  lixo da execucao anterior para sempre); probe ok POR POOL OCUPADO
+  NAO apaga evidencia (WATCHDOG.ultimo_probe_busy distingue).
+  Testes: 6 novos em tests/test_metrics.py — 48/48 no arquivo.
+
+P08 (parcela) — contratos de erro e correlacao:
+- /v1/messages negado pelo guard responde no shape do SDK Anthropic
+  ({"type":"error","error":{"type","message"}} com mapping 401
+  authentication_error, 403 permission_error, 413 invalid_request,
+  429 rate_limit, 503 api_error); envelope generico preservado nas
+  outras rotas (OpenAI/legados).
+- x-request-id curto (16 hex, sem conteudo) em TODA resposta (header
+  ecoado pelo guard) para correlacao cliente/gateway.
+- Testes: 3 novos em tests/test_auth_guard.py (shape anthropic,
+  envelope preservado, request id em sucesso e negacao).
+- Restante do P08 fechado na rodada seguinte (ver secao
+  "PLANO-GERAL-PROXY rodada 2"): inventario de parametros nos READMEs,
+  handlers de erro por protocolo, SDKs reais contra 401/404/400/429.
+
+P13 (parcela) — scripts:
+- watchdog.py (externo): 4 testes de exit code com HTTP real em
+  loopback (tests/test_scripts_exit.py, estado/porta proprios):
+  200+ok=false = exit 1; ok=true = exit 0 e estado zerado; porta
+  morta x3 = alerta unico em watchdog.jsonl + anti-spam; recuperacao
+  zera alerta. O script ja exigia ok=true (nao aceita 200 cru).
+- Comentario "sem DNS" do e2e_smoke corrigido (aceita localhost por
+  design; host externo rejeitado).
+- Demais scripts fechados na rodada seguinte (ver
+  "PLANO-GERAL-PROXY rodada 2"); porta ocupada, ANSI e fechamento de
+  janela continuam a exigir Windows real (operacional).
+
+G11 (complemento): Node ausente sem skip = FALHA alta orientando o
+skip explicito; com ALLOW_GOAL_BATTERY_SKIP=1 = skip (rc 0) —
+exercitado em subprocesso com PATH limpo. Relatorio de divergencias
+da bateria (sintetico — strings DONE/CONT do FakeClient, sem conversa
+real) agora sobrevive a falha: copiado pra execucoes-falha-ci/ + CI
+upload-artifact if:failure() + .gitignore (execucoes-*.json tambem).
+
+Correcao de isolamento pre-existente (nao e enfraquecimento de
+assert): test_force_call_nao_injeta_instrucao_json e
+test_responses_required_sem_chamada_marca_unsatisfied
+(tests/test_sdk_contract.py) incrementavam _RESCUE global sem
+restaurar e quebravam test_qos por ordem de CLI (q<s em suite cheia
+escondia); snapshot/restore aplicado — mesma tecnica do F13b.
+
+Documentacao (P15 parcela): SECURITY.md atualizado (parcial com
+emissao ja sinaliza stream_truncated — VISTORIA-01 onda 2;
+exactly-once continua sem garantia); performance-notes.md ganha
+secao sobre buffering de revisao/JSON (TTFT do juiz = geracao total
+por design); READMEs EN/PT com /readyz, status, build_sha e
+x-request-id; PLANO-GERAL-PROXY.md com tabela de estados
+reconciliada e bloco "Executado em 21/12".
+
+Validacao desta rodada (executada): suite pytest 1192 passed / 3
+skipped; bateria vendida 95 verificacoes / 0 divergencias apos as
+edicoes (temporario fora do repo, raiz limpa); py_compile OK em
+server.py, muse/client.py, muse/metrics.py, muse/response_store.py,
+scripts/e2e_smoke.py, scripts/watchdog.py; subprocessos de G11
+(Node ausente x2) executados.
+
+Pendencia OPERACIONAL continua (nao executada aqui): 12.3 ciclo no
+OpenCode instalado; 12.4 carga 30/60/150 min; P05 consumidor real;
+P06/P07 capacidade; P10 ensaio de restauracao do ZIP (contem
+credenciais — permanece privado); P14 medicoes; CI do SHA (push
+proibido nesta tarefa).
+
+## PLANO-GERAL-PROXY rodada 2 (21/12, sobre 6a919a6, sem push)
+
+Segunda onda sobre o mesmo plano: fecha as parcelas deterministicas
+restantes de P04/P05/P06/P07/P08/P09/P10/P12/P13/P15. Subagente de
+mapeamento P06/P07 falhou 3x (sessoes registradas); mapeamento feito
+com greps direcionados e lacunas confirmadas por leitura de codigo.
+
+P04 — transporte por fase (fechado deterministico):
+- Marcador delta.stream_truncated na CONTINUACAO sem retomada
+  (continue_turn, outcome="reconnect" fora de grace/tail): mesma
+  semantica do chat() pos-texto; invoke_results nunca reenviados.
+- BUG achado por teste: _send inicial com ConnectionClosed setava
+  reconnect mas nao outcome="reconnect" — o finally por tentativa
+  classificava como aborto do consumidor e agendava _cancel_chat,
+  podendo matar o turno reenviado (classe "retry E"). Corrigido.
+- tests/test_p04_transport.py (novo, 5 testes): reenvio 1x sem
+  cancel antes do 1o evento; queda sem retomada emite truncado; queda
+  apos texto entrega parcial + truncado; reset na grace fecha normal;
+  queda no envio de resultado engolida com log (1 tentativa).
+
+P05 — executor x ledger (fechado deterministico):
+- Identidade trocada = escopo novo isolado (nao herda hold nem estado
+  do escopo original); juiz de goal-review no mesmo escopo sem envelope
+  com tarefa ativa para em task_state_required ANTES de gerar; espera
+  no lock do escopo limitada por report.deadline_seconds →
+  TaskStop("task_lock_timeout") com action="incomplete", zero geracoes
+  e escopo reutilizavel.
+- 3 testes novos em tests/test_task_guard_flow.py (63 passed no
+  arquivo + test_task_state).
+
+P06 — pool/concorrencia (fechado deterministico):
+- Espera sob saturacao: waiter preso no _slot_cond ACORDA quando um
+  bloqueio libera (_drop por queda/sessao invalida) sem 429 prematuro
+  (burst recente). Waiter CANCELADO (probe/shutdown) nao vaza slot nem
+  entry; pool segue consistente e utilizavel; slot do _drop é
+  reatribuido e o release normal nao recoloca slot (fica com a entry).
+- 2 testes novos em tests/test_pool_prewarm.py — 77 passed.
+- Mapeamento previo confirmou cobertura existente: conv_key
+  (prefixo/IDs distintos), fail-fast, orphans FIFO, in_flight do
+  prewarm, sweeper. Medicao de capacidade real segue operacional.
+
+P07 — compactacao concorrente (fechado deterministico):
+- Duas compactacoes da mesma conversa serializadas pela trava
+  compact:<conv_key> (2o espera SEM gerar modelo nem consumir slot).
+- Pool cheio durante resumo: PoolBusyError (429) propaga sem dropar a
+  entry principal, sem tocar pendencia de invoke, trava compact:<k>
+  nao fica presa.
+- Resumo truncado (queda apos parcial): marcador vira truncated=True
+  na rota isolada, parcial entregue COMO VEIO, sem nova tentativa
+  (sem duplicar geracao de resumo); pendencia da conversa intocada.
+- 3 testes novos em tests/test_compaction_isolation.py — 24 passed.
+
+P08 — contrato de erros (fechado):
+- Handlers da app usam o MESMO _error_payload por protocolo:
+  RequestValidationError (422), StarletteHTTPException e excecao
+  generica (502 sanitizada); /v1/messages sempre shape Anthropic
+  (inclusive 404), outras rotas shape OpenAI.
+- SDKs REAIS contra erros: 401 AuthenticationError e 404 NotFound nos
+  dois SDKs ja cobertos; 429 saturado reconhecido como RateLimitError
+  (nao APIError generico) nos dois SDKs — 2 testes novos, 61 passed em
+  tests/test_sdk_contract.py.
+- Inventario de parametros aceitos/mapeados/ignorados/rejeitados nos
+  READMEs EN/PT (temperature/top_p/max_tokens/n/seed/logprobs/
+  frequency_penalty/presence_penalty ignorados silenciosamente;
+  stop/stop_sequences nao suportados; imagem size aceito e ignorado).
+
+P09 — observabilidade (parcelas deterministicas):
+- muse/metrics.py: tripwire complementar novos_no_prefixo — rename
+  DENTRO de prefixo conhecido (delta.text_append -> delta.texto_append)
+  nao e "desconhecido" mas agora fica VISIVEL (mesmo teto anti-
+  crescimento de _conta; protocol_summary devolve copias).
+- muse/bridge.py: attach_stats (aceitos/rejeitados/bytes) contados na
+  fronteira da whitelist (mime/bytes/magic) e expostos em /healthz
+  ("anexos") e no snapshot do watchdog; INGESTAO/LEITURA seguem em
+  _MEDIA_STATS (fetches/serves) — fases distintas.
+- scripts/probe_attachment_acceptance.py: relatorio ganha
+  chat_stream_posts (POSTs reais de /chat/stream) e transport_retries
+  (posts - 1, None se nem abriu sessao); events_seen ja registrou o
+  que saiu antes de falha.
+- TIMING/sanitize_exc (rodada anterior) mantidos; separacao completa
+  de tempos por fase segue a ampliar (operacional/carga).
+
+P10 — backup/restauracao (fechado deterministico):
+- scripts/backup_state.py: backup com manifest.json (sha256/size por
+  arquivo), --verify, --restore --into [--force], verificacao de
+  checksums ANTES de extrair, PRAGMA quick_check, recusa destino
+  nao-vazio sem --force; limites documentados no proprio script
+  (memoria, conexoes WSS e validade de cookies nao voltam pelo ZIP).
+- tests/test_backup_restore.py (2 passed): continuidade de
+  previous_response_id, uncertain=True pos-restart, backup adulterado
+  rejeitado por checksum antes de extrair, destino nao-vazio recusado.
+- backups/ no .gitignore; ZIP antigo com credenciais permanece privado.
+
+P12 — anexos por fase (fechado deterministico):
+- Aceitacao contada em bridge.validate_attachment_bytes (rejeicao =
+  mime fora da whitelist, bytes vazios/excedidos, sniff falho);
+  teste novo em tests/test_file_inline.py com copia-imune; /healthz
+  expoe anexos. Regressoes de inline/media existentes mantidas.
+
+P13 — scripts (parcela):
+- Validacao de args do probe ANTES de cookies/rede testada: cenario
+  inexistente = rc 2 com mensagem ASCII (sem tocar credencial).
+- tests/test_scripts_exit.py agora 12 passed (watchdog 200/ok, porta
+  morta com anti-spam, soak, bench, stability_monitor com gateway
+  fake, --help de bench/soak/bench rc 0 — pegou e corrigiu crash real
+  do argparse no soak com %%LOCALAPPDATA%%).
+- Porta ocupada, ANSI do Uvicorn e fechamento de janela sem orfao
+  exigem Windows real (operacional).
+
+P15 — dependencias/CI (fechado):
+- requirements.txt (runtime) x requirements-dev.txt (httpx, openai,
+  anthropic, pytest); httpx nunca importado no runtime (grep
+  confirmado, so tests/); CI instala -r requirements.txt
+  -r requirements-dev.txt nos jobs test e sdk-contract; Dockerfile
+  segue so com requirements.txt.
+- Conferencia cruzada de defaults/flags README EN/PT x codigo x
+  inicializadores: MUSE_PREWARM(_N), MUSE_WATCHDOG_S/FAILS/TIMEOUT_S,
+  MUSE_REVIEW_BUFFER, MUSE_BUILD_SHA, MUSE_DEBUG_ROUTES,
+  MUSE_STATE_DIR, MUSE_TURNS_JOURNAL, MUSE_RESPONSES_DB,
+  MUSE_COMPACTION_MODELS, MUSE_GW_PORT, MUSE_API_KEY(S),
+  MUSE_MEDIA_CACHE_DIR — defaults batem, sem divergencia.
+- Acoes de CI revisadas por inteiro: matrix ubuntu/windows x
+  py3.11-3.13 com Node 24 e ALLOW_GOAL_BATTERY_SKIP=0; artifact de
+  falha da bateria; sdk-contract em py3.13; docker com retry so de
+  erro transitorio e smoke que exige guard fails-closed (401 sem key)
+  + chave gerada no volume de estado; cleanup sempre. Versoes v4/v5
+  coerentes (politica: sem churn de versoes junto com fix funcional).
+
+Validacao executada nesta rodada (parcial, por subset): pool 77,
+compactacao 24, task_guard 63, p04+pool 80, sdk_contract 61,
+metrics+file_inline+e2e_smoke 97, scripts_exit 12, response_store 33,
+error_contract 4, backup_restore 2, probe 58.
+
+Validacao FINAL executada apos as ultimas edicoes (obrigatoria):
+suite completa 1228 passed / 3 skipped; bateria 95 verificacoes /
+0 divergencias a partir de temp FORA do repo (raiz sem execucoes-*.json);
+py_compile OK nos arquivos tocados. Correcao de isolamento achada pela
+suite completa (nao e enfraquecimento de assert): o fixture autouse de
+tests/test_metrics.py resetava PROTOCOL_STATS/WATCHDOG mas NAO
+AUTH_REJEITADA — rejeicao 401 de test_keepalive (janela monotonic de
+15 min) cruzava no alerta do watchdog e escrevia marcador SESSAO em
+vez do generico; fixture agora reseta os tres (snapshot/restore).
+
+Pendencias OPERACIONAIS (nao executadas aqui, agora concentradas):
+12.3 ciclo no OpenCode instalado; 12.4 carga 30/60/150 min; P05
+consumidor real; P06/P07 capacidade/integracao combinada; P10 ensaio
+do ZIP real (credenciais — privado); P14 medicoes; P13 porta ocupada/
+ANSI/janela no Windows real; CI do SHA (push proibido nesta tarefa).

@@ -123,6 +123,18 @@ Flags: `--rounds`, `--baseline`, `--url`, `--model`, `--prompt`,
 `MUSE_GATEWAY_KEY` environment variable or, failing that, the key file
 (`--key-file`).
 
+## Review/JSON buffering is latency-by-design (GOAL-REVIEW v3)
+
+Review requests from the OpenCode `goal` plugin (marker
+`You are now the reviewer`) and JSON-mode turns run BUFFERED: nothing
+streams live and the whole turn is delivered as ONE delta at the end.
+For those requests, measured "TTFT" equals full generation time — that
+is the point of the mode (a single validated verdict/JSON, never a
+fragment), not a regression. SSE keep-alive pings continue during the
+buffer (own clock, `ping_clock`), so proxies do not time out while the
+model thinks. Normal (non-review) turns keep the live-delta profile
+described above.
+
 ## What dominates
 
 Backend think time dominates warm-turn latency and is not fixable

@@ -767,3 +767,116 @@ def test_gateway_task_null_permitido_e_request_kind_estranho_nao_classifica(
         assert expired_errors == []
 
     asyncio.run(scenario())
+
+
+# ---------- P07 (lacunas do mapeamento 21/12): compactacoes
+# concorrentes, pool cheio durante resumo e resumo truncado ----------
+
+def test_duas_compactacoes_mesma_conversa_serializadas_pela_trava(
+        gateway_env, expired_errors):
+    # A trava `compact:<conv_key>` serializa resumos CONCORRENTES da
+    # mesma conversa: enquanto o 1o resumo segura a trava, o 2o espera
+    # SEM gerar modelo nem consumir slot do pool.
+    conv_key = server.compute_conv_key(_summary_body(), "openai")
+    compact_key = f"compact:{conv_key}"
+
+    async def scenario():
+        lock = server.state.setdefault("conv_locks", {}).setdefault(
+            compact_key, asyncio.Lock())
+        await lock.acquire()
+        try:
+            gateway_env.chat_script.append(_text_events(RESUMO))
+            tarefa = asyncio.create_task(_run_round(_summary_body()))
+            await asyncio.sleep(0.05)
+            # presa na trava: nenhuma geracao, nenhum slot consumido
+            assert gateway_env.recorded_chats == []
+            assert compact_key not in _pool_entries()
+            lock.release()
+            result, _ = await asyncio.wait_for(tarefa, timeout=10)
+            assert result["text"] == RESUMO
+            assert not server.state["conv_locks"][compact_key].locked()
+        finally:
+            if lock.locked():
+                lock.release()
+        # escopo de compactacao voltou a ser utilizavel
+        gateway_env.chat_script.append(_text_events(RESUMO + " 2"))
+        result2, _ = await _run_round(_summary_body())
+        assert result2["text"] == RESUMO + " 2"
+
+    asyncio.run(scenario())
+
+
+def test_pool_cheio_durante_resumo_erro_sem_tocar_pendencia(
+        gateway_env, expired_errors):
+    # Pool saturado durante o resumo: PoolBusyError (429) propaga SEM
+    # dropar a entry principal, SEM tocar a pendencia de invoke da
+    # conversa e SEM deixar a trava compact:<k> presa.
+    async def scenario():
+        gateway_env.chat_script.append(_invoke_events(INVOKE))
+        first, _ = await _run_round(_original_body())
+        assert [c["id"] for c in first["calls"]] == [INVOKE]
+        entry = _pending()[INVOKE]["entry"]
+        _assert_pending_intact(entry)
+
+        pool = server.state["pool"]
+        conv_key = server.compute_conv_key(_summary_body(), "openai")
+        compact_key = f"compact:{conv_key}"
+
+        class _PoolCheio:
+            def __init__(self, exc):
+                self.exc = exc
+
+            async def __aenter__(self):
+                raise self.exc
+
+            async def __aexit__(self, *exc_info):
+                return False
+
+        def acquire_cheio(key, drop_on_session_error=False):
+            # o pool em si ja tem fail-fast coberto (test_keepalive);
+            # aqui a unidade e a REACAO da rota de compactacao
+            return _PoolCheio(server.PoolBusyError(
+                "pool ocupado (4/4 conexoes em uso) — tente de novo"))
+
+        saved_acquire = pool.acquire
+        pool.acquire = acquire_cheio
+        try:
+            with pytest.raises(server.PoolBusyError):
+                await _run_round(_summary_body())
+        finally:
+            pool.acquire = saved_acquire
+
+        _assert_pending_intact(_pending()[INVOKE]["entry"])
+        assert not server.state["conv_locks"][compact_key].locked()
+        assert entry in _pool_entries().values()  # main NAO foi dropada
+
+    asyncio.run(scenario())
+
+
+def test_resumo_truncado_entregue_como_veio_sem_retry(
+        gateway_env, expired_errors):
+    # Resumo incompleto (queda de conexao apos texto parcial): o marcador
+    # delta.stream_truncated vira truncated=True na rota isolada, o
+    # parcial e entregue COMO VEIO e NAO existe nova tentativa (sem
+    # reenvio que duplicaria geracao de resumo).
+    async def scenario():
+        gateway_env.chat_script.append(_invoke_events(INVOKE))
+        await _run_round(_original_body())
+
+        parcial = RESUMO[:20]
+        gateway_env.chat_script.append([
+            {"type": "event", "event": "delta.text_append",
+             "payload": {"text": parcial}},
+            {"type": "event", "event": "delta.stream_truncated",
+             "payload": {"reason": "connection_lost"}},
+        ])
+        result, _ = await _run_round(_summary_body())
+        assert result["truncated"] is True
+        assert result["text"] == parcial
+        assert result["calls"] is None
+        # sem nova geracao: setup + 1 unico chat de resumo
+        assert len(gateway_env.recorded_chats) == 2
+        # pendencia da conversa principal intocada pelo resumo
+        _assert_pending_intact(_pending()[INVOKE]["entry"])
+
+    asyncio.run(scenario())

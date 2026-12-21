@@ -28,8 +28,17 @@ jobs:
         with:
           node-version: "24"
       - run: node --version
-      - run: pip install -r requirements.txt pytest
+      - run: pip install -r requirements.txt -r requirements-dev.txt
       - run: python -m pytest tests -q -ra
+      # G11: relatorio de divergencias da bateria (SINTETICO — strings
+      # DONE/CONT de FakeClient) preservado quando a bateria falha
+      - name: Upload goal battery failure report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: goal-battery-failure-${{ matrix.os }}-py${{ matrix.python }}
+          path: execucoes-falha-ci/*.json
+          if-no-files-found: ignore
 
   sdk-contract:
     runs-on: ubuntu-latest
@@ -38,8 +47,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      # faixas dos SDKs validados no venv (openai 3.69.1, anthropic 2.21.0)
-      - run: pip install -r requirements.txt pytest "openai>=3,<4" "anthropic>=2,<3"
+      # P15: requirements-dev.txt traz httpx + openai + anthropic
+      # (faixas = versoes validadas no venv) + pytest
+      - run: pip install -r requirements.txt -r requirements-dev.txt
       - run: python -m pytest tests/test_sdk_contract.py -q -ra
 
   docker:

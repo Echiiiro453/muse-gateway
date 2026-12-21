@@ -48,8 +48,9 @@ def _load_probe() -> ModuleType:
 
 def _is_loopback_base(base_url: str) -> bool:
     # A key vai no Authorization: base livre + redirect cross-host do
-    # urllib exfiltraria a key. So loopback literal (sem DNS), sem
-    # credencial embutida na URL.
+    # urllib exfiltraria a key. So loopback — IP literal 127.0.0.1/::1
+    # OU "localhost" (resolvido pela propria maquina; host externo de
+    # DNS rejeitado), sem credencial embutida na URL.
     try:
         parsed = urllib.parse.urlparse(base_url)
         host = parsed.hostname

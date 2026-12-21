@@ -644,7 +644,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="min seconds between chat starts (default 4.5)")
     parser.add_argument("--report", default=None,
                         help="report JSON path (default: "
-                             "%LOCALAPPDATA%\\Temp\\opencode\\soak_report.json)")
+                             "%%LOCALAPPDATA%%\\Temp\\opencode\\"
+                             "soak_report.json)")
     args = parser.parse_args(argv)
     if not args.run:
         print(json.dumps({"case": "skipped",

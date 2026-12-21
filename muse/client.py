@@ -1728,13 +1728,18 @@ class MuseClient:
                 continue
             if r.status_code == 200 and "json" in (r.headers.get("content-type") or ""):
                 try:
-                    return r.json()
+                    data = r.json()
                 except ValueError:
                     last_status = int(r.status_code)
                     last = f"{r.status_code}: json invalido"
                     if not ultima:
                         time.sleep(2 + 2 * i)
                     continue
+                # P03: 2xx autenticado = recovery explícito — limpa o
+                # sinal de auth rejeitada (erro posterior na janela não
+                # herda a classificação antiga sem evidência própria)
+                metrics.note_auth_ok()
+                return data
             last_status = int(r.status_code)
             last = f"{r.status_code}: {r.text[:120]}"
             # 4xx nao retenta (401/403/404 nao se resolvem esperando);
@@ -1749,9 +1754,11 @@ class MuseClient:
                 time.sleep(retry_after if retry_after is not None
                            else 2 + 2 * i)
         # 401/403 = sessao rejeitada: sinaliza o watchdog (o probe pode
-        # ver so TimeoutError e nunca o 401 no texto do erro)
+        # ver so TimeoutError e nunca o 401 no texto do erro). P03: a
+        # categoria (401 x 403) acompanha o sinal — instrucao do
+        # marcador diferente (expirou x permissao/estado de conta).
         if last_status in (401, 403):
-            metrics.note_auth_rejected()
+            metrics.note_auth_rejected(last_status)
         raise MuseError(f"API {path} falhou: {last}",
                         status=last_status, kind="api")
 
@@ -2849,6 +2856,13 @@ class MuseClient:
                         # pra ca) — reconnect+reenvio e seguro.
                         stream_id = None
                         reconnect = True
+                        # P04 (teste deterministico novo): sem outcome
+                        # explicito o finally classificava tentativa como
+                        # "consumidor saiu" e agendava _cancel_chat — o
+                        # cancel podia chegar DEPOIS do reenvio e matar o
+                        # turno novo (a mesma classe que o retry E fechou
+                        # no reset sem emissao). reconnect NAO cancela.
+                        outcome = "reconnect"
                     if stream_id is not None:
                         deadline = time.monotonic() + timeout
                         grace_deadline: float | None = None
@@ -3601,6 +3615,20 @@ class MuseClient:
                     yield {"type": "event", "event": "delta.text_append",
                            "payload": {"session_id": session_id,
                                        "text": last_done_text}}
+                if outcome == "reconnect":
+                    # P04 (queda na CONTINUACAO, sem retomada): o turno
+                    # termina aqui sem veredito final e SEM reenvio —
+                    # re-postar invoke_results duplicaria efeito. Sem
+                    # marcador, os adaptadores fechavam o SSE como stop
+                    # normal (falso "done" — a mesma classe de bug que o
+                    # VISTORIA-01 onda 2 fechou no chat() apos texto).
+                    # Mesma semantica: delta.stream_truncated ->
+                    # termino incompleto nas tres APIs (chat_events
+                    # reconhece o nome e mapeia -> truncated).
+                    yield {"type": "event",
+                           "event": "delta.stream_truncated",
+                           "payload": {"session_id": session_id,
+                                       "reason": "connection_lost"}}
             finally:
                 self._unregister(w)
                 if outcome not in ("done", "invoke"):

@@ -938,6 +938,9 @@ def test_responses_custom_forcado_continua_suportado(gateway_env):
 
 def test_responses_required_sem_chamada_marca_unsatisfied(
         gateway_env, capsys):
+    # o fluxo required-sem-chamada incrementa _RESCUE global
+    # ("tc_sem_chamada"); snapshot/restore para nao vazar (G11)
+    saved_rescue = dict(server._RESCUE)
     # turno inicial + 2 nudges do motor, todos so texto (confabulacao)
     for _ in range(3):
         gateway_env.chat_script.append(
@@ -956,7 +959,11 @@ def test_responses_required_sem_chamada_marca_unsatisfied(
                     if o.type == "function_call"] == []
             assert resp.metadata["gateway_tool_choice"] == "unsatisfied"
 
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    finally:
+        server._RESCUE.clear()
+        server._RESCUE.update(saved_rescue)
     assert "gateway_tool_choice=unsatisfied" in capsys.readouterr().out
 
 
@@ -1379,6 +1386,51 @@ def test_anthropic_wrong_api_key_raises_auth_error(gateway_env):
     asyncio.run(run())
 
 
+def test_openai_sdk_429_rate_limit_error(gateway_env, monkeypatch):
+    # P08: saturacao responde 429 no shape por protocolo — o SDK REAL
+    # reconhece como RateLimitError (nao APIError generico) e expoe o
+    # status; retry-after/shape bruto ja cobertos em test_rate_limit.
+    monkeypatch.setenv("MUSE_RATE_LIMIT_RPM", "1")
+    monkeypatch.setenv("MUSE_RATE_LIMIT_BURST", "1")
+    gateway_env.chat_script.append(_text_events("ok"))
+    openai, client = _make_openai()
+
+    async def run():
+        async with client:
+            r1 = await client.chat.completions.create(
+                model="muse",
+                messages=[{"role": "user", "content": "ping"}])
+            assert r1.choices[0].message.content == "ok"
+            with pytest.raises(openai.RateLimitError) as exc_info:
+                await client.chat.completions.create(
+                    model="muse",
+                    messages=[{"role": "user", "content": "ping"}])
+            assert exc_info.value.status_code == 429
+
+    asyncio.run(run())
+
+
+def test_anthropic_sdk_429_rate_limit_error(gateway_env, monkeypatch):
+    monkeypatch.setenv("MUSE_RATE_LIMIT_RPM", "1")
+    monkeypatch.setenv("MUSE_RATE_LIMIT_BURST", "1")
+    gateway_env.chat_script.append(_text_events("ok"))
+    anthropic, client = _make_anthropic()
+
+    async def run():
+        async with client:
+            m1 = await client.messages.create(
+                model="muse", max_tokens=64,
+                messages=[{"role": "user", "content": "ping"}])
+            assert m1.content[0].text == "ok"
+            with pytest.raises(anthropic.RateLimitError) as exc_info:
+                await client.messages.create(
+                    model="muse", max_tokens=64,
+                    messages=[{"role": "user", "content": "ping"}])
+            assert exc_info.value.status_code == 429
+
+    asyncio.run(run())
+
+
 def test_unknown_route_returns_404(gateway_env):
     hx = _import_httpx()
 
@@ -1746,6 +1798,10 @@ def test_tools_json_object_modelo_chama_tool(gateway_env):
 
 
 def test_force_call_nao_injeta_instrucao_json(gateway_env):
+    # o fluxo force_call incrementa o contador global _RESCUE
+    # ("tc_sem_chamada"); snapshot/restore para nao vazar pro
+    # test_qos (ordem CLI: sdk_contract pode rodar antes de qos)
+    saved_rescue = dict(server._RESCUE)
     gateway_env.chat_script.append(_invoke_events(
         invoke_id="inv-json-2", command_id="get_weather",
         params={"city": "Belem"}))
@@ -1762,7 +1818,11 @@ def test_force_call_nao_injeta_instrucao_json(gateway_env):
             prompt = gateway_env.recorded_chats[0]["prompt"]
             assert "SOMENTE com JSON valido" not in prompt
 
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    finally:
+        server._RESCUE.clear()
+        server._RESCUE.update(saved_rescue)
 
 
 def test_json_stream_include_usage(gateway_env):

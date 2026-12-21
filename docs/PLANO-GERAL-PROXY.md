@@ -60,6 +60,52 @@ Falta para fechar sua entrega:
 4. Avaliar preservação de relatórios sanitizados no CI.
 5. Atualizar o plano anterior, que permanece uma fotografia de `bdd3bac`.
 
+**Executado em 21/12 (rodada posterior a `6a919a6`):**
+
+1. Feito — suíte completa do SHA com as extensões G01–G12: 1169 passed/3
+   skipped em `6a919a6`; após a rodada P01–P03/P08/P13 deste documento,
+   1192 passed/3 skipped; bateria 95 verificações/0 divergências a partir
+   de diretório temporário (raiz limpa).
+2. Pendente — exige push (proibido nesta tarefa); CI consulta do SHA sem
+   execução não autoriza declarar validação remota.
+3. Feito — Node ausente sem `ALLOW_GOAL_BATTERY_SKIP` = FALHA alta com
+   mensagem orientando o skip; com `ALLOW_GOAL_BATTERY_SKIP=1` = skip
+   explícito (rc 0). CI mantém `ALLOW_GOAL_BATTERY_SKIP=0`.
+4. Feito — relatório de divergências da bateria era apagado junto com o
+   temp dir do runner: agora copiado para `execucoes-falha-ci/` (conteúdo
+   sintético do FakeClient, sem conversa real), `upload-artifact`
+   `if: failure()` no CI e entrada no `.gitignore`.
+5. Feito — tabela de estados deste plano reconciliada com evidência
+   (linhas acima); histórico preservado nas seções detalhadas abaixo,
+   que continuam descrevendo a fotografia `bdd3bac`/`f7c1043`.
+
+**Executado em 21/12 (rodadas seguintes, sobre `6a919a6`):**
+
+6. Feito — P04/P05 fechados na parte determinística (marcador de
+   truncamento na continuação, fix de cancelamento do `_send` inicial,
+   identidade trocada/juiz paralelo/deadline em lock) com 5+3 testes
+   novos; P06 (espera acorda na liberação, waiter cancelado sem vazamento
+   de slot) e P07 (serialização pela trava, pool cheio sem tocar
+   pendência, resumo truncado entregue como veio) com 2+3 testes novos.
+7. Feito — P08 ampliado: SDKs reais OpenAI/Anthropic reconhecem 429
+   saturado como `RateLimitError` (2 testes novos; 61 passed no arquivo).
+8. Feito — P09/P12: tripwire `novos_no_prefixo` em `muse/metrics.py`
+   (rename dentro de prefixo conhecido fica visível), contadores de
+   aceitação de anexo por fase (`bridge.attach_stats` exposto em
+   `/healthz` e snapshot do watchdog), probe de anexos com
+   `chat_stream_posts`/`transport_retries` no relatório.
+9. Feito — P13: validação de args do probe testada (cenário inexistente =
+   rc 2 sem tocar cookies/rede); P15: CI revisado por inteiro — jobs
+   `test`/`sdk-contract`/`docker` coerentes com o split de dependências,
+   sem mudança necessária (política: sem churn de versões junto com fix
+   funcional).
+10. Feito — validação final executada após as últimas edições: suíte
+    completa 1228 passed/3 skipped; bateria 95 verificações/0 divergências
+    de temp fora do repo (raiz limpa); py_compile OK. Fix de isolamento
+    (fixture de metrics agora reseta também `AUTH_REJEITADA`/marker state)
+    e fix do wrapper do probe de anexos (client sem `_send` não quebra o
+    cenário) — ambos achados pela própria suite completa.
+
 Na conferência usada para este documento, `HEAD` estava um commit à frente da referência local `origin/main`; a consulta de CI desse SHA não retornou execução. Isso não autoriza declarar o commit validado remotamente.
 
 ## 3. O que já existe e deve ser preservado
@@ -91,32 +137,32 @@ Histórico disponível: suíte v2 com 1141 testes passando e 3 pulados; bateria 
 
 | ID | Prioridade | Área | Estado |
 |---|---|---|---|
-| G01 | P0 | Bloqueio integral de ferramentas do juiz | Parcial; caminhos ainda desprotegidos |
-| G02 | P0 | Validação semântica/estrutural do veredito | Parcial; hoje só extrai objeto JSON |
-| G03 | P0 | Resultado final canônico entre protocolos | Parcial |
-| G04 | P1 | Heartbeat com backend continuamente ativo | Parcial |
-| G05 | P1 | Orçamento conjunto de recuperação | Pendente fora do contrato opt-in de tarefas |
-| G06 | P1 | Overflow como entrega incompleta | Parcial |
-| G07 | P1 | Evidência e isolamento do contexto do juiz | Pendente |
-| G08 | P1 | Identificação explícita de revisão e flags | Parcial |
-| G09 | P1 | Logs por avaliação/geração/validação | Parcial |
-| G10 | P1 | Goals reais e carga prolongada | Validação pendente |
-| G11 | P1 | Isolamento de testes e Node no CI | Implementado em `f7c1043`; validar entrega |
-| P01 | P0 | Recuperação SQLite sem tratar todo erro como corrupção | Código confirmado; reproduzir com falhas controladas |
-| P02 | P1 | Liveness, readiness e deploy honesto | Código confirmado |
-| P03 | P1 | Ciclo de alertas de autenticação | Parcial |
-| P04 | P1 | Transporte, repetição e estado incerto | Regressões/integrabilidade pendentes |
-| P05 | P1 | Integração do executor com `gateway_task` | Contrato existe; cliente real a comprovar |
-| P06 | P1 | Pool, identidade de conversa e concorrência | Validação pendente; limitações conhecidas |
-| P07 | P1 | Compactação concorrente com goals/tarefas | Validação pendente |
-| P08 | P1 | Erros e parâmetros das APIs | Parcial; melhorias de contrato |
-| P09 | P1 | Observabilidade geral e identidade do build | Parcial |
-| P10 | P1 | Backup/restauração comprovados | ZIP existe; restauração isolada a testar |
+| G01 | P0 | Bloqueio integral de ferramentas do juiz | Implementado em `6a919a6` (rejeição `review_forbidden` nos 4 pontos; bateria regra 4) |
+| G02 | P0 | Validação semântica/estrutural do veredito | Implementado em `6a919a6` (contrato + enum; 28 unitários) |
+| G03 | P0 | Resultado final canônico entre protocolos | Implementado em `6a919a6` (motor finaliza; endpoints não revalidam) |
+| G04 | P1 | Heartbeat com backend continuamente ativo | Implementado em `6a919a6` (`ping_clock`; 3 unitários) |
+| G05 | P1 | Orçamento conjunto de recuperação | Implementado em `6a919a6` (2 gerações por request; cenário `budget_nudge_cap`) |
+| G06 | P1 | Overflow como entrega incompleta | Implementado em `6a919a6` (overflow nunca vale veredito) |
+| G07 | P1 | Evidência e isolamento do contexto do juiz | Implementado em `6a919a6` (sem disciplina/lembrete; evidências preservadas) |
+| G08 | P1 | Identificação explícita de revisão e flags | Implementado em `6a919a6` (whitelist roles; kill-switch documentado) |
+| G09 | P1 | Logs por avaliação/geração/validação | Implementado em `6a919a6` (contadores em todos os modos; `ev=detected\|verdict\|budget`) |
+| G10 | P1 | Goals reais e carga prolongada | Parcial: bateria determinística 48 cenários/95 verificações 0 divergências; 12.3 (app real) e 12.4 (carga) pendentes |
+| G11 | P1 | Isolamento de testes e Node no CI | Implementado (`f7c1043` + relatório sanitizado no CI nesta rodada); Node ausente/skip exercitados; run de CI pendente de push |
+| P01 | P0 | Recuperação SQLite sem tratar todo erro como corrupção | Implementado nesta rodada: quarentena só p/ corrupção/schema; lock/IO degradam sem mover; unlink destrutivo removido; db/wal/shm em conjunto; 6 testes novos |
+| P02 | P1 | Liveness, readiness e deploy honesto | Implementado nesta rodada: `/readyz`, `status` busy/unavailable, `build_sha` por env, versão real no ramo de erro; deploy script atualizado (exige ok=true/readyz) |
+| P03 | P1 | Ciclo de alertas de autenticação | Implementado nesta rodada: categoria 401/403, `note_auth_ok`, promoção no episódio, limpeza pós-restart e marcador único |
+| P04 | P1 | Transporte, repetição e estado incerto | Fechado na parte determinística: marcador `delta.stream_truncated` na continuação sem retomada + fix `outcome="reconnect"` no `_send` inicial; 5 testes por fase (`tests/test_p04_transport.py`); retomada real de rede a provar em ambiente |
+| P05 | P1 | Integração do executor com `gateway_task` | Fechado na parte determinística: identidade trocada, juiz paralelo e deadline em lock com 3 testes novos; consumidor real a comprovar |
+| P06 | P1 | Pool, identidade de conversa e concorrência | Fechado na parte determinística: espera acorda na liberação do bloqueio, waiter cancelado não vaza slot (2 testes novos); medição de capacidade real a executar |
+| P07 | P1 | Compactação concorrente com goals/tarefas | Fechado na parte determinística: 2 compactações serializadas pela trava, pool cheio sem tocar pendência, resumo truncado entregue como veio (3 testes novos); integração combinada real a validar |
+| P08 | P1 | Erros e parâmetros das APIs | Fechado: shape por protocolo em toda negação (guard + handlers), `x-request-id`, inventário de parâmetros nos READMEs; SDKs reais reconhecem 401/404/400 e agora 429 (`RateLimitError`) — 61 passed no contrato SDK |
+| P09 | P1 | Observabilidade geral e identidade do build | Parcial: `build_sha`, `TIMING` pool/backend, tripwire `novos_no_prefixo`, contadores de anexo por fase, probe com `transport_retries`; separação completa de tempos e métricas por conversa a ampliar |
+| P10 | P1 | Backup/restauração comprovados | Fechado na parte determinística: `scripts/backup_state.py` (manifest sha256, `--verify`, `--restore`, quick_check, recusa destino não-vazio) + 2 testes; ensaio com estado real a executar |
 | P11 | P2 | Cookies, escopo e concorrência entre processos | Limitações aceitas; ampliar só com necessidade |
-| P12 | P2 | Anexos e mídia: matriz de regressões | Base pronta; integração/carga a ampliar |
-| P13 | P2 | Scripts, Windows e pacote portátil | Base pronta; cobertura operacional a ampliar |
-| P14 | P2 | Desempenho e crescimento de estado | Medições atuais pendentes |
-| P15 | P2 | Documentação, configuração e dependências | Consolidação pendente |
+| P12 | P2 | Anexos e mídia: matriz de regressões | Fechado na parte determinística: aceitação contada por fase (`attach_stats` em `bridge`, exposta em `/healthz` e snapshot) + 1 teste; ingestão/leitura já em `_MEDIA_STATS`; carga real a ampliar |
+| P13 | P2 | Scripts, Windows e pacote portátil | Parcial: watchdog/soak/bench/monitor/probe com exit codes testados (12 testes em `tests/test_scripts_exit.py`); porta ocupada, ANSI e fechamento de janela exigem Windows real |
+| P14 | P2 | Desempenho e crescimento de estado | Pendente: medições atuais a executar |
+| P15 | P2 | Documentação, configuração e dependências | Fechado: `requirements-dev.txt` (httpx/openai/anthropic/pytest) + CI atualizado; Dockerfile só com `requirements.txt`; defaults/conf flags conferidos × código × READMEs; ações de CI revisadas (sem mudança necessária) |
 | O01–O04 | Opcional | Novas funcionalidades | Não necessárias para corrigir goals |
 
 **Ordem de execução:** validar G11 → G01/G02/G03/P01 → G04/G05/G06/P02/P03 → G07/G08/G09/P04–P09 → testes reais G10 → P10–P15 → opcionais se escolhidos.
@@ -793,4 +839,4 @@ Mudança apenas documental não exige reiniciar o serviço.
 - [ ] CI executa a bateria obrigatória e preserva diagnóstico de falha.
 - [ ] Documentação e relatório identificam commits, testes e limites reais.
 
-**Primeiro passo recomendado para o teste solicitado:** usar uma cópia isolada, validar G11 e reproduzir invoke durante nudge da rodada nova/JSON rescue. Em paralelo lógico, testar recuperação SQLite com `OperationalError` em banco temporário. Essas verificações atacam lacunas concretas sem depender da disponibilidade da sessão Muse real.
+**Primeiro passo recomendado para o teste solicitado:** ~~usar uma cópia isolada, validar G11 e reproduzir invoke durante nudge da rodada nova/JSON rescue~~ — FEITO nesta rodada (G11 validado com Node ausente/skip; invoke no nudge/resgate coberto pela bateria 95/0 do `6a919a6`; recuperação SQLite com `OperationalError` em banco temporário implementada e testada — P01). Restam as pendências operacionais da tabela acima: 12.3/12.4 (app real e carga), P05–P07 (consumidor/capacidade), P10 (ensaio de restauração), P14 (medições) e a conferência de CI após push.

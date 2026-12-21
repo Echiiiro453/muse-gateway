@@ -1,0 +1,14 @@
+# Dependencias de DESENVOLVIMENTO e TESTE (nao de runtime).
+# Runtime enxuto: requirements.txt (imagem Docker nao leva nada daqui).
+# Instalar junto:  pip install -r requirements.txt -r requirements-dev.txt
+#
+# - httpx: bateria goal_review (tests/goal_review/testar.py) e testes de
+#   contrato isolam o app via httpx.ASGITransport (mesmo transport do
+#   TestClient do starlette) — nunca abre porta de rede.
+# - openai / anthropic: SDKs reais nos testes de contrato
+#   (tests/test_sdk_contract.py) contra backend fake. Faixas = versoes
+#   validadas no venv (openai 3.69.1, anthropic 2.21.0).
+httpx>=0.27,<1.0
+openai>=3,<4
+anthropic>=2,<3
+pytest>=8

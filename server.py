@@ -43,12 +43,20 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse, JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from muse.client import (MuseClient, MuseError, _ws_alive,
                          _drop_commentary_enabled)
 from muse import bridge, presence, responses_bridge
 from muse import __version__ as MUSE_GATEWAY_VERSION
+
+# P02 (identidade do build): so fonte confiavel — o operador injeta
+# MUSE_BUILD_SHA no ambiente do SERVICO no deploy. NAO se infere pelo
+# git do diretorio: o processo rodando pode ser de um commit mais
+# velho que a arvore atual. Ausente = None (honesto, sem fingir).
+_BUILD_SHA = (os.environ.get("MUSE_BUILD_SHA") or "").strip() or None
 from muse import metrics as _metrics
 from muse.task_state import TaskLedger, TaskStop, parse_report
 
@@ -223,11 +231,17 @@ async def _keepalive_once(client=None) -> bool:
     _KEEPALIVE["ultimo_ts"] = time.time()
     if status == 200:
         _KEEPALIVE["renovacoes"] += 1
+        # P03: renew OK = recovery autenticado confirmado — limpa o
+        # sinal de auth rejeitada (mesma evidencia que o _api 2xx)
+        _metrics.note_auth_ok()
         print(f"[keepalive] sessao renovada "
               f"(cookies_mudaram={changed})", flush=True)
         return True
     _KEEPALIVE["falhas"] += 1
     if status in (401, 403):
+        # P03: 401/403 no renew e evidencia de auth rejeitada FORA do
+        # _api — alimenta o mesmo sinal/categoria que o _api observa
+        _metrics.note_auth_rejected(status)
         # sessao logada expirou de verdade: estado legitimo que o
         # operador precisa ver (arquivo de cookies novo), sem crash
         print(f"[keepalive] sessao rejeitada (HTTP {status})", flush=True)
@@ -267,9 +281,15 @@ async def _watchdog_probe() -> bool:
         async with pool.acquire(key) as entry:
             status, _body = await entry.client.request("GET", "/identity",
                                                        timeout=15)
+            # P03: probe ok REAL (identity respondeu) — recovery provado
+            _metrics.WATCHDOG["ultimo_probe_busy"] = False
             return status == 200
     except PoolBusyError:
-        return True  # ocupado com turnos: sessao saudavel
+        # ocupado com turnos: sessao saudavel, mas NAO e prova de
+        # recovery — o watchdog nao pode apagar marcador de auth com
+        # isso (P03: ultimo_probe_busy guarda a distincao)
+        _metrics.WATCHDOG["ultimo_probe_busy"] = True
+        return True
     except asyncio.CancelledError:
         raise
 
@@ -282,6 +302,7 @@ def _watchdog_snapshot() -> dict:
         "rescue": dict(_RESCUE),
         "keepalive": dict(_KEEPALIVE),
         "media": dict(_MEDIA_STATS),
+        "anexos": bridge.attach_stats(),
         "protocol": _metrics.protocol_summary(),
         "watchdog": dict(_metrics.WATCHDOG),
         "sessions": len(state.get("sessions") or {}),
@@ -470,6 +491,20 @@ class GatewayGuard:
             return
         headers = {k.decode("latin-1").lower(): v.decode("latin-1")
                    for k, v in scope.get("headers", [])}
+        path_scope = scope.get("path") or ""
+        # P08 (request ID externo): identificador curto e sem conteudo
+        # gerado POR REQUEST e ecoado em toda resposta (header) —
+        # correlaciona log do cliente com log do gateway sem expor nada
+        # (nao substitui o x-request-id interno do client para o Muse).
+        rid = uuid.uuid4().hex[:16]
+        anthropic = path_scope.startswith("/v1/messages")
+
+        async def send_com_rid(msg):
+            if msg.get("type") == "http.response.start":
+                hdrs = list(msg.get("headers") or [])
+                hdrs.append((b"x-request-id", rid.encode("ascii")))
+                msg = {**msg, "headers": hdrs}
+            await send(msg)
 
         # 1. Host allowlist (DNS rebinding)
         host = (headers.get("host") or "").strip().lower()
@@ -495,7 +530,8 @@ class GatewayGuard:
                 bare = norm  # aceito como host de media
         if bare not in self.ALLOWED_HOSTS and bare not in media_hosts:
             await self._deny(send, 403,
-                             "host nao autorizado (somente loopback)")
+                             "host nao autorizado (somente loopback)",
+                             anthropic=anthropic, request_id=rid)
             return
 
         # 2. API key (Bearer do OpenAI SDK / x-api-key do Anthropic SDK;
@@ -513,9 +549,9 @@ class GatewayGuard:
             # fail-closed: sem api key configurada, nenhuma requisicao passa
             await self._deny(send, 503,
                              "auth nao inicializada (execute via python server.py)",
-                             etype="service_unavailable")
+                             etype="service_unavailable",
+                             anthropic=anthropic, request_id=rid)
             return
-        path_scope = scope.get("path") or ""
         media_exempt = (
             scope.get("method") in ("GET", "HEAD")
             and _MEDIA_TOKEN_PATH_RE.fullmatch(path_scope) is not None)
@@ -539,7 +575,8 @@ class GatewayGuard:
             for key in valid_keys:
                 matched |= hmac.compare_digest(token_b, key.encode("utf-8"))
             if not token or not matched:
-                await self._deny(send, 401, "api key invalida ou ausente")
+                await self._deny(send, 401, "api key invalida ou ausente",
+                                 anthropic=anthropic, request_id=rid)
                 return
             # 2b. Rate limiting por chave (token bucket): so POST de
             # geracao pesada; /healthz, /metrics, /live e /media/*
@@ -556,7 +593,8 @@ class GatewayGuard:
                         etype="rate_limit_error",
                         headers=[(b"retry-after",
                                   str(retry_after).encode())],
-                        extra={"retry_after": retry_after})
+                        extra={"retry_after": retry_after},
+                        anthropic=anthropic, request_id=rid)
                     return
 
         # 3. Limite de tamanho do body: Content-Length direto; chunked NAO
@@ -568,7 +606,8 @@ class GatewayGuard:
                 if int(cl.strip()) > self.MAX_BODY_BYTES:
                     await self._deny(send, 413,
                                      "payload excede limite de 64MB",
-                                     etype="request_too_large")
+                                     etype="request_too_large",
+                                     anthropic=anthropic, request_id=rid)
                     return
             except ValueError:
                 pass
@@ -585,27 +624,46 @@ class GatewayGuard:
             return msg
 
         try:
-            await self.app(scope, limited_receive, send)
+            await self.app(scope, limited_receive, send_com_rid)
         except _BodyTooLarge:
             try:
                 await self._deny(send, 413,
                                  "payload excede limite de 64MB",
-                                 etype="request_too_large")
+                                 etype="request_too_large",
+                                 anthropic=anthropic, request_id=rid)
             except Exception:
                 pass
 
     @staticmethod
     async def _deny(send, code: int, msg: str,
                     etype: str = "auth_error", headers: list | None = None,
-                    extra: dict | None = None) -> None:
-        error = {"message": msg, "type": etype, "code": code}
-        if extra:
-            error.update(extra)
-        body = json.dumps({"error": error}).encode()
+                    extra: dict | None = None, anthropic: bool = False,
+                    request_id: str | None = None) -> None:
+        # P08: erro no shape que o SDK de cada protocolo reconhece —
+        # /v1/messages (Anthropic) exige {"type":"error","error":{
+        # "type":...,"message":...}}; o envelope generico {"error":{
+        # ...}} ficava para as rotas OpenAI/outras (compativel).
+        if anthropic:
+            a_map = {401: "authentication_error",
+                     403: "permission_error",
+                     413: "invalid_request_error",
+                     429: "rate_limit_error",
+                     503: "api_error"}
+            body = json.dumps({"type": "error", "error": {
+                "type": a_map.get(code, "api_error"),
+                "message": msg}}).encode()
+        else:
+            error = {"message": msg, "type": etype, "code": code}
+            if extra:
+                error.update(extra)
+            body = json.dumps({"error": error}).encode()
+        hdrs = [(b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode())]
+        if request_id:
+            hdrs.append((b"x-request-id", request_id.encode("ascii")))
+        hdrs += list(headers or [])
         await send({"type": "http.response.start", "status": code,
-                    "headers": [(b"content-type", b"application/json"),
-                                (b"content-length", str(len(body)).encode())]
-                    + list(headers or [])})
+                    "headers": hdrs})
         await send({"type": "http.response.body", "body": body})
 
 
@@ -696,10 +754,68 @@ async def lifespan(_app: FastAPI):
             await pool.close_all()
 
 
-app = FastAPI(title="muse-gateway", version="0.5.0",
+app = FastAPI(title="muse-gateway", version=MUSE_GATEWAY_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None,
               lifespan=lifespan)
 app.add_middleware(GatewayGuard, state=state)
+
+
+# P08: erros fora do caminho dos handlers (validacao de corpo, rota
+# inexistente, excecao nao tratada) no MESMO contrato por protocolo que
+# o guard usa — o SDK de /v1/messages reconhece {"type":"error",...};
+# as outras rotas mantem o envelope generico {"error":{...}}. Apos
+# headers de SSE enviados NAO ha troca de status aqui (evento terminal
+# e responsabilidade dos adaptadores).
+_ANTHROPIC_ERR = {400: "invalid_request_error",
+                  401: "authentication_error",
+                  403: "permission_error",
+                  404: "not_found_error",
+                  413: "invalid_request_error",
+                  422: "invalid_request_error",
+                  429: "rate_limit_error",
+                  502: "api_error",
+                  503: "api_error"}
+
+
+def _error_payload(path: str, code: int, msg: str) -> dict:
+    if path.startswith("/v1/messages"):
+        return {"type": "error", "error": {
+            "type": _ANTHROPIC_ERR.get(code, "api_error"),
+            "message": msg}}
+    return {"error": {"message": msg,
+                      "type": "invalid_request_error"
+                      if code < 500 else "api_error",
+                      "code": code}}
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_errors(request: Request, exc):
+    partes = []
+    for e in exc.errors()[:5]:
+        loc = ".".join(str(p) for p in e.get("loc", [])[1:])
+        partes.append(f"{loc or 'corpo'}: {e.get('msg', 'invalido')}")
+    msg = "; ".join(partes) or "corpo invalido"
+    return JSONResponse(status_code=422,
+                        content=_error_payload(request.url.path, 422,
+                                               msg[:300]))
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_errors(request: Request, exc):
+    msg = str(exc.detail) if exc.detail is not None else "erro HTTP"
+    return JSONResponse(status_code=exc.status_code,
+                        content=_error_payload(request.url.path,
+                                               exc.status_code, msg))
+
+
+@app.exception_handler(Exception)
+async def _unhandled_errors(request: Request, exc):
+    # P09: mensagem sanitizada (sem rodada longa de token/cookie)
+    return JSONResponse(status_code=502,
+                        content=_error_payload(
+                            request.url.path, 502,
+                            "falha interna do gateway "
+                            f"({_metrics.sanitize_exc(exc)[:180]})"))
 
 MARKER = "toolcall:"
 
@@ -5781,8 +5897,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     # ---------- rodada nova ----------
     prompt, tools, items = await build_prompt(body, protocol)
     result["input_tokens"] = _input_usage_estimate(prompt, tools, items)
+    _t_pool0 = time.monotonic()
     async with pool.acquire(pool_key,
                             drop_on_session_error=conv_key is not None) as entry:
+        # P09: espera de pool da rodada nova entra na serie de timings
+        # (sem backend_ms aqui — o tempo de geracao ja vive nos
+        # contadores de protocolo/uso)
+        _metrics.note_phase_timing(
+            pool_wait_ms=(time.monotonic() - _t_pool0) * 1000.0)
         client = entry.client
         reg_task: asyncio.Task | None = None
         if cfg != "auto":
@@ -7910,37 +8032,78 @@ def _keepalive_info(client=None) -> dict:
 
 @app.get("/healthz")
 async def healthz():
+    """Saude do gateway (contrato preservado: HTTP 200 com ok=true/false).
+
+    P02: campo `status` separa O QUE esta acontecendo — "ready"
+    (backend respondeu), "busy" (pool saturado por turnos legitimos:
+    ok=false mas NAO e doenca de sessao nem 'auth invalida'),
+    "unavailable" (identity falhou/levantou). `build_sha` so aparece
+    com fonte confiavel (env do servico; sem inferir pelo repo).
+    Readiness maquina-consumivel (exige backend utilizavel): /readyz.
+    """
     pool: ConnPool = state["pool"]
     cfg = state.get("session", "auto")
     key = "__fixed__" if cfg != "auto" else "__control__"
+    base = {"version": MUSE_GATEWAY_VERSION, "build_sha": _BUILD_SHA,
+            "pool": pool.stats(), "rescue": dict(_RESCUE),
+            "turn_policy": dict(_TURN_POLICY),
+            "keepalive": _keepalive_info(),
+            "media": dict(_MEDIA_STATS),
+            "anexos": bridge.attach_stats(),
+            "protocol": _metrics.protocol_summary(),
+            "watchdog": dict(_metrics.WATCHDOG),
+            "timing": _metrics.timing_summary(),
+            "presence_invokes":
+                presence.PRESENCE_STATS["presence_invokes"],
+            "presence_denied":
+                presence.PRESENCE_STATS["presence_denied"]}
     try:
+        # P09: espera de POOL e resposta do BACKEND amostradas por
+        # probe — diagnostico sem instrumentar o conteudo do turno
+        _t0 = time.monotonic()
         async with pool.acquire(key) as entry:
+            _t1 = time.monotonic()
             client = entry.client
             status, body = await client.request("GET", "/identity", timeout=15)
-            return {"ok": status == 200, "vm_id": client._vm_id,
-                    "noise": client.ws is not None, "version": MUSE_GATEWAY_VERSION,
-                    "pool": pool.stats(), "rescue": dict(_RESCUE),
-                    "turn_policy": dict(_TURN_POLICY),
-                    "keepalive": _keepalive_info(client),
-                    "media": dict(_MEDIA_STATS),
-                    "protocol": _metrics.protocol_summary(),
-                    "watchdog": dict(_metrics.WATCHDOG),
-                    "presence_invokes":
-                        presence.PRESENCE_STATS["presence_invokes"],
-                    "presence_denied":
-                        presence.PRESENCE_STATS["presence_denied"]}
+            _t2 = time.monotonic()
+            _metrics.note_phase_timing(pool_wait_ms=(_t1 - _t0) * 1000.0,
+                                       backend_ms=(_t2 - _t1) * 1000.0)
+            base["keepalive"] = _keepalive_info(client)
+            pronto = status == 200
+            base.update(ok=pronto,
+                        status="ready" if pronto else "unavailable",
+                        vm_id=client._vm_id, noise=client.ws is not None)
+            if not pronto:
+                base["error"] = f"identity HTTP {status}"
+            return base
+    except PoolBusyError as e:
+        # P02: saturacao e estado OCUPADO, nao auth invalida — o
+        # deploy/monitor precisa distinguir os dois (before: cai no
+        # except generico e parecia doenca com erro de acquire)
+        base.update(ok=False, status="busy",
+                    error=_metrics.sanitize_exc(e))
+        return base
     except Exception as e:
-        return {"ok": False, "error": str(e), "version": "0.5.0",
-                "pool": pool.stats(), "rescue": dict(_RESCUE),
-                "turn_policy": dict(_TURN_POLICY),
-                "keepalive": _keepalive_info(),
-                "media": dict(_MEDIA_STATS),
-                "protocol": _metrics.protocol_summary(),
-                "watchdog": dict(_metrics.WATCHDOG),
-                "presence_invokes":
-                    presence.PRESENCE_STATS["presence_invokes"],
-                "presence_denied":
-                    presence.PRESENCE_STATS["presence_denied"]}
+        base.update(ok=False, status="unavailable",
+                    error=_metrics.sanitize_exc(e))
+        return base
+
+
+@app.get("/readyz")
+async def readyz():
+    """Readiness (P02): 200 + ok=true SOMENTE com backend utilizavel
+    (identity 200). Saturacao = 503 com status "busy"; doenca = 503
+    com status "unavailable". Contrato pro deploy/monitor externo:
+    exigir ESTE endpoint (ou conferir ok=true no corpo do /healthz) —
+    HTTP 200 sozinho prova apenas que o PROCESSO responde."""
+    h = await healthz()
+    if bool(h.get("ok")) and h.get("status") == "ready":
+        return {"ok": True, "status": "ready",
+                "version": MUSE_GATEWAY_VERSION, "build_sha": _BUILD_SHA}
+    return JSONResponse(status_code=503, content={
+        "ok": False, "status": h.get("status") or "unavailable",
+        "error": h.get("error"), "version": MUSE_GATEWAY_VERSION,
+        "build_sha": _BUILD_SHA})
 
 
 # ---------------- dashboard ao vivo (/live) ----------------
