@@ -234,6 +234,48 @@ def test_watchdog_alerta_escreve_marker_401_e_ok_limpa(monkeypatch, tmp_path):
     assert not (tmp_path / metrics.MARKER_SESSAO).is_file()
 
 
+def test_watchdog_timeout_com_401_observado_vira_marker_sessao(
+        monkeypatch, tmp_path):
+    """Achado em campo 21/12: sessao morta dava TimeoutError no probe
+    (o 401 so aparecia no log do presence) e o marcador criado era o
+    generico. Com 401/403 observado fora do probe (client._api ->
+    metrics.note_auth_rejected) dentro da janela, o marcador e o de
+    sessao, com a instrucao de re-export."""
+    monkeypatch.setenv("MUSE_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(metrics, "AUTH_REJEITADA", {"ultimo_ts": 0.0})
+    metrics.note_auth_rejected()  # 401 visto pelo presence/keepalive
+
+    async def probe_timeout():
+        raise TimeoutError()  # sem "401" no texto
+
+    async def roda():
+        tarefa = asyncio.create_task(metrics.watchdog_loop(
+            probe_timeout, None, None, interval=0.02, max_fails=3))
+        await asyncio.sleep(0.12)
+        tarefa.cancel()
+        try:
+            await tarefa
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(roda())
+    sessao = tmp_path / metrics.MARKER_SESSAO
+    assert sessao.is_file()
+    assert "Re-exporte os cookies" in sessao.read_text(encoding="utf-8")
+    assert not (tmp_path / metrics.MARKER_ALERTA).is_file()
+
+    # fora da janela (sinal velho): volta a ser o generico
+    monkeypatch.setattr(
+        metrics, "AUTH_REJEITADA", {"ultimo_ts": 0.0})
+    monkeypatch.setattr(metrics, "WATCHDOG", {
+        "probes": 0, "falhas_consecutivas": 0, "alertas": 0,
+        "ultimo_ok_ts": None, "ultimo_erro": None})
+    sessao.unlink()
+    asyncio.run(roda())
+    assert (tmp_path / metrics.MARKER_ALERTA).is_file()
+    assert not sessao.is_file()
+
+
 def test_watchdog_probe_devolvendo_falso_conta_como_falha():
     async def probe():
         return False

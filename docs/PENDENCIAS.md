@@ -1095,3 +1095,12 @@ Observacao do pacote acatada como pendencia de produto: ok=true do SSE
 e sinal de fim de processamento do gateway, nao de sucesso da tarefa
 (existe com phase=failed/cancelled) — OpenCode le as fases, nao o
 tamanho do texto.
+
+## SESSAO-VISIVEL refinado: 401 fora do probe agora cruza no marcador (21/12)
+
+Achado em campo: sessao morta deu TimeoutError no probe do watchdog
+(conexao pendurada pos-401) e o marcador criado foi o generico
+WATCHDOG-ALERTA.txt, sem a instrucao de re-export. Agora client._api
+sinaliza 401/403 (metrics.note_auth_rejected) e o watchdog cruza o
+sinal numa janela de 900s mesmo sem o 401 no texto do erro do probe:
+SESSAO-EXPIRADA.txt com instrucao. Suite 1125 passed, 3 skipped.

@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from muse import client as client_mod  # noqa: E402
+from muse import metrics  # noqa: E402
 from muse.client import (  # noqa: E402
     MuseClient, MuseError, _Waiter, _dominio_corresponde,
     load_cookies, write_cookies_atomic)
@@ -192,11 +193,23 @@ def _client_api(monkeypatch, respostas):
 
 def test_api_401_falha_imediata(monkeypatch):
     client, chamadas, sleeps = _client_api(monkeypatch, [_FakeApiResp(401)])
+    monkeypatch.setattr(metrics, "AUTH_REJEITADA", {"ultimo_ts": 0.0})
     with pytest.raises(MuseError) as ei:
         client._api("GET", "/api/session")
     assert ei.value.status == 401
     assert len(chamadas) == 1
     assert sleeps == []
+    # SESSAO-VISIVEL: 401 observado fora do probe sinaliza o watchdog
+    # (o probe pode ver so TimeoutError e perder o 401 no texto)
+    assert metrics.AUTH_REJEITADA["ultimo_ts"] > 0.0
+
+
+def test_api_404_nao_sinaliza_auth_rejeitada(monkeypatch):
+    monkeypatch.setattr(metrics, "AUTH_REJEITADA", {"ultimo_ts": 0.0})
+    client, _, _ = _client_api(monkeypatch, [_FakeApiResp(404)])
+    with pytest.raises(MuseError):
+        client._api("GET", "/api/session")
+    assert metrics.AUTH_REJEITADA["ultimo_ts"] == 0.0
 
 
 def test_api_500_retenta_5_sem_sleep_final(monkeypatch):

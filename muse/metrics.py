@@ -204,6 +204,21 @@ _INSTR_SESSAO = (
     "agendada ou iniciar_gateway.bat). Este arquivo some sozinho quando\n"
     "a sessao volta a responder.\n")
 
+# Sinal observado FORA do probe: 401/403 em qualquer chamada de API
+# (keepalive, presence, prewarm, turno). O probe pode ver TimeoutError
+# (conexao pendurada pos-401) e nunca ver o 401 no texto do erro —
+# achado em campo 21/12: sessao morta gerou WATCHDOG-ALERTA.txt
+# generico em vez de SESSAO-EXPIRADA.txt. O marcador de sessao cruza
+# este sinal mesmo assim (janela: rejeicao recente basta).
+AUTH_REJEITADA = {"ultimo_ts": 0.0}
+AUTH_REJEITADA_JANELA_S = 900.0
+
+
+def note_auth_rejected(now=None):
+    """Registra 401/403 observado fora do watchdog (client._api)."""
+    AUTH_REJEITADA["ultimo_ts"] = (time.time() if now is None
+                                   else float(now))
+
 
 def _marker_dir() -> Path:
     d = os.environ.get("MUSE_STATE_DIR")
@@ -331,9 +346,13 @@ async def watchdog_loop(probe, history: MetricsHistory | None,
                 wd["alertas"] += 1
                 print(f"[{_now()}] [watchdog] *** ALERTA *** probe falhou "
                       f"{max_fails}x consecutivas: {err}", flush=True)
+                erro_txt = str(err)
+                auth_recente = (time.time()
+                                - AUTH_REJEITADA["ultimo_ts"]) \
+                    < AUTH_REJEITADA_JANELA_S
                 _escrever_marker(
-                    MARKER_SESSAO if "401" in str(err) else MARKER_ALERTA,
-                    str(err))
+                    MARKER_SESSAO if ("401" in erro_txt or auth_recente)
+                    else MARKER_ALERTA, erro_txt)
                 rec["ev"] = "watchdog_alerta"
                 rec["falhas_consecutivas"] = wd["falhas_consecutivas"]
         if snapshot_fn is not None:

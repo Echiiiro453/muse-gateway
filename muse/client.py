@@ -1748,6 +1748,10 @@ class MuseClient:
             if not ultima:
                 time.sleep(retry_after if retry_after is not None
                            else 2 + 2 * i)
+        # 401/403 = sessao rejeitada: sinaliza o watchdog (o probe pode
+        # ver so TimeoutError e nunca o 401 no texto do erro)
+        if last_status in (401, 403):
+            metrics.note_auth_rejected()
         raise MuseError(f"API {path} falhou: {last}",
                         status=last_status, kind="api")
 
