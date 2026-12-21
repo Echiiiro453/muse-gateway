@@ -9,9 +9,12 @@ com stream continua de primeira e o revisor recebe sempre o objeto
 unico recuperado (pre-fix: pausava apos 2 avaliacoes com o fragmento
 interrompido concatenado).
 
-Requer Node 23+ (type stripping nativo dos trechos .mts). Sem Node
-compativel: skip — a suite pytest segue verde sem a bateria.
+Requer Node >= 23.6 (type stripping nativo dos trechos .mts; referencia
+validada: Node 24, instalado explicitamente no CI). G11: sem Node
+compativel a bateria FALHA — skip so em desenvolvimento local, com
+ALLOW_GOAL_BATTERY_SKIP=1 explicito no ambiente.
 """
+import os
 import re
 import shutil
 import subprocess
@@ -33,7 +36,7 @@ def _node_compativel():
     if not node:
         return None
     try:
-        out = subprocess.check_output(["node", "--version"], text=True)
+        out = subprocess.check_output([node, "--version"], text=True)
     except Exception:
         return None
     m = re.match(r"v(\d+)\.(\d+)", (out or "").strip())
@@ -46,13 +49,25 @@ def _node_compativel():
 NODE = _node_compativel()
 
 
-@unittest.skipIf(NODE is None, "Node.js 23+ nao disponivel")
 class TestGoalReviewPackage(unittest.TestCase):
     def test_bateria_goal_review_84_casos(self):
+        if NODE is None:
+            msg = ("Node >= 23.6 nao encontrado no PATH: a bateria "
+                   "goal_review e obrigatoria (CI instala Node 24). "
+                   "Em desenvolvimento local, pule explicitamente com "
+                   "ALLOW_GOAL_BATTERY_SKIP=1.")
+            if os.environ.get("ALLOW_GOAL_BATTERY_SKIP") == "1":
+                raise unittest.SkipTest(msg)
+            self.fail(msg)
+        # o runner (testar.py) resolve "node" pelo PATH: garantir que
+        # ele use o mesmo binario cuja versao foi validada acima
+        env = dict(os.environ)
+        env["PATH"] = str(Path(NODE).parent) + os.pathsep + env.get("PATH", "")
         with tempfile.TemporaryDirectory(prefix="goal-review-") as td:
             r = subprocess.run(
                 [sys.executable, str(GOAL / "testar.py"), str(ROOT)],
-                cwd=td, capture_output=True, text=True, timeout=1200)
+                cwd=td, env=env, capture_output=True, text=True,
+                timeout=1200)
         self.assertEqual(
             r.returncode, 0,
             "stdout: " + r.stdout[-1500:] + "\nstderr: " + r.stderr[-1500:])

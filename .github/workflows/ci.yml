@@ -12,11 +12,22 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
+    env:
+      # G11: a bateria goal_review (tests/test_goal_review_package.py)
+      # exige Node >= 23.6 e NAO pode pular silenciosamente no CI:
+      # skip so em dev local, com ALLOW_GOAL_BATTERY_SKIP=1 explicito.
+      ALLOW_GOAL_BATTERY_SKIP: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      # Node 24 (referencia validada; requisito minimo >= 23.6 pelo
+      # type stripping nativo dos .mts da bateria goal_review)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: node --version
       - run: pip install -r requirements.txt pytest
       - run: python -m pytest tests -q -ra
 
