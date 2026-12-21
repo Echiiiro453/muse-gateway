@@ -1060,3 +1060,38 @@ preflight valida hatch_sess e watchdog escreve SESSAO-EXPIRADA.txt
 
 Config restaurada: limit.context=128000. Guias de sessoes longas e
 compactacao: EXECUTADO INTEIRO (§1..§6.3 + P3).
+
+## GOAL-REVIEW: aviso "The goal reviewer gave no usable verdict" corrigido (21/12)
+
+Pacote muse-testes-goal (21/12) reproduziu o aviso em 42 cenarios x
+stream on/off contra o gateway 26c066b: em pedido de revisao do plugin
+goal do OpenCode com stream, se o backend corta o turno no meio e o
+nudge recupera, o fragmento parcial ja saiu por SSE e o entregavel
+final vira FRAGMENTO+"\n\n"+RECUPERADO — o parse do juiz (primeiro "{"
+ao ultimo "}") le o span todo e falha 2x; o objetivo pausa (caso
+partial_changed stream: pausou apos 2 avaliacoes e 4 geracoes).
+
+Fix (linha do LEIA-ME: "envio de um unico objeto validado por revisao,
+mantendo o streaming das respostas normais"): pedido de revisao
+(marcador literal "You are now the reviewer" do judge do goal.ts,
+so ele — kickoff/continuacao nao tem) com stream BUFFERIZA como o
+JSON mode (review_buffer; hold_buf = json_buffer or review_buffer):
+nada sai ao vivo; turno completo sai em UM delta no fim; interrupted
+entrega SO o texto do nudge (o cliente nunca viu o fragmento).
+TTFT degradado so no pedido de revisao (curto); streaming do agente
+normal intocado. MUSE_REVIEW_BUFFER=0 desativa.
+
+- Bateria pre-fix: 84/84 confirmadas (0 divergencias) — nosso main
+  exibia o comportamento de referencia, incluindo o bug.
+- Bateria pos-fix: 82 confirmadas + as 2 mudancias intencionadas
+  (partial_changed stream: paused/2 -> continue/1 com o objeto unico;
+  interrupted_message_recovered stream: texto agora e CONT limpo).
+- Bateria vendida em tests/goal_review/ com expectativas pos-fix +
+  runner tests/test_goal_review_package.py (skip sem Node 23+).
+  Suite interna: 1123 passed, 3 skipped.
+- _RESCUE["review_buffer"] conta as entregas unicas; flag MUSE_REVIEW_BUFFER.
+
+Observacao do pacote acatada como pendencia de produto: ok=true do SSE
+e sinal de fim de processamento do gateway, nao de sucesso da tarefa
+(existe com phase=failed/cancelled) — OpenCode le as fases, nao o
+tamanho do texto.

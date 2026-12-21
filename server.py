@@ -1812,6 +1812,7 @@ _PREAMBLE_RE = re.compile(
 # /healthz ("rescue") — na bateria de estresse os mecanismos rodaram
 # invisiveis; com os contadores, taxa de resgate vira leitura, nao inference.
 _RESCUE = {"interrupted_vistos": 0, "nudges": 0, "retry_vazio": 0,
+           "review_buffer": 0,
            "nudge_skip": 0, "nudge_suffix": 0, "nudge_replace": 0,
            "nudge_calls": 0, "nudge_vazio": 0, "tc_sem_chamada": 0,
            "json_rescue": 0, "json_unsatisfied": 0}
@@ -2024,6 +2025,52 @@ def _nudge_delivery(full: str, best: str) -> tuple[str, str]:
     # entregavel entra limpo, sem separador
     _RESCUE["nudge_replace"] += 1
     return "replace", best
+
+
+# ---------- GOAL-REVIEW: pedido de revisao do plugin goal do OpenCode ----------
+# O judge do plugin goal (packages/core/src/plugin/goal.ts) pede veredito
+# JSON em prose ("You are now the reviewer") SEM response_format. Em stream,
+# se o backend corta o turno no meio e o nudge recupera, o fragmento
+# parcial ja saiu por SSE e o entregavel final vira
+# FRAGMENTO+"\n\n"+RECUPERADO — o parse do revisor (primeiro "{" ao ultimo
+# "}") le o span todo e falha 2x: "The goal reviewer gave no usable
+# verdict" e o objetivo pausa (reprod pacote muse-testes-goal, caso
+# partial_changed stream). Fix na linha do LEIA-ME ("envio de um unico
+# objeto validado por revisao, mantendo o streaming das respostas
+# normais"): pedido de revisao com stream BUFFERIZA como o JSON mode —
+# nada sai ao vivo; turno completo sai em UM delta no fim; turno
+# interrupted entrega SO o texto do nudge (o cliente nunca viu o
+# fragmento). TTFT degradado so no pedido de revisao (curto); streaming
+# normal do agente nao muda. MUSE_REVIEW_BUFFER=0 desativa.
+_REVIEW_PROMPT_MARKER = "You are now the reviewer"
+REVIEW_BUFFER_ENABLED = os.environ.get("MUSE_REVIEW_BUFFER", "1").lower() \
+    not in ("0", "false", "no", "off")
+
+
+def _review_request(body: dict, protocol: str) -> bool:
+    """True se o request e um pedido de revisao do plugin goal do OpenCode.
+
+    O judge do goal.ts (v2.6.6) pede o veredito em prose com o marcador
+    literal; kickoff e continuacao do objetivo NAO o contem — so o juiz.
+    Varre as ultimas mensagens (o judge vem na ultima user; partes
+    multimodais entram pelo type=text).
+    """
+    if not REVIEW_BUFFER_ENABLED or protocol != "openai" \
+            or not isinstance(body, dict):
+        return False
+    msgs = body.get("messages") or []
+    for msg in reversed(msgs[-4:]):
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, str) and _REVIEW_PROMPT_MARKER in content:
+            return True
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and \
+                        part.get("type") == "text" and \
+                        _REVIEW_PROMPT_MARKER in str(part.get("text", "")):
+                    return True
+    return False
+
 
 # ---------- response_format: JSON mode / structured outputs ----------
 # Chat Completions `response_format` e Responses `text.format` (mesmo
@@ -4815,6 +4862,20 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     json_force = _json_force_call(body, protocol)
     json_buffer = bool(json_spec and body.get("stream")
                        and not json_force)
+    # GOAL-REVIEW: pedido de revisao com stream bufferiza como o JSON
+    # mode (json_spec tem prioridade: ja bufferiza e finaliza com
+    # validacao local). hold_buf = "nada sai ao vivo neste turno":
+    # completo sai em UM delta no fim; interrupted entrega so o nudge.
+    review_buffer = bool(not json_spec and body.get("stream")
+                         and not json_force
+                         and _review_request(body, protocol))
+    hold_buf = json_buffer or review_buffer
+    # estado de entrega compartilhado pelas duas pernas (continuacao
+    # inicializa de novo; rodada nova depende destes defaults quando a
+    # perna de continuacao nao roda)
+    reann_suprimiu = False
+    nudge_entregou = False
+    json_final = False
 
     if cfg != "auto":
         pool_key = "__fixed__"
@@ -4988,7 +5049,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         if t:
                             if (ev.get("payload") or {}).get("media"):
                                 saw_media = True
-                            if json_buffer:
+                            if hold_buf:
                                 full, ov = _json_buffer_append(full, t)
                                 json_overflow = json_overflow or ov
                             else:
@@ -4999,7 +5060,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 if sup != vis:
                                     reann_suprimiu = True
                                 if sup:
-                                    if json_buffer:
+                                    if hold_buf:
                                         streamed, ov = \
                                             _json_buffer_append(
                                                 streamed, sup)
@@ -5017,7 +5078,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         if sup != tail:
                             reann_suprimiu = True
                         if sup:
-                            if json_buffer:
+                            if hold_buf:
                                 streamed, ov = _json_buffer_append(
                                     streamed, sup)
                                 json_overflow = json_overflow or ov
@@ -5136,7 +5197,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 if t:
                                     if (ev.get("payload") or {}).get("media"):
                                         nudge_saw_media = True
-                                    if json_buffer:
+                                    if hold_buf:
                                         nudge_full, ov = \
                                             _json_buffer_append(
                                                 nudge_full, t)
@@ -5227,7 +5288,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                         "pending_tool_calls": 0,
                                         "side_effect_unknown": False}
                                     _TURN_POLICY["incompletos"] += 1
-                                    if streamed.strip() and not json_buffer:
+                                    if streamed.strip() and not hold_buf:
                                         aviso = ("\n\n"
                                                  + TURN_INCOMPLETE_NOTE)
                                         yield ("text", aviso)
@@ -5235,7 +5296,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                     print(f"[turn_policy] recuperacoes "
                                           f"vazias com pendencia "
                                           f"({_tp_rsn0}) — "
-                                          f"{'nota emitida' if streamed.strip() and not json_buffer else 'metadata registrada'}",
+                                          f"{'nota emitida' if streamed.strip() and not hold_buf else 'metadata registrada'}",
                                           flush=True)
                         if not calls and best.strip():
                             # o texto do nudge substitui o anuncio curto: o
@@ -5292,7 +5353,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                         "pending_tool_calls": 0,
                                         "side_effect_unknown": False}
                                     _TURN_POLICY["incompletos"] += 1
-                                    if not json_buffer:
+                                    if not hold_buf:
                                         aviso = "\n\n" + TURN_INCOMPLETE_NOTE
                                         yield ("text", aviso)
                                         full = (full or streamed) + aviso
@@ -5313,14 +5374,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                         "pending_tool_calls": 0,
                                         "side_effect_unknown": False}
                                     _TURN_POLICY["incompletos"] += 1
-                                    if not json_buffer:
+                                    if not hold_buf:
                                         emitir += ("\n\n"
                                                    + TURN_INCOMPLETE_NOTE)
-                                if not json_buffer:
+                                if not hold_buf:
                                     yield ("text", emitir)
                                 full = best + (
                                     "\n\n" + TURN_INCOMPLETE_NOTE
-                                    if (_tp_pending and not json_buffer)
+                                    if (_tp_pending and not hold_buf)
                                     else "")
                                 truncated = best_truncated
                                 nudge_entregou = True
@@ -5340,14 +5401,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                         "pending_tool_calls": 0,
                                         "side_effect_unknown": False}
                                     _TURN_POLICY["incompletos"] += 1
-                                    if not json_buffer:
+                                    if not hold_buf:
                                         emitir += ("\n\n"
                                                    + TURN_INCOMPLETE_NOTE)
-                                if not json_buffer:
+                                if not hold_buf:
                                     yield ("text", emitir)
                                 full = best + (
                                     "\n\n" + TURN_INCOMPLETE_NOTE
-                                    if (_tp_pending and not json_buffer)
+                                    if (_tp_pending and not hold_buf)
                                     else "")
                                 truncated = best_truncated
                                 nudge_entregou = True
@@ -5355,7 +5416,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                       f"cliente (generator sobreviveu ao "
                                       f"yield); t={time.time():.0f}",
                                       flush=True)
-                    if calls and json_buffer and streamed:
+                    if calls and hold_buf and streamed:
                         # virou tool call: flush unico do texto pre-tool
                         # bufferizado (JSON nao forca sobre tool calls)
                         yield ("text", streamed)
@@ -5388,6 +5449,18 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             result["json_unsatisfied"] = True
                         if jout.get("truncated") is not None:
                             truncated = bool(jout["truncated"])
+                    # GOAL-REVIEW: entrega UNICA do texto que ficou no
+                    # buffer (mesmo contrato do _json_finalize pro JSON
+                    # mode, sem validacao — o revisor decide). O cliente
+                    # nao viu NADA ao vivo neste turno: sai o entregavel
+                    # final inteiro (nudge entregou -> best limpo).
+                    if review_buffer and not calls and not json_final:
+                        entregue = (streamed if (reann_suprimiu
+                                                 and not nudge_entregou)
+                                    else full)
+                        if entregue:
+                            _RESCUE["review_buffer"] += 1
+                            yield ("text", entregue)
                 finally:
                     # achado 7 do review: sem entrega do nudge, o texto
                     # no-stream tem que ser o que o cliente VIU (pos-filtro,
@@ -5535,14 +5608,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     if t:
                         if (ev.get("payload") or {}).get("media"):
                             saw_media = True
-                        if json_buffer:
+                        if hold_buf:
                             full, ov = _json_buffer_append(full, t)
                             json_overflow = json_overflow or ov
                         else:
                             full += t
                         vis = flt.feed(t)
                         if vis:
-                            if json_buffer:
+                            if hold_buf:
                                 streamed, ov = _json_buffer_append(
                                     streamed, vis)
                                 json_overflow = json_overflow or ov
@@ -5551,7 +5624,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 yield ("text", vis)
                 tail = flt.flush()
                 if tail:
-                    if json_buffer:
+                    if hold_buf:
                         streamed, ov = _json_buffer_append(
                             streamed, tail)
                         json_overflow = json_overflow or ov
@@ -5710,7 +5783,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         if t:
                             if (ev.get("payload") or {}).get("media"):
                                 nudge_saw_media = True
-                            if json_buffer:
+                            if hold_buf:
                                 nudge_full, ov = _json_buffer_append(
                                     nudge_full, t)
                                 json_overflow = json_overflow or ov
@@ -5793,13 +5866,13 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 "pending_tool_calls": 0,
                                 "side_effect_unknown": False}
                             _TURN_POLICY["incompletos"] += 1
-                            if streamed.strip() and not json_buffer:
+                            if streamed.strip() and not hold_buf:
                                 aviso = "\n\n" + TURN_INCOMPLETE_NOTE
                                 yield ("text", aviso)
                                 full = (full or streamed) + aviso
                             print(f"[turn_policy] recuperacoes vazias com "
                                   f"pendencia ({_tp_rsn0}) — "
-                                  f"{'nota emitida' if streamed.strip() and not json_buffer else 'metadata registrada'}",
+                                  f"{'nota emitida' if streamed.strip() and not hold_buf else 'metadata registrada'}",
                                   flush=True)
                 if not calls and best.strip():
                     # SEM ToolCallFilter no entregavel do nudge: feed() do
@@ -5855,7 +5928,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 "pending_tool_calls": 0,
                                 "side_effect_unknown": False}
                             _TURN_POLICY["incompletos"] += 1
-                            if not json_buffer:
+                            if not hold_buf:
                                 aviso = "\n\n" + TURN_INCOMPLETE_NOTE
                                 yield ("text", aviso)
                                 full = (full or streamed) + aviso
@@ -5876,13 +5949,13 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 "pending_tool_calls": 0,
                                 "side_effect_unknown": False}
                             _TURN_POLICY["incompletos"] += 1
-                            if not json_buffer:
+                            if not hold_buf:
                                 emitir += ("\n\n" + TURN_INCOMPLETE_NOTE)
-                        if not json_buffer:
+                        if not hold_buf:
                             yield ("text", emitir)
                         full = (best + "\n\n" + REQUIRED_FAIL_WARNING) if force_call else (
                             best + ("\n\n" + TURN_INCOMPLETE_NOTE
-                                    if (_tp_pending and not json_buffer)
+                                    if (_tp_pending and not hold_buf)
                                     else ""))
                         truncated = best_truncated
                         print(f"[round] nudge estendeu texto "
@@ -5898,18 +5971,18 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 "pending_tool_calls": 0,
                                 "side_effect_unknown": False}
                             _TURN_POLICY["incompletos"] += 1
-                            if not json_buffer:
+                            if not hold_buf:
                                 emitir += ("\n\n" + TURN_INCOMPLETE_NOTE)
-                        if not json_buffer:
+                        if not hold_buf:
                             yield ("text", emitir)
                         full = emitir if force_call else (
                             best + ("\n\n" + TURN_INCOMPLETE_NOTE
-                                    if (_tp_pending and not json_buffer)
+                                    if (_tp_pending and not hold_buf)
                                     else ""))
                         truncated = best_truncated
                         print(f"[round] nudge texto ENVIADO ao cliente; "
                               f"t={time.time():.0f}", flush=True)
-            if calls and json_buffer and not calls_via_nudge and streamed:
+            if calls and hold_buf and not calls_via_nudge and streamed:
                 # virou tool call: flush unico do texto pre-tool
                 # bufferizado (calls_via_nudge: anuncio confabulado
                 # bufferizado nao sai — nem em stream)
@@ -5940,6 +6013,16 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     result["json_unsatisfied"] = True
                 if jout.get("truncated") is not None:
                     truncated = bool(jout["truncated"])
+            # GOAL-REVIEW: entrega UNICA do texto que ficou no buffer
+            # na rodada nova (idem continuacao). Nudge entregou ->
+            # full e o entregavel limpo; sem nudge -> texto do turno.
+            if review_buffer and not calls:
+                entregue = (streamed if (reann_suprimiu
+                                         and not nudge_entregou)
+                            else full)
+                if entregue:
+                    _RESCUE["review_buffer"] += 1
+                    yield ("text", entregue)
         finally:
             # achado 10 do review: texto confabulado streamado ANTES do
             # TOOL_NUDGE produzir calls não vira conteúdo da resposta

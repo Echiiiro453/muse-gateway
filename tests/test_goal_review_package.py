@@ -1,0 +1,58 @@
+"""Regressao GOAL-REVIEW: roda a bateria vendida do pacote muse-testes-goal.
+
+A bateria (tests/goal_review/) reproduz o aviso "The goal reviewer gave
+no usable verdict" do plugin goal do OpenCode v2.66 contra o server.py
+real via ASGI, com o backend Muse simulado e o juiz (trechos TypeScript)
+rodando em Node. 84 verificacoes (42 cenarios x stream on/off).
+Expectativas vendidas sao as do POS-FIX review_buffer: partial_changed
+com stream continua de primeira e o revisor recebe sempre o objeto
+unico recuperado (pre-fix: pausava apos 2 avaliacoes com o fragmento
+interrompido concatenado).
+
+Requer Node 23+ (type stripping nativo dos trechos .mts). Sem Node
+compativel: skip — a suite pytest segue verde sem a bateria.
+"""
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+GOAL = HERE / "goal_review"
+ROOT = HERE.parent
+
+
+def _node_compativel():
+    node = shutil.which("node")
+    if not node:
+        return None
+    try:
+        out = subprocess.check_output(["node", "--version"], text=True)
+    except Exception:
+        return None
+    m = re.match(r"v(\d+)", (out or "").strip())
+    return node if m and int(m.group(1)) >= 23 else None
+
+
+NODE = _node_compativel()
+
+
+@unittest.skipIf(NODE is None, "Node.js 23+ nao disponivel")
+class TestGoalReviewPackage(unittest.TestCase):
+    def test_bateria_goal_review_84_casos(self):
+        with tempfile.TemporaryDirectory(prefix="goal-review-") as td:
+            r = subprocess.run(
+                [sys.executable, str(GOAL / "testar.py"), str(ROOT)],
+                cwd=td, capture_output=True, text=True, timeout=1200)
+        self.assertEqual(
+            r.returncode, 0,
+            "stdout: " + r.stdout[-1500:] + "\nstderr: " + r.stderr[-1500:])
+        self.assertIn("84 verificacoes confirmadas", r.stdout)
+        self.assertIn("0 divergencias", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
