@@ -109,6 +109,12 @@ Falta para fechar sua entrega:
     (3 arquivos), `--verify` ok (checksums), `--restore --into` temp ok
     (quick_check sem-db correto); ZIP legado de garantia (4662cdb,
     pré-manifest) recusado fail-closed — comportamento documentado.
+    CORRIGIDO na auditoria (A2): o ensaio apontava o diretório ERRADO
+    (`%LOCALAPPDATA%` = só logs) — o default agora resolve como o
+    serviço (`MUSE_STATE_DIR`, senão raiz do repo) e o ensaio real v3
+    recuperou db (quick_check ok, backup API), ledger (104 tarefas),
+    sessões, cookies, journal, api-key e nodes (detalhe na rodada 4 de
+    `docs/PENDENCIAS.md`).
 12. Feito — P13 Windows real, 2 bugs reais corrigidos: (a) boot em
     dir de estado NOVO/restaurado crashava no lifespan
     (`gateway-nodes.json` em dir inexistente) — nodes/key/sessões/
@@ -121,6 +127,20 @@ Falta para fechar sua entrega:
     teste de crescimento `tests/test_p14_growth.py` (120 rodadas + 30
     cancelamentos mid-stream sem crescimento) + baseline local registrado
     em `docs/performance-notes.md` (p50 1.39 ms/rodada, 100 amostras).
+14. Feito — auditoria de `cc2b235` (achados A1–A7) corrigida nesta base;
+    evidência completa na rodada 4 de `docs/PENDENCIAS.md`: A1 overflow
+    entrega nota sem JSON (`overflow_after_complete` paused/2, antes
+    completava o goal), A2 backup resolve estado como o serviço e o
+    ensaio real v3 recuperou db/ledger/sessões/cookies, A3 snapshot de
+    uma leitura + backup API SQLite + re-verificação antes de publicar
+    ok, A4 `next_step: null` inválido como no decoder de referência,
+    A5 ledger de evidências re-envia tool results ao juiz
+    (`long_context_valid` EXIGE evidência; `evidence_after_compaction`),
+    A6 detecção estrutural (`fp_citacao_literal`/`fp_eco_historico`), A7
+    coleta de `execucoes.json` no CI com caminho de falha testado.
+    Bateria: 50 cenários/100 verificações 0 divergências; suíte completa
+    reexecutada após as últimas edições (números no fim de
+    `docs/PENDENCIAS.md`).
 
 Na conferência usada para este documento, `HEAD` estava um commit à frente da referência local `origin/main`; a consulta de CI desse SHA não retornou execução. Isso não autoriza declarar o commit validado remotamente.
 
@@ -154,15 +174,15 @@ Histórico disponível: suíte v2 com 1141 testes passando e 3 pulados; bateria 
 | ID | Prioridade | Área | Estado |
 |---|---|---|---|
 | G01 | P0 | Bloqueio integral de ferramentas do juiz | Implementado em `6a919a6` (rejeição `review_forbidden` nos 4 pontos; bateria regra 4) |
-| G02 | P0 | Validação semântica/estrutural do veredito | Implementado em `6a919a6` (contrato + enum; 28 unitários) |
+| G02 | P0 | Validação semântica/estrutural do veredito | Implementado em `6a919a6` e REFECHADO na auditoria (A4): `next_step` presente com `null` é `invalid_type` como no decoder de referência (`Schema.optionalKey` só aceita ausente/string) — antes o gateway aceitava e o veredito morria no juiz como paused |
 | G03 | P0 | Resultado final canônico entre protocolos | Implementado em `6a919a6` (motor finaliza; endpoints não revalidam) |
 | G04 | P1 | Heartbeat com backend continuamente ativo | Implementado em `6a919a6` (`ping_clock`; 3 unitários) |
 | G05 | P1 | Orçamento conjunto de recuperação | Implementado em `6a919a6` (2 gerações por request; cenário `budget_nudge_cap`) |
-| G06 | P1 | Overflow como entrega incompleta | Implementado em `6a919a6` (overflow nunca vale veredito) |
-| G07 | P1 | Evidência e isolamento do contexto do juiz | Implementado em `6a919a6` (sem disciplina/lembrete; evidências preservadas) |
-| G08 | P1 | Identificação explícita de revisão e flags | Implementado em `6a919a6` (whitelist roles; kill-switch documentado) |
+| G06 | P1 | Overflow como entrega incompleta | Implementado em `6a919a6` e REFECHADO na auditoria (A1): overflow nunca vale veredito E a entrega passa a ser nota fixa sem JSON (o prefixo truncado podia conter objeto completo que o parser do revisor aceitava e concluía o goal; cenário novo `overflow_after_complete` prova o fail-closed) |
+| G07 | P1 | Evidência e isolamento do contexto do juiz | Implementado em `6a919a6` e REFECHADO na auditoria (A5): ledger de evidências por conversa (estrutura própria `state["evidencias"]`, teto 8×2000 chars e LRU de 32 conversas — fora do mapa de sessões para não crescer por rodada, cobrado pelo P14) re-envia tool results ao juiz em contexto longo/compactado; `long_context_valid` agora EXIGE a evidência no prompt (a asserção antiga codificava a perda) e `evidence_after_compaction` prova a retenção sem o tool result no request |
+| G08 | P1 | Identificação explícita de revisão e flags | Implementado em `6a919a6` e REFECHADO na auditoria (A6): detecção estrutural (última mensagem user/system ABRINDO com o marcador — judge.txt linha 1); citação literal e eco histórico deixam de ser revisão; casos `fp_citacao_literal`/`fp_eco_historico` na bateria; contrato documentado no docstring |
 | G09 | P1 | Logs por avaliação/geração/validação | Implementado em `6a919a6` (contadores em todos os modos; `ev=detected\|verdict\|budget`) |
-| G10 | P1 | Goals reais e carga prolongada | Parcial: bateria determinística 48 cenários/95 verificações 0 divergências; 12.3 (app real) e 12.4 (carga) pendentes |
+| G10 | P1 | Goals reais e carga prolongada | Parcial: bateria determinística 50 cenários/100 verificações 0 divergências (incl. A1/A5/A6 da auditoria); 12.3 (app real) e 12.4 (carga) pendentes |
 | G11 | P1 | Isolamento de testes e Node no CI | Implementado (`f7c1043` + relatório sanitizado no CI nesta rodada); Node ausente/skip exercitados; run de CI pendente de push |
 | P01 | P0 | Recuperação SQLite sem tratar todo erro como corrupção | Implementado nesta rodada: quarentena só p/ corrupção/schema; lock/IO degradam sem mover; unlink destrutivo removido; db/wal/shm em conjunto; 6 testes novos |
 | P02 | P1 | Liveness, readiness e deploy honesto | Implementado nesta rodada: `/readyz`, `status` busy/unavailable, `build_sha` por env, versão real no ramo de erro; deploy script atualizado (exige ok=true/readyz) |
@@ -173,7 +193,7 @@ Histórico disponível: suíte v2 com 1141 testes passando e 3 pulados; bateria 
 | P07 | P1 | Compactação concorrente com goals/tarefas | Fechado na parte determinística: 2 compactações serializadas pela trava, pool cheio sem tocar pendência, resumo truncado entregue como veio (3 testes novos); integração combinada real a validar |
 | P08 | P1 | Erros e parâmetros das APIs | Fechado: shape por protocolo em toda negação (guard + handlers), `x-request-id`, inventário de parâmetros nos READMEs; SDKs reais reconhecem 401/404/400 e agora 429 (`RateLimitError`) — 61 passed no contrato SDK |
 | P09 | P1 | Observabilidade geral e identidade do build | Parcial: `build_sha`, `TIMING` pool/backend, tripwire `novos_no_prefixo`, contadores de anexo por fase, probe com `transport_retries`; separação completa de tempos e métricas por conversa a ampliar |
-| P10 | P1 | Backup/restauração comprovados | Fechado: `scripts/backup_state.py` (manifest sha256, `--verify`, `--restore`, quick_check, recusa destino não-vazio) + 2 testes; ensaio REAL executado (backup do estado vivo → verify → restore em temp, 3 arquivos, ok) e ZIP legado de garantia recusado fail-closed (formato pré-manifest, sem credencial exposta) |
+| P10 | P1 | Backup/restauração comprovados | Fechado (re-fechado na auditoria A2/A3): `scripts/backup_state.py` com resolução de estado IDÊNTICA ao serviço (`MUSE_STATE_DIR` senão raiz do repo — antes apontava `%LOCALAPPDATA%`, que só tem logs), overrides `MUSE_RESPONSES_DB`/`--extra-file`, lista de arquivos esperados na saída, snapshot de UMA leitura + db via backup API SQLite (ponto-no-tempo com WAL vivo) + re-verificação do zip antes de publicar ok, validação JSON do ledger/sessões no restore; ensaio REAL v3: backup do estado vivo (125 arquivos, 5/5 esperados) → verify → restore em temp → quick_check ok + ledger 104 tarefas + cookies/journal/api-key/nodes presentes; 6 testes em `tests/test_backup_restore.py` |
 | P11 | P2 | Cookies, escopo e concorrência entre processos | Limitações aceitas; ampliar só com necessidade |
 | P12 | P2 | Anexos e mídia: matriz de regressões | Fechado na parte determinística: aceitação contada por fase (`attach_stats` em `bridge`, exposta em `/healthz` e snapshot) + 1 teste; ingestão/leitura já em `_MEDIA_STATS`; carga real a ampliar |
 | P13 | P2 | Scripts, Windows e pacote portátil | Fechado na parte determinística: watchdog/soak/bench/monitor/probe/baseline com exit codes testados (15 testes); boot em estado fresh CORRIGIDO (nodes/key/sessões persistem em dir novo) e porta ocupada no Windows CORRIGIDA (pre-flight de bind exclusivo — antes o uvicorn subia por cima silenciosamente); 2 testes de subprocesso real; ANSI e órfãos do launcher já cobertos por `test_muse_facil` |

@@ -36,9 +36,11 @@ media_map.json*
 probe*.json
 
 # relatorio de falha da bateria (G11: preservado no CI via artifact;
-# local, nunca comitar)
+# local, nunca comitar — A7: o nome PADRAO `execucoes.json` tambem e
+# reporte da bateria e fica ignorado junto das variantes)
 execucoes-falha-ci/
 execucoes-*.json
+execucoes.json
 
 # backups de garantia (P10: contem credenciais por proposito — NUNCA
 # comitar nem compartilhar)

@@ -114,6 +114,10 @@ def test_estado_limitado_apos_rodadas_e_cancelamentos(gateway_env):
         # 1 conversa = 1 sessao no mapa + 1 lock
         assert len(server.state["sessions"]) == 1
         assert len(server.state["conv_locks"]) == 1
+        # A5: ledger de evidencias existe e e LIMITADO (LRU de conversas)
+        # — crescimento por rodada no mapa de sessoes reprovado aqui
+        assert len(server.state.get("evidencias", {})) <= \
+            server._EVIDENCIA_MAX_CONVERSAS
         # turn_policy: vocabulario de acoes limita o mapa de decisoes
         assert len(server._TURN_POLICY["decisoes"]) <= 16
 

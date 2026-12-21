@@ -57,11 +57,61 @@ def test_openai_multimodal():
     assert server._review_request(body, "openai") is True
 
 
+def test_openai_multimodal_primeira_linha():
+    # A6: blocks multimodais — a 1a linha nao-vazia do texto manda
+    body = {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "outro assunto"},
+        {"type": "text", "text": JUDGE}]}]}
+    assert server._review_request(body, "openai") is False
+
+
 def test_openai_system_role():
+    # A6: o pedido REAL do juiz e a ULTIMA mensagem user/system. Judge
+    # no system SEGUIDO de fala user comum NAO e revisao (posicao
+    # estrita — eco antigo de system nao bufferiza execucao nova)
     body = {"messages": [
         {"role": "system", "content": JUDGE},
         {"role": "user", "content": "estado"}]}
-    assert server._review_request(body, "openai") is True
+    assert server._review_request(body, "openai") is False
+    # judge como ultima mensagem do request (sem user depois) e revisao
+    body2 = {"messages": [
+        {"role": "user", "content": "estado"},
+        {"role": "system", "content": JUDGE}]}
+    assert server._review_request(body2, "openai") is True
+
+
+def test_openai_citacao_literal_nao_detecta():
+    # A6 (auditoria): user CITA o marcador no meio de uma pergunta
+    # comum — nao e revisao (o modo revisao bloqueia ferramentas; um
+    # falso positivo bloqueia o agente)
+    body = {"messages": [
+        {"role": "user", "content": "estado do objetivo"},
+        {"role": "user",
+         "content": 'Explique a frase "You are now the reviewer" '
+                    "da documentacao."}]}
+    assert server._review_request(body, "openai") is False
+
+
+def test_openai_eco_historico_nao_detecta():
+    # A6 (auditoria): pedido de revisao ANTIGO no historico + execucao
+    # normal depois — a ultima mensagem manda
+    body = {"messages": [
+        {"role": "system", "content": "Confira o teste."},
+        {"role": "user", "content": "estado do objetivo"},
+        {"role": "user", "content": JUDGE},
+        {"role": "assistant", "content": '{"verdict":"continue",'
+                                         '"reason":"falta"}'},
+        {"role": "user", "content": "Agora rode o teste normal."}]}
+    assert server._review_request(body, "openai") is False
+
+
+def test_openai_marcador_no_meio_da_linha_nao_detecta():
+    # marcador dentro de frase (nao abre linha) — nao e revisao
+    body = {"messages": [
+        {"role": "user", "content": "Antes de tudo, lembre: "
+                                    "You are now the reviewer, mas "
+                                    "nao aplique agora."}]}
+    assert server._review_request(body, "openai") is False
 
 
 def test_openai_echo_assistant_nao_detecta():
@@ -179,6 +229,23 @@ def test_next_step_numero_classifica_invalid_type():
     assert final == texto and cat == "invalid_type"
 
 
+def test_next_step_null_classifica_invalid_type():
+    # A4 (auditoria): campo PRESENTE com null e rejeitado pelo decoder
+    # de referencia (Schema.optionalKey so aceita undefined/str) — o
+    # gateway tem que rejeitar o MESMO valor; antes aceitava e o
+    # veredito "valido" morria no juiz como paused
+    texto = '{"verdict":"done","reason":"ok","next_step":null}'
+    final, cat = server._review_verdict_final(texto)
+    assert final == texto and cat == "invalid_type"
+
+
+def test_next_step_ausente_e_valido():
+    # A4: ausente != null — ausente continua valido
+    texto = '{"verdict":"done","reason":"ok"}'
+    final, cat = server._review_verdict_final(texto)
+    assert final == texto and cat == "valid"
+
+
 def test_chaves_extras_sao_permitidas():
     # Schema.Struct de referencia nao e exhaustive
     texto = '{"verdict":"wait","reason":"r","outro":"campo"}'
@@ -200,14 +267,110 @@ def test_prosa_pura_vira_original():
 
 def test_overflow_nao_e_veredito_valido():
     # G06: prefixo truncado contendo {"verdict":"done",...} NAO conta
-    # como valido — overflow e estado explicito
+    # como valido — overflow e estado explicito. A1: a entrega agora e
+    # a NOTA sem JSON (o teste da entrega integral esta em
+    # test_overflow_entrega_nota_sem_json_e_nunca_o_prefixo)
     antes_valido = server._RESCUE["review_valido"]
     antes_overflow = server._RESCUE["review_overflow"]
     texto = '{"verdict":"done","reason":"objetivo completo"}'
     final, cat = server._review_verdict_final(texto, overflow=True)
-    assert final == texto and cat == "overflow"
+    assert final == server._REVIEW_OVERFLOW_NOTE and cat == "overflow"
     assert server._RESCUE["review_valido"] == antes_valido
     assert server._RESCUE["review_overflow"] == antes_overflow + 1
+
+
+def test_overflow_entrega_nota_sem_json_e_nunca_o_prefixo():
+    # A1 (auditoria): prefixo truncado COM objeto completo antes do
+    # corte — o parser do consumidor real (1o { ate ultimo }) aceitaria
+    # o objeto e concluiria o goal. A entrega e a nota fixa SEM par de
+    # chaves: parseVerdict do revisor nao encontra JSON e pausa
+    texto = ('{"verdict":"done","reason":"objetivo completo"}\n\n'
+             '   {"verdict":"continue","reason":"corr')
+    final, cat = server._review_verdict_final(texto, overflow=True)
+    assert cat == "overflow"
+    assert final == server._REVIEW_OVERFLOW_NOTE
+    assert "{" not in final and "}" not in final
+    # o objeto completo que estava no prefixo NAO vazou
+    assert "done" not in final
+
+
+def test_overflow_nota_e_idempotente():
+    # segunda passada sobre a nota (chamadores revalidam o result)
+    final, cat = server._review_verdict_final(
+        server._REVIEW_OVERFLOW_NOTE, overflow=True)
+    assert final == server._REVIEW_OVERFLOW_NOTE and cat == "overflow"
+
+
+# ---------- A5: ledger de evidencias da conversa ----------
+
+def test_ledger_registra_dedup_e_capa():
+    # ledger em estrutura PROPRIA (state["evidencias"]), fora do mapa de
+    # sessoes: criar entrada de sessao por conv_key de continuacao
+    # crescia o estado por rodada (reprovado pelo P14). Estado limitado:
+    # teto por conversa E LRU de conversas.
+    antes = server.state.get("evidencias")
+    server.state["evidencias"] = {}
+    try:
+        r1 = {"id": "c1", "text": "PROVA_SOMA_4: teste 2 + 2 = 4 passou."}
+        server._registrar_evidencias("conv-1", [r1])
+        # reemissao do MESMO result (cliente reenvia historico) nao duplica
+        server._registrar_evidencias("conv-1", [dict(r1)])
+        server._registrar_evidencias("conv-1",
+                                     [{"id": "c2",
+                                       "text": "outro resultado"}])
+        leds = server.state["evidencias"]["conv-1"]
+        assert len(leds) == 2 and leds[0].startswith("PROVA_SOMA_4")
+        # mapa de sessoes NAO e tocado pelo ledger
+        assert "conv-1" not in (server.state.get("sessions") or {})
+        # item gigante truncado no teto por item
+        server._registrar_evidencias("conv-1",
+                                     [{"id": "c3", "text": "x" * 5000}])
+        assert len(server.state["evidencias"]["conv-1"][2]) == \
+            server._EVIDENCIA_ITEM_MAX_CHARS
+        # lista capada: evict do mais antigo
+        for i in range(server._EVIDENCIA_MAX_ITENS + 2):
+            server._registrar_evidencias(
+                "conv-1", [{"id": f"c{i}", "text": f"res-{i}"}])
+        leds = server.state["evidencias"]["conv-1"]
+        assert len(leds) == server._EVIDENCIA_MAX_ITENS
+        assert leds[-1] == f"res-{i}"
+        # LRU de conversas: teto duro de conversas retidas (P14)
+        for i in range(server._EVIDENCIA_MAX_CONVERSAS + 3):
+            server._registrar_evidencias(
+                f"conv-lru-{i}", [{"id": "x", "text": f"ev-{i}"}])
+        evs = server.state["evidencias"]
+        assert len(evs) == server._EVIDENCIA_MAX_CONVERSAS
+        # mais antigas evictadas, mais recentes retidas
+        assert "conv-lru-0" not in evs
+        assert f"conv-lru-{server._EVIDENCIA_MAX_CONVERSAS + 2}" in evs
+    finally:
+        if antes is None:
+            server.state.pop("evidencias", None)
+        else:
+            server.state["evidencias"] = antes
+
+
+def test_ledger_injeta_no_prompt_e_cama_vazio():
+    prompt = "corpo do prompt de revisao"
+    antes = server.state.get("evidencias")
+    server.state["evidencias"] = {
+        "conv-1": ["PROVA_SOMA_4: ok."], "conv-2": ["", "   "]}
+    try:
+        injetado = server._acrescenta_evidencias_ao_prompt(prompt, "conv-1")
+        assert injetado.startswith(prompt)
+        assert "PROVA_SOMA_4" in injetado
+        assert "evidence ledger" in injetado
+        # ledger so de strings vazias: prompt intacto
+        assert server._acrescenta_evidencias_ao_prompt(
+            prompt, "conv-2") == prompt
+        # sem ledger (sessao nova/sem tool results): prompt intacto
+        assert server._acrescenta_evidencias_ao_prompt(
+            prompt, "conv-inexistente") == prompt
+    finally:
+        if antes is None:
+            server.state.pop("evidencias", None)
+        else:
+            server.state["evidencias"] = antes
 
 
 # ---------- G01/G10: rejeicao de invoke bloqueado ----------

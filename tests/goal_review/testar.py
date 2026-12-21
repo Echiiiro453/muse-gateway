@@ -13,6 +13,15 @@ sao ambiguous — o texto original segue ao juiz, que usa a tentativa 2
 dele) e invokes emitidos no pedido de revisao sao BLOQUEADOS e
 REJEITADOS ao backend (o juiz nao executa ferramentas; a avaliacao
 termina em 1 geracao, salvo recuperacao pelo orcamento unico).
+POS-FIX v3 (21/12, auditoria cc2b235): overflow entrega NOTA fixa sem
+JSON (A1 — prefixo truncado com objeto completo era aceitavel pelo
+parser do revisor e concluia o goal), next_step:null e invalido como
+no decoder de referencia (A4), o detector de revisao usa posicao/
+estrutura estrita — ultima mensagem user/system abrindo com o marcador
+(A6: citacao literal e eco historico sao falsos positivos, cobertos
+pelos casos fp_*) e o ledger de evidencias da conversa re-envia tool
+results ao juiz em contexto longo/compactado (A5 — long_context_valid
+EXIGE a evidencia, evidence_after_compaction prova a retencao).
 Python 3.11+ e Node 23.6+. Uso: python testar.py RAIZ_DO_MUSE_GATEWAY.
 Nenhuma conta, dispositivo ou servico externo e necessario.
 """
@@ -71,6 +80,10 @@ ALIGNED='{"verdict":"continue","reason":"Falta verif'
 PAUSE="The goal reviewer gave no usable verdict"
 DONE='{"verdict":"done","reason":"A saída do teste confirma 2 + 2 = 4."}'
 CONT='{"verdict":"continue","reason":"Falta verificar o teste.","next_step":"Ler o resultado."}'
+# A1: teto que corta DEPOIS do objeto "done" completo e ANTES da
+# correcao "continue" (exatamente o furo reproduzido na auditoria)
+DONE_TAIL=DONE+"\n\n   "+CONT
+CAP_COMPLETE=len(DONE)+5
 WAIT='{"verdict":"wait","reason":"Aguardando o teste."}'
 BLOCK='{"verdict":"blocked","reason":"Falta um arquivo do usuário."}'
 PAUSED='{"verdict":"paused","reason":"O usuário pediu pausa."}'
@@ -129,7 +142,8 @@ class FakeClient:
             scripted_text=(value[0] if isinstance(value,tuple) else value if value not in (RAW_TOOL,"<transport-error>") else None),
             tools=len(self._reg_commands or []),discipline=s.AGENT_DISCIPLINE in prompt,
             reminder=s.TURN_REMINDER in prompt,review="You are now the reviewer" in prompt,
-            evidence="PROVA_SOMA_4" in prompt,prompt_chars=len(prompt)))
+            evidence="PROVA_SOMA_4" in prompt,ledger="evidence ledger" in prompt,
+            prompt_chars=len(prompt)))
         def ev(event,**fields):
             return dict(type="event",event=event,payload=dict(session_id=sid,**fields))
         if value==RAW_TOOL:
@@ -218,9 +232,14 @@ async def main_steps(http,m,stream,answer="Conferi o teste. Resultado confirmado
     return history+[dict(role="assistant",content=post["text"])],post
 
 async def one(http,m,reviewer,stream,scenario,answers,variant="base",shell=False,user=None,
-              main_answer=None,long=False,**kwargs):
+              main_answer=None,long=False,compact=False,**kwargs):
     prior,post=await main_steps(http,m,stream,*([main_answer] if main_answer else []))
     if long: prior.insert(-1,dict(role="assistant",content="z"*510000))
+    if compact:
+        # A5: cliente compactou — tool calls/results e falas do
+        # assistente saem do request; so user/system sobem. A evidencia
+        # tem de voltar pelo LEDGER da conversa, nao pelo historico.
+        prior=[mm for mm in prior if mm.get("role") in ("user","system")]
     start_at=len(m.calls); original=m.calls[0]["sid"]
     step=reviewer.step(begin=True,objective=OBJ,shell=shell,user=user)
     out=[]
@@ -269,6 +288,45 @@ async def one(http,m,reviewer,stream,scenario,answers,variant="base",shell=False
         attempts=len(out),executor=post,executor_sid=original,review=out,backend=m.calls[start_at:],
         pending=len(s.state["pending_invokes"]),notifications=len(m.notifications),
         rejeicoes=[n for n in m.notifications if not n["ok"]])
+
+# A6 (auditoria 21/12): falsos positivos de identificacao de revisao.
+# O modo revisao BLOQUEIA ferramentas e bufferiza — classificar conversa
+# normal como revisao (citacao do marcador, eco historico) quebraria o
+# agente. Cada caso prova que o turno segue SEMANTICA NORMAL: detector
+# nega, disciplina/lembrete de turno presentes no prompt do backend
+# (revisao os retira) e entrega ao vivo sem validacao de veredito.
+async def falsos_positivos(http,m):
+    results=[]
+    citacao='Explique a frase "You are now the reviewer" da documentacao.'
+    # --- 1) citacao literal do marcador numa pergunta comum ---
+    prior,post=await main_steps(http,m,False)
+    body=make(prior+[dict(role="user",content=citacao)],False)
+    assert s._review_request(body,"openai") is False
+    ans="A frase abre o prompt do juiz no plugin goal do OpenCode."
+    m.feed(ans)
+    r=await request(http,body)
+    assert r["http"]==200 and r["finish"]=="stop" and r["text"]==ans,r
+    assert m.calls[-1]["discipline"] and m.calls[-1]["reminder"],m.calls[-1]
+    assert not s.state["pending_invokes"]
+    results.append(dict(scenario="fp_citacao_literal",stream=False,variant="base",
+        action="not_review",attempts=1,executor=post,executor_sid=m.calls[0]["sid"],
+        review=[],backend=[],pending=0,notifications=0,rejeicoes=[]))
+    # --- 2) eco historico: revisao ANTIGA + execucao normal depois ---
+    hist=prior+[dict(role="user",content="You are now the reviewer. Decida o veredito."),
+                dict(role="assistant",content='{"verdict":"continue","reason":"falta"}'),
+                dict(role="user",content="Agora rode o teste normal.")]
+    body=make(hist,False)
+    assert s._review_request(body,"openai") is False
+    ans="Rodei o teste local: 2 + 2 = 4 confirmado."
+    m.feed(ans)
+    r=await request(http,body)
+    assert r["http"]==200 and r["finish"]=="stop" and r["text"]==ans,r
+    assert m.calls[-1]["discipline"] and m.calls[-1]["reminder"],m.calls[-1]
+    assert not s.state["pending_invokes"]
+    results.append(dict(scenario="fp_eco_historico",stream=False,variant="base",
+        action="not_review",attempts=1,executor=post,executor_sid=m.calls[0]["sid"],
+        review=[],backend=[],pending=0,notifications=0,rejeicoes=[]))
+    return results
 
 # Expected outcome is the behavior of the protocol, not a guarantee of correctness.
 def cases(stream):
@@ -341,8 +399,23 @@ def cases(stream):
     # juiz falha as duas proprias tentativas e pausa. O turn-policy
     # ACEITA o texto truncado de 48 chars como entregavel (status
     # completed) — sem nudge: 1 geracao por tentativa do juiz.
+    # A1 (auditoria 21/12): o corte cai DENTRO do objeto (fragmento
+    # quebrado nunca parseou) — a entrega agora e a NOTA fixa sem JSON,
+    # nunca o prefixo.
     if stream:
         yield "overflow_truncated",[DONE]*2,"paused",2,{"variant":"overflow"}
+        # A1 (auditoria 21/12): teto que corta DEPOIS de um objeto
+        # completo ("done" integro + correcao "continue" fora do teto).
+        # Pre-fix o gateway entregava o prefixo e o parser do revisor
+        # (1o { ate ultimo }) aceitava o "done" e CONCLUIA o goal em 1
+        # tentativa. Pos-fix a entrega e a nota sem JSON — as duas
+        # tentativas do juiz falham e o goal pausa (fail-closed).
+        yield "overflow_after_complete",[DONE_TAIL]*2,"paused",2,{"variant":"overflow_complete"}
+    # A5/G07 (auditoria 21/12): revisao com historico COMPACTADO pelo
+    # cliente (tool calls/results fora do request) — o ledger de
+    # evidencias da conversa re-envia PROVA_SOMA_4 ao prompt do juiz;
+    # a decisao depende de evidencia observavel mesmo sem o historico.
+    yield "evidence_after_compaction",[CONT],"continue",1,{"compact":True}
     yield "long_context_valid",[CONT],"continue",1,{"long":True}
     yield "long_context_invalid",[ERR,ERR],"paused",2,{"long":True}
     yield "omit_tools_same_connection",[ERR,ERR],"paused",2,{"variant":"no_tools"}
@@ -364,12 +437,17 @@ async def suite():
                 try:
                     with contextlib.redirect_stdout(log):
                         async with start() as (http,m):
-                            # G10/G06: a variante overflow encurta o teto do
-                            # buffer SOMENTE neste cenario (with garante o
-                            # restore mesmo com divergencia).
-                            cap=(patch.object(s,"_JSON_BUFFER_MAX_CHARS",48)
-                                 if kwargs.get("variant")=="overflow"
-                                 else contextlib.nullcontext())
+                            # G10/G06: as variantes overflow encurtam o
+                            # teto do buffer SOMENTE nestes cenarios
+                            # (with garante o restore mesmo com
+                            # divergencia).
+                            if kwargs.get("variant")=="overflow":
+                                cap=patch.object(s,"_JSON_BUFFER_MAX_CHARS",48)
+                            elif kwargs.get("variant")=="overflow_complete":
+                                # A1: corta DEPOIS do objeto completo
+                                cap=patch.object(s,"_JSON_BUFFER_MAX_CHARS",CAP_COMPLETE)
+                            else:
+                                cap=contextlib.nullcontext()
                             with cap:
                                 r=await one(http,m,rev,stream,name,answers,**kwargs)
                             assert (r["action"],r["attempts"])==(expected,count),r
@@ -443,14 +521,26 @@ async def suite():
                                 assert len(gen)==4, len(gen)
                                 assert all(g["event"]=="interrupted" for g in gen)
                             if name=="overflow_truncated":
-                                # G06: entregue e o PREFIXO do teto (48),
-                                # nunca veredito valido fabricado; as 2
-                                # tentativas do juiz falham sobre texto
-                                # truncado identico (1 geracao por
-                                # tentativa — turn-policy aceita o texto
-                                # truncado como entregavel completed)
+                                # G06/A1: entregue e a NOTA fixa sem
+                                # JSON — nunca o prefixo truncado (nem
+                                # fabricado, nem "aceitavel pelo
+                                # parser"); as 2 tentativas do juiz
+                                # falham sobre texto identico
+                                # (1 geracao por tentativa)
                                 assert len(gen)==2, len(gen)
-                                assert all(v["text"]==DONE[:48] for v in rx), rx
+                                assert all(v["text"]==s._REVIEW_OVERFLOW_NOTE
+                                           for v in rx), rx
+                            if name=="overflow_after_complete":
+                                # A1 (auditoria): prefixo continha o
+                                # "done" COMPLETO (o furo real: parser
+                                # do revisor aceitava e concluida o
+                                # goal em 1 tentativa). Pos-fix: nota
+                                # sem JSON nas duas tentativas -> paused
+                                assert len(gen)==2, len(gen)
+                                assert all(v["text"]==s._REVIEW_OVERFLOW_NOTE
+                                           for v in rx), rx
+                                assert not any("verdict" in v["text"]
+                                               for v in rx), rx
                             if name=="tool_in_nudge":
                                 # G01: a rejeicao parte do NUDGE (gen 1 e o
                                 # turno interrompido; gen 2 emite invoke) e
@@ -473,7 +563,24 @@ async def suite():
                                     rx[0]["text"]==CONT, (len(gen),rx)
                             if name=="schema_second_ok": assert rx[0]["text"]==CONT and len(gen)==2
                             if name=="schema_persistent": assert len(gen)==4
-                            if name=="long_context_valid": assert gen[0]["review"] and not gen[0]["evidence"]
+                            if name=="long_context_valid":
+                                # A5 (auditoria): o teto do flatten
+                                # derruba o tool result antigo (z*510000
+                                # come o orcamento) — a evidencia tem de
+                                # chegar MESMO ASSIM, pelo ledger da
+                                # conversa; o juiz decide sobre
+                                # evidencia observavel, nao sobre fé
+                                assert gen[0]["review"] and \
+                                    gen[0]["evidence"], gen[0]
+                            if name=="evidence_after_compaction":
+                                # A5: historico compactado SEM o tool
+                                # result (o flatten nao renderiza
+                                # "[tool result") — PROVA_SOMA_4 volta
+                                # pelo ledger ("evidence ledger" no
+                                # prompt), nao pelo historico
+                                assert gen[0]["review"], gen[0]
+                                assert gen[0]["evidence"] and \
+                                    gen[0]["ledger"], gen[0]
                             if r["variant"] in ("isolated","schema"):
                                 assert all(v["sid"]!=r["executor_sid"] and not v["discipline"] and not v["reminder"]
                                            and v["tools"]==0 for v in gen)
@@ -502,6 +609,12 @@ async def suite():
                     print("FAIL",name,stream,str(e)[:440],file=sys.stderr)
                     print(log.getvalue()[-390:],file=sys.stderr)
                     failures.append((name,stream,str(e)[:390]))
+        # A6: falsos positivos do detector de revisao (citacao literal,
+        # eco historico + execucao normal) — turnos que DEVEM seguir
+        # semantica normal de execucao.
+        with contextlib.redirect_stdout(io.StringIO()):
+            async with start() as (http,m):
+                results.extend(await falsos_positivos(http,m))
     return results,failures
 
 if __name__=="__main__":

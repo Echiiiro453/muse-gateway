@@ -1708,3 +1708,105 @@ push do commit + CI verde + sondas pos-deploy (push proibido nesta
 tarefa); 12.3 ciclo no OpenCode instalado; 12.4 carga 30/60/150 min;
 P05 consumidor real do envelope; P06/P07 capacidade/integracao
 combinada em conta real; P14 TTFT/throughput com conta real.
+
+## Auditoria do resultado (21/12, sobre cc2b235) — achados A1-A7 corrigidos
+
+Auditoria independente reproduziu 5 falhas funcionais (A1, A3, A4, A5,
+A6) e apontou 2 fragilidades de processo (A2 ensaio em diretorio
+errado, A7 coleta de relatorio de falha). Correcoes nesta rodada, com
+a reproducao de cada achado coberta por teste:
+
+A1 (ALTO — overflow concluia o goal): o gateway contava overflow mas
+ENTREGAVA o prefixo truncado ao consumidor; quando o corte caia depois
+de um objeto JSON COMPLETO (veredito "done" integro + correcao fora do
+teto), o parser do revisor real (1o { ate ultimo }) aceitava o objeto
+e completava o goal em 1 tentativa. Correcao: overflow entrega a nota
+fixa `_REVIEW_OVERFLOW_NOTE` (sem nenhum par de chaves — nada
+parseavel como veredito) em TODOS os pontos de entrega (motor stream/
+no-stream, continuacao, e o caminho schema/json_object do
+_json_finalize); `result["review_overflow"]` carrega o estado ate os
+adaptadores; texto limpo de recuperacao por nudge nao e tainted
+(guarda `not nudge_entregou`). Bateria: `overflow_truncated` passa a
+exigir a nota e NOVO cenario `overflow_after_complete` (teto corta
+depois do objeto completo) — pre-fix: complete/1; pos-fix: paused/2.
+
+A2 (ALTO — "backup do estado vivo" so tinha logs): o default do
+backup era `%LOCALAPPDATA%\muse-gateway` (pasta de LOGS do launcher);
+o estado real do servico (sem MUSE_STATE_DIR) mora ao lado do
+server.py (raiz do repo). Correcao: `_estado_padrao()` replica a
+resolucao do servico (`MUSE_STATE_DIR`, senao raiz do repo), respeita
+`MUSE_RESPONSES_DB` e aceita `--extra-file` (cookies/estado externo);
+saida lista os arquivos esperados (db/ledger/sessions/api-key/nodes)
+e exclui codigo/artefatos (DIRETORIOS_FORA: .git, caches, venv).
+Ensaio REAL refeito: backup do estado vivo (125 arquivos, 8.3 MB,
+5/5 esperados, db via backup API) -> verify ok -> restore em temp ->
+quick_check "ok", ledger 104 tarefas, sessions/cookies/journal/
+api-key/nodes presentes; artefatos com credencial apagados do temp.
+
+A3 (ALTO — ok=true com zip inconsistente): cada arquivo era lido DUAS
+vezes (checksum e depois zip); mutacao entre leituras produzia
+manifest de uma versao e conteudo de outra — `cmd_verify` no zip
+recem-criado dava exit 1 DEPOIS de ok=true publicado. Correcao: um
+unico snapshot por arquivo (bytes_no_zip alimenta manifest E zip),
+db SQLite vivo via backup API (ponto-no-tempo consistente com escrita
+WAL concorrente; sidecars do db vivo fora do zip, snapshot
+auto-contido) e REVERIFICACAO do zip temporario contra o proprio
+manifest ANTES do os.replace/ok=true. Testes: manifest descreve bytes
+arquivados mesmo com fonte mutada depois; db com escritor WAL
+concorrente restaura consistente (verify ok, quick_check ok, linhas
+do ponto-no-tempo presentes, sidecars ausentes).
+
+A4 (MEDIO — contrato divergia do juiz): gateway aceitava
+`next_step: null`; o decoder de referencia (Schema.optionalKey) rejeita
+null so aceita ausente/string — veredito "valido" morria no juiz como
+paused. Correcao: `_review_valida_objeto` distinguindo campo ausente
+de presente com null (null => invalid_type). Unitarios para null,
+ausente e numero.
+
+A5 (MEDIO — G07 tinha a perda de evidencia CODIFICADA): o cenario
+`long_context_valid` EXIGIA `not gen[0]["evidence"]` — em contexto
+longo o flatten derruba tool results antigos e o juiz decidia sem
+evidencia observavel. Correcao: ledger de evidencias por conv_key
+(`_registrar_evidencias`: dedup, teto 8 itens x 2000 chars, LRU de 32
+conversas) registrado nos turnos com tool results; prompt de revisao
+re-envia o ledger (`[evidence ledger] ... DATA`) quando o historico ja
+nao contem os resultados. `long_context_valid` agora EXIGE a evidencia;
+NOVO `evidence_after_compaction` (request compactado SEM tool results —
+a prova volta pelo ledger, rotulada "evidence ledger" no prompt).
+Design corrigido NO MEIO da rodada: a 1a versao criava entrada no mapa
+de sessoes por conv_key — continuacoes sinteticas do P14 (primeira
+mensagem user diferente por continuação) criavam 60 entradas de sessao
+(reprovado pelo teste de crescimento). Versao final usa estrutura
+PROPRIA limitada (state["evidencias"], LRU 32 conversas) e NAO toca no
+mapa de sessoes; P14 ganhou assercao nova do teto. Vida util: enquanto
+o processo vive (a revisao acontece na conversa ativa do mesmo processo
+que viu as tools); apos restart o juiz SEM evidencia declara
+insuficiencia (fail-safe), nunca fabrica veredito. Limite honesto: o
+ledger cobre o que o gateway VIU nesta conversa; compactacao ANTES de
+qualquer turno com tools nao tem evidencia retida (nada a reter).
+
+A6 (MEDIO — falsos positivos do detector): substring do marcador nas
+ultimas 4 mensagens classificava como revisao (a) citacao literal
+("Explique a frase \"You are now the reviewer\"...") e (b) eco
+historico (revisao antiga seguida de execucao normal) — o modo revisao
+BLOQUEIA ferramentas, um falso positivo quebrava o agente. Correcao:
+sinal estrutural — SOMENTE a ultima mensagem user/system do request
+(o prompt do juiz e a mensagem final) e a PRIMEIRA linha nao-vazia
+deve comecar com o marcador (judge.txt linha 1, vendido do plugin);
+anthropic mantem o campo system dedicado. Bateria: NOVOS casos
+`fp_citacao_literal` e `fp_eco_historico` (detector nega + disciplina/
+lembrete PRESENTES no prompt do backend + entrega ao vivo). Unitarios
+para citacao, eco, marcador no meio de frase e blocks multimodais.
+
+A7 (BAIXO — relatorio de falha do CI perdido): a bateria grava
+`execucoes.json` (sufixo random so se ja existir) e o coletor copiava
+so `execucoes-*.json` — uma falha real de CI perdia o relatorio
+completo no cleanup do temp. Correcao: coletor inclui o nome padrao
+EXPLICITAMENTE (funcao `coletar_relatorios` testavel), 2 unitarios do
+caminho de falha (nome padrao + variante copiados; sem relatorio = no-op)
+e `.gitignore` passa a ignorar `execucoes.json` tambem.
+
+Total da bateria: 50 cenarios / 100 verificacoes (48 antigos + 2 novos
+de overflow/evidencia x 2 streams - 2 stream-only + 2 falsos
+positivos). 95 -> 100 no wrapper pytest.
+
