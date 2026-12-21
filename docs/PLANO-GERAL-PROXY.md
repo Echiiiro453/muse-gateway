@@ -105,6 +105,22 @@ Falta para fechar sua entrega:
     (fixture de metrics agora reseta também `AUTH_REJEITADA`/marker state)
     e fix do wrapper do probe de anexos (client sem `_send` não quebra o
     cenário) — ambos achados pela própria suite completa.
+11. Feito — P10 ensaio REAL: `backup_state.py` fez backup do estado vivo
+    (3 arquivos), `--verify` ok (checksums), `--restore --into` temp ok
+    (quick_check sem-db correto); ZIP legado de garantia (4662cdb,
+    pré-manifest) recusado fail-closed — comportamento documentado.
+12. Feito — P13 Windows real, 2 bugs reais corrigidos: (a) boot em
+    dir de estado NOVO/restaurado crashava no lifespan
+    (`gateway-nodes.json` em dir inexistente) — nodes/key/sessões/
+    presence agora persistem com mkdir; (b) porta ocupada no Windows
+    NÃO dava erro (uvicorn com SO_REUSEADDR fazia segundo bind sobre
+    o holder vivo) — pre-flight de bind exclusivo com mensagem clara
+    e exit 1. 2 testes de subprocesso real (`tests/test_p13_windows.py`).
+13. Feito — P14 determinístico: `scripts/measure_baseline.py` (hermético,
+    JSON de números, comparável entre builds, 3 testes de exit/JSON) +
+    teste de crescimento `tests/test_p14_growth.py` (120 rodadas + 30
+    cancelamentos mid-stream sem crescimento) + baseline local registrado
+    em `docs/performance-notes.md` (p50 1.39 ms/rodada, 100 amostras).
 
 Na conferência usada para este documento, `HEAD` estava um commit à frente da referência local `origin/main`; a consulta de CI desse SHA não retornou execução. Isso não autoriza declarar o commit validado remotamente.
 
@@ -157,11 +173,11 @@ Histórico disponível: suíte v2 com 1141 testes passando e 3 pulados; bateria 
 | P07 | P1 | Compactação concorrente com goals/tarefas | Fechado na parte determinística: 2 compactações serializadas pela trava, pool cheio sem tocar pendência, resumo truncado entregue como veio (3 testes novos); integração combinada real a validar |
 | P08 | P1 | Erros e parâmetros das APIs | Fechado: shape por protocolo em toda negação (guard + handlers), `x-request-id`, inventário de parâmetros nos READMEs; SDKs reais reconhecem 401/404/400 e agora 429 (`RateLimitError`) — 61 passed no contrato SDK |
 | P09 | P1 | Observabilidade geral e identidade do build | Parcial: `build_sha`, `TIMING` pool/backend, tripwire `novos_no_prefixo`, contadores de anexo por fase, probe com `transport_retries`; separação completa de tempos e métricas por conversa a ampliar |
-| P10 | P1 | Backup/restauração comprovados | Fechado na parte determinística: `scripts/backup_state.py` (manifest sha256, `--verify`, `--restore`, quick_check, recusa destino não-vazio) + 2 testes; ensaio com estado real a executar |
+| P10 | P1 | Backup/restauração comprovados | Fechado: `scripts/backup_state.py` (manifest sha256, `--verify`, `--restore`, quick_check, recusa destino não-vazio) + 2 testes; ensaio REAL executado (backup do estado vivo → verify → restore em temp, 3 arquivos, ok) e ZIP legado de garantia recusado fail-closed (formato pré-manifest, sem credencial exposta) |
 | P11 | P2 | Cookies, escopo e concorrência entre processos | Limitações aceitas; ampliar só com necessidade |
 | P12 | P2 | Anexos e mídia: matriz de regressões | Fechado na parte determinística: aceitação contada por fase (`attach_stats` em `bridge`, exposta em `/healthz` e snapshot) + 1 teste; ingestão/leitura já em `_MEDIA_STATS`; carga real a ampliar |
-| P13 | P2 | Scripts, Windows e pacote portátil | Parcial: watchdog/soak/bench/monitor/probe com exit codes testados (12 testes em `tests/test_scripts_exit.py`); porta ocupada, ANSI e fechamento de janela exigem Windows real |
-| P14 | P2 | Desempenho e crescimento de estado | Pendente: medições atuais a executar |
+| P13 | P2 | Scripts, Windows e pacote portátil | Fechado na parte determinística: watchdog/soak/bench/monitor/probe/baseline com exit codes testados (15 testes); boot em estado fresh CORRIGIDO (nodes/key/sessões persistem em dir novo) e porta ocupada no Windows CORRIGIDA (pre-flight de bind exclusivo — antes o uvicorn subia por cima silenciosamente); 2 testes de subprocesso real; ANSI e órfãos do launcher já cobertos por `test_muse_facil` |
+| P14 | P2 | Desempenho e crescimento de estado | Fechado na parte determinística: `scripts/measure_baseline.py` (hermético, JSON, comparável entre builds) + teste de crescimento (120 rodadas + 30 cancelamentos sem crescimento); baseline local registrado em `docs/performance-notes.md` (p50 1.39 ms/rodada, overhead do proxy); TTFT/throughput com conta real permanece operacional |
 | P15 | P2 | Documentação, configuração e dependências | Fechado: `requirements-dev.txt` (httpx/openai/anthropic/pytest) + CI atualizado; Dockerfile só com `requirements.txt`; defaults/conf flags conferidos × código × READMEs; ações de CI revisadas (sem mudança necessária) |
 | O01–O04 | Opcional | Novas funcionalidades | Não necessárias para corrigir goals |
 

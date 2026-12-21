@@ -1633,3 +1633,78 @@ Pendencias OPERACIONAIS (nao executadas aqui, agora concentradas):
 consumidor real; P06/P07 capacidade/integracao combinada; P10 ensaio
 do ZIP real (credenciais — privado); P14 medicoes; P13 porta ocupada/
 ANSI/janela no Windows real; CI do SHA (push proibido nesta tarefa).
+
+## PLANO-GERAL-PROXY rodada 3 (21/12, sobre 5fa74ce, sem push)
+
+Terceira onda: fecha as ultimas parcelas deterministicas de P10/P13/P14
+que a rodada 2 deixou como pendencia. Duas descobertas reais do
+Windows exercitadas em subprocesso.
+
+P10 — ensaio real de backup/restauracao (fechado):
+- `backup_state.py --out` sobre o ESTADO VIVO do servico (default
+  LOCALAPPDATA\muse-gateway): 3 arquivos, manifest com sha256.
+- `--verify` ok; `--restore --into` em diretorio novo ok (json
+  "sqlite": "sem-db" correto — o estado vivo ainda nao tem responses
+  db; o caminho com db + quick_check esta coberto por
+  tests/test_backup_restore.py).
+- ZIP legado de garantia (muse-gateway-garantia-20261221-115005,
+  gerado em 4662cdb ANTES do manifest) recusado fail-closed:
+  "manifest.json ausente no backup", exit 1, nenhuma credencial
+  exposta. Documentado: ZIPs pre-P10 nao sao verificaveis pela
+  ferramenta nova (por design — verificação exige manifest).
+
+P13 — Windows real, dois bugs REAIS corrigidos:
+- (a) Boot em dir de estado NOVO/restaurado crashava no lifespan:
+  `_load_node_ids` fazia write_text em diretorio inexistente
+  ("Application startup failed" ANTES do bind). Corrigido com mkdir
+  (parents) nos 4 escritores de estado: nodes (crash), sessions e
+  api-key (falha silenciosa — key regerada a cada restart quebraria
+  clientes) e presence-node (node novo por restart acumularia
+  devices na conta). Journal/media-map/ledger/response-store/marcadores
+  ja tinham mkdir proprio (verificados um a um).
+- (b) Porta ocupada no Windows NAO produzia erro nenhum: uvicorn pede
+  SO_REUSEADDR e no Windows isso permite o segundo bind sobre porta
+  em uso (comprovado: holder vivo durante o boot, gateway subiu
+  "running" por cima, trafego indeterminado). Pre-flight de bind
+  EXCLUSIVO (SO_EXCLUSIVEADDRUSE no Windows / REUSEADDR+fail no POSIX)
+  no main(): mensagem clara com a porta + exit 1 antes de servir.
+- tests/test_p13_windows.py (novo, 2 testes de subprocesso REAL):
+  boot fresh abre porta, cria os 3 arquivos e responde 401 sem key
+  (hermetico: prewarm/watchdog/keepalive/media desligados, zero rede);
+  porta ocupada encerra com "ocupada" + a porta na mensagem, exit 1,
+  e NUNCA chegou a "Uvicorn running".
+- ANSI da linha de prontidao e fechamento sem orfao do launcher ja
+  cobertos por tests/test_muse_facil.py (fakes; comportamento
+  inalterado nesta rodada).
+
+P14 — medicoes (fechado na parte deterministica):
+- scripts/measure_baseline.py (novo): baseline hermetico do overhead
+  do proprio proxy com backend simulado (state em temp ANTES do
+  import server; journal/prewarm/watchdog/keepalive off; zero rede e
+  zero HTTP). Mede rodada completa (request ate ultimo item SSE),
+  cancelamentos mid-stream e estado final; saida JSON de uma linha
+  com NUMEROS apenas; comparavel entre builds com mesma amostra.
+- tests/test_scripts_exit.py: +3 testes (--help rc 0, --rounds 0 rc 2,
+  rodada pequena rc 0 com JSON limpo, sem conteudo de conversa) —
+  15 passed no arquivo.
+- tests/test_p14_growth.py (novo): 60 rodadas de texto + 60 com
+  invoke resolvido por continuacao + 30 cancelamentos REAIS no meio
+  do stream (generator cede o loop por evento) => pending_invokes
+  vazio, _BG_TASKS vazio, pool limitado pelos slots, 1 conversa = 1
+  sessao/lock, decisoes do turn_policy limitadas pelo vocabulario.
+- Baseline local registrado em docs/performance-notes.md (Windows 10,
+  Python 3.12.10, 100 amostras: p50 1.39 ms, p95 1.46 ms, max 3.51 ms
+  por rodada — APENAS overhead do proxy; TTFT real exige conta e
+  segue operacional).
+
+Validacao da rodada 3: subsets executados (p13_windows 2, p14_growth 1,
+scripts_exit 15, probe 58); suite completa reexecutada apos as ultimas
+edicoes: 1234 passed / 3 skipped; bateria 95 verificacoes / 0
+divergencias de temp FORA do repo (raiz limpa); py_compile OK nos
+arquivos tocados.
+
+Pendencias OPERACIONAIS restantes (exigem acao externa a esta sessao):
+push do commit + CI verde + sondas pos-deploy (push proibido nesta
+tarefa); 12.3 ciclo no OpenCode instalado; 12.4 carga 30/60/150 min;
+P05 consumidor real do envelope; P06/P07 capacidade/integracao
+combinada em conta real; P14 TTFT/throughput com conta real.

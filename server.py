@@ -1167,6 +1167,10 @@ def _save_sessions() -> None:
     tmp = SESSIONS_FILE.with_name(
         f"sessions.{uuid.uuid4().hex[:8]}.tmp")
     try:
+        # P13: estado em dir novo (instalacao/restauracao) persiste em
+        # vez de degradar silenciosamente (sessoes reabririam on-demand
+        # a cada restart)
+        SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=True),
                        encoding="utf-8")
         os.replace(tmp, SESSIONS_FILE)
@@ -1292,6 +1296,10 @@ def _load_node_ids(max_conns: int) -> list[str]:
         changed = True
     nodes = nodes[:max_conns]
     if changed:
+        # P13 (Windows real): state dir NOVO/restaurado pode nao existir
+        # ainda — sem mkdir, o primeiro boot crashava no lifespan
+        # ("Application startup failed") antes mesmo do bind da porta.
+        NODES_FILE.parent.mkdir(parents=True, exist_ok=True)
         NODES_FILE.write_text(json.dumps({"nodes": nodes}, indent=2),
                               encoding="utf-8")
     return nodes
@@ -8386,6 +8394,9 @@ def main() -> None:
         api_key = secrets.token_urlsafe(24)
         api_key_fresh = True
         try:
+            # P13: dir de estado novo precisa existir p/ a key persistir
+            # (senao cada restart gerava uma nova e quebrava clientes)
+            API_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
             API_KEY_FILE.write_text(api_key, encoding="utf-8")
             if os.name == "posix":
                 # S6 do review seguranca: umask padrao cria 0644 — qualquer
@@ -8403,6 +8414,30 @@ def main() -> None:
               "(nao impressa aqui para nao vazar em logs)", flush=True)
     print("[startup] auth: Bearer/x-api-key obrigatoria; "
           "hosts permitidos: 127.0.0.1, localhost", flush=True)
+
+    # P13 (Windows real): uvicorn pede SO_REUSEADDR, e no Windows isso
+    # PERMITE o segundo bind sobre porta ja ocupada (dois processos
+    # "saudaveis" com trafego indeterminado, sem erro nenhum). Pre-
+    # flight de bind EXCLUSIVO: se a porta nao estiver livre AGORA,
+    # falha com mensagem clara e exit 1 (prova no holder vivo:
+    # antes do fix o gateway subia por cima silenciosamente).
+    import socket as _socket
+    probe = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    try:
+        if os.name == "nt":
+            probe.setsockopt(_socket.SOL_SOCKET,
+                             _socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            probe.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        probe.bind((args.host, args.port))
+    except OSError as e:
+        print(f"[gateway] porta {args.port} ocupada ou indisponivel em "
+              f"{args.host}: {e}", flush=True)
+        print("[gateway] feche o processo que usa a porta ou escolha "
+              "outra com --port / PORT", flush=True)
+        raise SystemExit(1)
+    finally:
+        probe.close()
 
     import uvicorn
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

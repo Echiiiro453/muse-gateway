@@ -141,3 +141,37 @@ Backend think time dominates warm-turn latency and is not fixable
 client-side. Gateway-side cold-start cost (connection AND session
 setup) is now handled by the standby pre-warm; the residual
 first-turn penalty (~2 s) is backend session warm-up on the Muse VM.
+
+## P14 — proxy-overhead baseline (2026-12-21, simulated backend)
+
+Reproducible measurement with `scripts/measure_baseline.py` (P14,
+deterministic): N complete text rounds through
+`server._run_chat_round_impl` with a scripted client (zero network),
+timed from request start to last SSE item; mid-stream cancels; final
+state size. The script is hermetic by construction — `MUSE_STATE_DIR`
+is forced to a fresh temp dir before `import server`, journal/prewarm/
+watchdog/keepalive disabled.
+
+Run (100 samples + 10 cancels, Windows 10, Python 3.12.10, commit
+5fa74ce line, `MUSE_BUILD_SHA` unset):
+
+```
+python scripts\measure_baseline.py --rounds 100 --cancel 10
+```
+
+- Round (proxy overhead only): p50 1.39 ms, p95 1.46 ms, mean 1.41 ms,
+  max 3.51 ms — 100 samples.
+- Cancels: 10 requested, 10 terminated cleanly.
+- Final state: 1 pool entry (one conversation), 0 pending invokes,
+  0 background tasks, 1 session — no growth with round count.
+- Growth assertion is kept as a test
+  (`tests/test_p14_growth.py`): 120 rounds (60 with invoke +
+  continuation) + 30 mid-stream cancels must leave pending_invokes
+  empty, `_BG_TASKS` empty, pool bounded by slots, 1 conversation = 1
+  session/lock, `_TURN_POLICY["decisoes"]` bounded by the action
+  vocabulary.
+
+These numbers measure ONLY gateway overhead (no backend think time);
+real TTFT/throughput against the live VM remains an operational
+measurement and is out of scope for local runs. Compare builds with
+the same sample count and the same machine.

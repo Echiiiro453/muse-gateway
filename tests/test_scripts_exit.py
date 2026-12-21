@@ -285,3 +285,37 @@ def test_probe_args_invalidos_rc_2(tmp_path):
     r = _roda_script(PROBE, "--only", "cenario-falso")
     assert r.returncode == 2, (r.stdout, r.stderr)
     assert "--only" in (r.stdout + r.stderr)
+
+
+def test_baseline_help_rc_0():
+    # P14: ferramenta de baseline documentada (--help nao roda carga)
+    BASE = REPO / "scripts" / "measure_baseline.py"
+    r = _roda_script(BASE, "--help")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "--rounds" in r.stdout
+
+
+def test_baseline_args_invalidos_rc_2():
+    BASE = REPO / "scripts" / "measure_baseline.py"
+    r = _roda_script(BASE, "--rounds", "0")
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    assert "--rounds" in (r.stdout + r.stderr)
+
+
+def test_baseline_rodada_pequena_rc_0_json_limpo(tmp_path):
+    # P14: hermetico (state em temp), JSON de uma linha com NUMEROS
+    # apenas em --json-out; estado final sem vazamento apos cancel
+    BASE = REPO / "scripts" / "measure_baseline.py"
+    saida = tmp_path / "baseline.json"
+    r = _roda_script(BASE, "--rounds", "2", "--cancel", "1",
+                     "--json-out", str(saida))
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    dados = json.loads(saida.read_text(encoding="utf-8"))
+    assert dados["rounds"]["n"] == 2
+    assert dados["cancelamentos_ok"] == 1
+    assert dados["estado_final"]["pending_invokes"] == 0
+    assert dados["estado_final"]["bg_tasks"] == 0
+    assert dados["estado_final"]["pool_entries"] == 1
+    # sem conteudo de conversa no relatorio (so numeros/ambiente)
+    bruto = saida.read_text(encoding="utf-8")
+    assert "bloco de texto" not in bruto

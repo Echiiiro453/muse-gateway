@@ -131,6 +131,10 @@ def load_or_create_node_id(path: str | Path) -> str:
     node_id = str(uuid.uuid4())
     tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
+        # P13: dir de estado novo (instalacao/restauracao) persiste em
+        # vez de degradar a cada boot (node novo por restart acumularia
+        # devices na conta)
+        p.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps({"node_id": node_id}, indent=2),
                        encoding="utf-8")
         os.replace(tmp, p)
