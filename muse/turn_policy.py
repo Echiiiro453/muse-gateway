@@ -168,6 +168,9 @@ class Attempt:
     tools_available: bool = False    # request had tools and tool_choice != none
     claims_result: bool = False      # optional: text claims a result without proof
     user_text: str = ""              # optional: latest user message for echo guard
+    overflow: bool = False           # buffer cap truncated THIS attempt's text;
+                                     # travels with the attempt (pick_best does
+                                     # not score it — the review layer decides)
 
 
 def _strip_non_prose(text: str, *, inline: str = " ") -> str:

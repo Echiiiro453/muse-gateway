@@ -318,20 +318,28 @@ def test_ledger_registra_dedup_e_capa():
         server._registrar_evidencias("conv-1",
                                      [{"id": "c2",
                                        "text": "outro resultado"}])
-        leds = server.state["evidencias"]["conv-1"]
+        # R4: registro proprio {"sid", "itens"} — sem sessao ainda,
+        # sid None (nao ligado)
+        reg = server.state["evidencias"]["conv-1"]
+        assert reg["sid"] is None
+        leds = reg["itens"]
         assert len(leds) == 2 and leds[0].startswith("PROVA_SOMA_4")
         # mapa de sessoes NAO e tocado pelo ledger
         assert "conv-1" not in (server.state.get("sessions") or {})
-        # item gigante truncado no teto por item
+        # item gigante truncado no teto por item, COM marcador (R3):
+        # omitido real e item armazenado dentro do teto
         server._registrar_evidencias("conv-1",
                                      [{"id": "c3", "text": "x" * 5000}])
-        assert len(server.state["evidencias"]["conv-1"][2]) == \
-            server._EVIDENCIA_ITEM_MAX_CHARS
+        item = server.state["evidencias"]["conv-1"]["itens"][2]
+        assert len(item) <= server._EVIDENCIA_ITEM_MAX_CHARS
+        assert "evidencia truncada pelo gateway" in item
+        omitidos = int(item.split("gateway: ")[1].split(" ")[0])
+        assert omitidos == 5000 - item.index("\n[evidencia truncada")
         # lista capada: evict do mais antigo
         for i in range(server._EVIDENCIA_MAX_ITENS + 2):
             server._registrar_evidencias(
                 "conv-1", [{"id": f"c{i}", "text": f"res-{i}"}])
-        leds = server.state["evidencias"]["conv-1"]
+        leds = server.state["evidencias"]["conv-1"]["itens"]
         assert len(leds) == server._EVIDENCIA_MAX_ITENS
         assert leds[-1] == f"res-{i}"
         # LRU de conversas: teto duro de conversas retidas (P14)
@@ -354,18 +362,96 @@ def test_ledger_injeta_no_prompt_e_cama_vazio():
     prompt = "corpo do prompt de revisao"
     antes = server.state.get("evidencias")
     server.state["evidencias"] = {
-        "conv-1": ["PROVA_SOMA_4: ok."], "conv-2": ["", "   "]}
+        "conv-1": {"sid": None, "itens": ["PROVA_SOMA_4: ok."]},
+        "conv-2": {"sid": None, "itens": ["", "   "]}}
     try:
         injetado = server._acrescenta_evidencias_ao_prompt(prompt, "conv-1")
         assert injetado.startswith(prompt)
         assert "PROVA_SOMA_4" in injetado
         assert "evidence ledger" in injetado
+        # R3: o bloco declara retencao limitada/truncamento — fragmento
+        # nao se passa de prova completa
+        assert "Retention is limited" in injetado
+        assert "most recent" in injetado
+        assert "truncated" in injetado
         # ledger so de strings vazias: prompt intacto
         assert server._acrescenta_evidencias_ao_prompt(
             prompt, "conv-2") == prompt
         # sem ledger (sessao nova/sem tool results): prompt intacto
         assert server._acrescenta_evidencias_ao_prompt(
             prompt, "conv-inexistente") == prompt
+    finally:
+        if antes is None:
+            server.state.pop("evidencias", None)
+        else:
+            server.state["evidencias"] = antes
+
+
+def test_ledger_colisao_de_prefixo_retem_ambos_em_ordem():
+    # R3: mesmos 100+ primeiros caracteres, conclusoes OPOSTAS — o dedup
+    # antigo por prefixo descartava o FAIL mais novo e preservava o PASS
+    # que ele contradiz. Identidade e o conteudo completo (sha256).
+    antes = server.state.get("evidencias")
+    server.state["evidencias"] = {}
+    try:
+        prefixo = "RESULTADO DA SUITE (saida completa do executor): " + \
+            "x" * 80
+        assert len(prefixo) > 100
+        server._registrar_evidencias(
+            "conv-r3", [{"id": "c1", "text": prefixo + "RESULT: PASS_OLD"}])
+        server._registrar_evidencias(
+            "conv-r3", [{"id": "c2", "text": prefixo + "RESULT: FAIL_NEW"}])
+        itens = server.state["evidencias"]["conv-r3"]["itens"]
+        assert len(itens) == 2
+        assert itens[0].endswith("RESULT: PASS_OLD")
+        assert itens[1].endswith("RESULT: FAIL_NEW")  # mais novo por ultimo
+        injetado = server._acrescenta_evidencias_ao_prompt("p", "conv-r3")
+        assert "PASS_OLD" in injetado and "FAIL_NEW" in injetado
+        assert injetado.index("PASS_OLD") < injetado.index("FAIL_NEW")
+    finally:
+        if antes is None:
+            server.state.pop("evidencias", None)
+        else:
+            server.state["evidencias"] = antes
+
+
+def test_ledger_reemissao_identica_nao_duplica():
+    # R3: reemissao IDENTICA do mesmo result continua 1 item (dedup por
+    # hash do conteudo completo), inclusive item truncado reemitido.
+    antes = server.state.get("evidencias")
+    server.state["evidencias"] = {}
+    try:
+        r = {"id": "c1", "text": "PROVA_SOMA_4: teste 2 + 2 = 4 passou."}
+        server._registrar_evidencias("conv-r3", [r])
+        server._registrar_evidencias("conv-r3", [dict(r), dict(r)])
+        gigante = {"id": "c2", "text": "y" * 5000}
+        server._registrar_evidencias("conv-r3", [gigante])
+        server._registrar_evidencias("conv-r3", [dict(gigante)])
+        itens = server.state["evidencias"]["conv-r3"]["itens"]
+        assert len(itens) == 2
+        assert itens[0].startswith("PROVA_SOMA_4")
+        assert "evidencia truncada pelo gateway" in itens[1]
+    finally:
+        if antes is None:
+            server.state.pop("evidencias", None)
+        else:
+            server.state["evidencias"] = antes
+
+
+def test_ledger_truncados_que_diferem_alem_do_corte_sao_distintos():
+    # R3: dois originais iguais ate alem do corte, diferindo so no fim,
+    # NAO colapsam — o marcador carrega o sha256 do texto integral.
+    antes = server.state.get("evidencias")
+    server.state["evidencias"] = {}
+    try:
+        base = "z" * 5000
+        server._registrar_evidencias(
+            "conv-r3", [{"id": "c1", "text": base + "PASS_OLD"}])
+        server._registrar_evidencias(
+            "conv-r3", [{"id": "c2", "text": base + "FAIL_NEW"}])
+        itens = server.state["evidencias"]["conv-r3"]["itens"]
+        assert len(itens) == 2 and itens[0] != itens[1]
+        assert all("evidencia truncada pelo gateway" in t for t in itens)
     finally:
         if antes is None:
             server.state.pop("evidencias", None)

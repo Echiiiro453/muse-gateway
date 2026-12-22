@@ -14,22 +14,43 @@ saida so com logs/watchdog e fingia sucesso sem db, ledger, sessoes ou
 credenciais. Overrides respeitados: MUSE_RESPONSES_DB (db fora do dir)
 e --extra-file (cookies ou estado em caminho externo).
 
-Snapshot consistente (A3, auditoria 21/12): cada arquivo e lido UMA
-vez — os bytes lidos sao EXATAMENTE os que entram no zip e no
+Escopo (auditoria R2): backup de ESTADO, nunca snapshot de codigo.
+Quando o state dir e/ou contem a raiz do repo, ficam FORA do zip:
+- diretorios de codigo/artefatos: docs, muse, scripts, tests, .github,
+  agx (primeiro componente do caminho) e, em qualquer nivel, .git,
+  __pycache__, .venv, venv, node_modules, caches, execucoes-falha-ci,
+  backups, resultados;
+- arquivos de codigo/config/doc soltos NA RAIZ: extensoes .py, .md,
+  .toml, .yml, .yaml, .bat, .cmd, .ps1, .sh, .png; nomes exatos
+  .gitignore, .dockerignore, Dockerfile, LICENSE; requirements*.txt.
+Arquivos de ESTADO (.db, .json, .jsonl, .txt de credenciais/cookies,
+gateway-*, sessions, ledger etc.) continuam entrando.
+
+Snapshot consistente (A3, auditoria 21/12; R2): cada arquivo e lido
+UMA vez — os bytes lidos sao EXATAMENTE os que entram no zip e no
 manifest (antes: leitura para checksum + SEGUNDA leitura para o zip;
 atualizacao entre elas produzia manifest de uma versao e conteudo de
-outra, com ok=true publicado). responses_store.db viaja pelo backup
-API do SQLite (ponto-no-tempo consistente com escrita WAL concorrente;
-sidecars -wal/-shm nao viajam junto porque o snapshot e
-auto-contido). Antes de publicar sucesso, o zip temporario e
-reverificado byte a byte contra o proprio manifest; falha aborta sem
-renomear nada.
+outra, com ok=true publicado). responses_store.db E os overrides
+externos que sejam SQLite (MUSE_RESPONSES_DB/--extra-file, detectados
+pelo header de 16 bytes) viajam pelo MESMO pipeline: backup API do
+SQLite (ponto-no-tempo consistente com escrita WAL concorrente;
+sidecars -wal/-shm nao viajam junto porque o snapshot e auto-contido).
+Extras nao-SQLite (cookies etc.) sao copiados como bytes vivos. Antes
+de publicar, as linhas de cada tabela de usuario de cada snapshot
+SQLite sao contadas nos bytes ARQUIVADOS e gravadas no manifest
+(sqlite_linhas; tabelas > 200000 viram null e entram em
+row_counts_omitidas). O manifest tambem registra em externos a origem
+e o papel de cada override (nunca o conteudo). Antes de publicar
+sucesso, o zip temporario e reverificado byte a byte contra o proprio
+manifest; falha aborta sem renomear nada.
 
 Restauracao: verifica TODOS os checksums do manifest antes de extrair
-um byte; roda PRAGMA quick_check no responses_store.db quando presente
-e valida JSON do ledger/sessions; recusa destino nao-vazio. Nao inicie
-um servico restaurado apontando aos cookies/ledger ATIVOS do servico
-principal: use --into em diretorio NOVO.
+um byte; roda PRAGMA quick_check nos dbs SQLite snapshotados quando
+presentes, reconta as linhas e recusa divergencia contra sqlite_linhas
+(continuidade de registros: "<arquivo>.<tabela>") e valida JSON do
+ledger/sessions; recusa destino nao-vazio. Nao inicie um servico
+restaurado apontando aos cookies/ledger ATIVOS do servico principal:
+use --into em diretorio NOVO.
 
 Limites explicitos (P10): memoria do processo (incl. o ledger de
 evidencias da revisao, A5 — in-memory com LRU), conexoes WSS e validade
@@ -82,11 +103,34 @@ ESTADO_ESPERADO = (
 # ou gerados por ferramenta): o state dir do servico pode SER a raiz do
 # repo (sem MUSE_STATE_DIR), e arquivar .git/codigo inflaria o zip sem
 # acrescentar recuperacao — backup de ESTADO, nao snapshot de codigo.
+# DIRETORIOS_FORA vale em QUALQUER nivel; ENTRADAS_FORA_RAIZ vale pelo
+# primeiro componente do caminho relativo (docs, muse, scripts, tests,
+# .github, agx). Soltos na raiz, apenas codigo/config/doc saem (ver
+# SUFIXOS_CODIGO_RAIZ/NOMES_CODIGO_RAIZ/_e_codigo_raiz): estado (.db,
+# .json, .jsonl, .txt de credenciais/cookies, gateway-*, etc.) entra.
 DIRETORIOS_FORA = frozenset((
     ".git", "__pycache__", ".venv", "venv", "node_modules",
     ".mypy_cache", ".ruff_cache", ".pytest_cache",
     "execucoes-falha-ci", "backups", "resultados",
 ))
+ENTRADAS_FORA_RAIZ = frozenset((
+    "docs", "muse", "scripts", "tests", ".github", "agx",
+))
+SUFIXOS_CODIGO_RAIZ = frozenset((
+    ".py", ".md", ".toml", ".yml", ".yaml", ".bat", ".cmd",
+    ".ps1", ".sh", ".png",
+))
+NOMES_CODIGO_RAIZ = frozenset((
+    ".gitignore", ".dockerignore", "Dockerfile", "LICENSE",
+))
+
+# Header de 16 bytes que identifica um banco SQLite (independente do
+# nome/extensao do arquivo externo).
+SQLITE_HEADER = b"SQLite format 3\x00"
+# Limiar de contagem de linhas por tabela no manifest: tabelas acima
+# disso viram null em sqlite_linhas + entrada em row_counts_omitidas
+# para nao pagar COUNT O(n) gigante a cada backup/restore.
+LIMIAR_CONTAGEM_LINHAS = 200000
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -119,6 +163,44 @@ def _arquivos_extra() -> list[Path]:
     if env:
         extras.append(Path(env))
     return extras
+
+
+def _extras_com_papel(extras: list[Path] | None) -> list[tuple[Path, str]]:
+    """Pares (caminho, papel) na ordem historica: --extra-file primeiro,
+    MUSE_RESPONSES_DB depois. O papel vai para o manifest (externos)."""
+    itens: list[tuple[Path, str]] = [(Path(p), "extra_file")
+                                     for p in (extras or [])]
+    itens.extend((p, "MUSE_RESPONSES_DB") for p in _arquivos_extra())
+    return itens
+
+
+def _e_codigo_raiz(rel: str) -> bool:
+    """Arquivo solto na raiz do state dir que e codigo/config/doc do
+    repo (nunca estado). Estado na raiz (.db/.json/.jsonl/.txt de
+    credenciais/cookies/gateway-*) retorna False e entra no zip."""
+    if "/" in rel:
+        return False
+    nome = rel
+    if nome in NOMES_CODIGO_RAIZ:
+        return True
+    if nome.startswith("requirements") and nome.endswith(".txt"):
+        return True
+    return Path(nome).suffix.lower() in SUFIXOS_CODIGO_RAIZ
+
+
+def _eh_sqlite(p: Path, tentativas: int = 8) -> bool:
+    """Detecta banco SQLite pelo header de 16 bytes (nao pelo nome).
+    Retry curto em OSError transitorio do Windows (arquivo vivo)."""
+    ultimo: OSError | None = None
+    for i in range(tentativas):
+        try:
+            with p.open("rb") as f:
+                return f.read(len(SQLITE_HEADER)) == SQLITE_HEADER
+        except OSError as e:
+            ultimo = e
+            time.sleep(0.025 * (i + 1))
+    assert ultimo is not None
+    raise ValueError(f"ilegivel: {p.name}: {ultimo}") from None
 
 
 def _ler_bytes_vivo(p: Path, tentativas: int = 8) -> bytes:
@@ -229,6 +311,98 @@ def _validar_json_estado(into: Path) -> list[str]:
     return erros
 
 
+def _contar_linhas_conexao(
+        con: sqlite3.Connection,
+        limiar: int = LIMIAR_CONTAGEM_LINHAS,
+) -> tuple[dict[str, int | None], list[str]]:
+    """Conta linhas de cada tabela de usuario (sqlite_* fora). Tabela
+    com contagem > limiar nao e contada inteira: registra None e o nome
+    em omitidas (COUNT com LIMIT limiar+1 = O(limiar), nao O(n))."""
+    nomes = [str(r[0]) for r in con.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+        "ORDER BY name")]
+    contagens: dict[str, int | None] = {}
+    omitidas: list[str] = []
+    for nome in nomes:
+        ident = '"' + nome.replace('"', '""') + '"'
+        n = int(con.execute(
+            f"SELECT COUNT(*) FROM (SELECT 1 FROM {ident} "
+            f"LIMIT {int(limiar) + 1})").fetchone()[0])
+        if n > limiar:
+            contagens[nome] = None
+            omitidas.append(nome)
+        else:
+            contagens[nome] = n
+    return contagens, omitidas
+
+
+def _contar_linhas_db_path(
+        path: Path,
+        limiar: int = LIMIAR_CONTAGEM_LINHAS,
+) -> tuple[dict[str, int | None], list[str]]:
+    con = sqlite3.connect(str(path))
+    try:
+        return _contar_linhas_conexao(con, limiar)
+    finally:
+        con.close()
+
+
+def _contar_linhas_db_bytes(
+        data: bytes,
+        limiar: int = LIMIAR_CONTAGEM_LINHAS,
+) -> tuple[dict[str, int | None], list[str]]:
+    """Abre os BYTES ARQUIVADOS como db temporario e conta as tabelas.
+    Contar o snapshot arquivado (nao a fonte viva) garante que o
+    manifest descreve exatamente o que vai para o zip."""
+    fd, tmp = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        Path(tmp).write_bytes(data)
+        return _contar_linhas_db_path(Path(tmp), limiar)
+    finally:
+        for sufixo in ("", "-wal", "-shm"):
+            try:
+                os.unlink(tmp + sufixo)
+            except OSError:
+                pass
+
+
+_AUSENTE = object()
+
+
+def _comparar_linhas_sqlite(
+        manifest: dict,
+        into: Path,
+        limiar: int = LIMIAR_CONTAGEM_LINHAS,
+) -> list[str]:
+    """Reconta as tabelas dos dbs restaurados e compara com
+    manifest["sqlite_linhas"]. Divergencia (tabela ausente, extra ou
+    contagem diferente) vira erro de continuidade por arquivo.tabela.
+    Backups antigos sem sqlite_linhas passam sem comparacao."""
+    esperado_arquivos = manifest.get("sqlite_linhas") or {}
+    erros: list[str] = []
+    for rel in sorted(esperado_arquivos):
+        esperado = esperado_arquivos.get(rel) or {}
+        p = into / rel
+        if not p.is_file():
+            for tabela in sorted(esperado):
+                erros.append(
+                    f"continuidade de registros divergiu: {rel}.{tabela}")
+            continue
+        try:
+            atual, _omit = _contar_linhas_db_path(p, limiar)
+        except sqlite3.Error as e:
+            erros.append(f"continuidade de registros divergiu: {rel} "
+                         f"({type(e).__name__})")
+            continue
+        for tabela in sorted(set(esperado) | set(atual)):
+            if esperado.get(tabela, _AUSENTE) != atual.get(tabela, _AUSENTE):
+                erros.append(
+                    f"continuidade de registros divergiu: {rel}.{tabela}")
+    return erros
+
+
 def cmd_backup(state_dir: Path, out_dir: Path, label: str,
                extras: list[Path] | None = None) -> int:
     if not state_dir.is_dir():
@@ -256,9 +430,13 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
         except ValueError:
             continue
         # fora do conceito de estado: codigo/artefatos (DIRETORIOS_FORA
-        # em qualquer nivel) e bytecode
-        if any(parto in DIRETORIOS_FORA for parto in rel.split("/")[:-1]) \
-                or rel.endswith(".pyc"):
+        # em qualquer nivel + ENTRADAS_FORA_RAIZ pelo primeiro
+        # componente + codigo solto na raiz) e bytecode
+        partes = rel.split("/")
+        if any(parto in DIRETORIOS_FORA for parto in partes[:-1]) \
+                or partes[0] in ENTRADAS_FORA_RAIZ \
+                or rel.endswith(".pyc") \
+                or _e_codigo_raiz(rel):
             continue
         arquivos.append((p, rel))
     # dbs primeiro: o modo do snapshot decide o destino dos sidecars
@@ -279,20 +457,42 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
                 and modos.get(rel[:-4]) == "sqlite_backup_api":
             continue
         bytes_no_zip[rel] = _ler_bytes_vivo(p)
-    # overrides fora do state dir (MUSE_RESPONSES_DB / --extra-file)
-    for extra in list(extras or []) + _arquivos_extra():
+        ja_incluidos.add(p.resolve())
+    # overrides fora do state dir (MUSE_RESPONSES_DB / --extra-file):
+    # MESMO pipeline SQLite dos internos — header de 16 bytes decide;
+    # SQLite passa por backup API (WAL incluido), nao-SQLite por copia
+    # viva de bytes. Origem/papel ficam no manifest (nunca conteudo).
+    externos: list[dict] = []
+    vistos_extras: set[Path] = set()
+    for extra, papel in _extras_com_papel(extras):
         if not extra.is_file():
             continue
-        if extra.resolve() in ja_incluidos:
-            continue  # ja dentro do state dir
+        try:
+            resolvido = extra.resolve()
+        except OSError:
+            resolvido = extra.absolute()
+        if resolvido in ja_incluidos or resolvido in vistos_extras:
+            continue  # ja dentro do state dir / duplicado
+        vistos_extras.add(resolvido)
         rel = extra.name
-        if rel in bytes_no_zip:
+        while rel in bytes_no_zip:
             rel = "externo/" + rel
-        bytes_no_zip[rel] = extra.read_bytes()
-        ja_incluidos.add(extra.resolve())
+        if _eh_sqlite(extra):
+            data, modo = _snapshot_db(extra)
+            modos[rel] = modo
+            bytes_no_zip[rel] = data
+        else:
+            modo = "raw"
+            bytes_no_zip[rel] = _ler_bytes_vivo(extra)
+        ja_incluidos.add(resolvido)
+        externos.append({"arquivo": rel,
+                         "origem": str(resolvido),
+                         "papel": papel,
+                         "modo": modo})
     # sidecars -wal/-shm de db em modo raw viajam juntos (mesma
     # evidencia); em modo backup_api o snapshot e auto-contido e os
     # sidecars do db VIVO seriam de outra versao — ficam de fora
+    # (internos E externos: modos inclui os dois).
     excluidos: list[str] = []
     for rel, modo in list(modos.items()):
         if modo != "sqlite_backup_api":
@@ -302,6 +502,25 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
             if side in bytes_no_zip:
                 bytes_no_zip.pop(side, None)
                 excluidos.append(side)
+    # continuidade por registros: conta as tabelas dos bytes JA
+    # ARQUIVADOS de cada snapshot SQLite, antes de publicar o zip
+    sqlite_linhas: dict[str, dict[str, int | None]] = {}
+    omitidas: list[str] = []
+    for rel, modo in sorted(modos.items()):
+        if modo != "sqlite_backup_api":
+            continue
+        data = bytes_no_zip.get(rel)
+        if data is None:
+            continue
+        try:
+            contagens, omit = _contar_linhas_db_bytes(data)
+        except (sqlite3.Error, OSError, ValueError) as e:
+            raise ValueError(
+                f"contagem de linhas falhou no snapshot {rel}: "
+                f"{type(e).__name__}") from None
+        sqlite_linhas[rel] = contagens
+        for tabela in omit:
+            omitidas.append(f"{rel}.{tabela}")
     manifest = {"created_at": _dt.datetime.now()
                 .astimezone().isoformat(timespec="seconds"),
                 "label": label, "generator": "backup_state.py",
@@ -309,6 +528,9 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
                                 "size": len(data)}
                           for rel, data in bytes_no_zip.items()},
                 "sqlite_snapshot": modos,
+                "sqlite_linhas": sqlite_linhas,
+                "row_counts_omitidas": sorted(omitidas),
+                "externos": externos,
                 "sidecars_excluidos": sorted(excluidos)}
     esperado = {nome: nome in bytes_no_zip for nome in ESTADO_ESPERADO}
     # grava no temp do OUT e re-verifica ANTES de publicar: zip parcial
@@ -332,6 +554,7 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
                       "estado": str(state_dir),
                       "esperados": esperado,
                       "sqlite": modos or None,
+                      "externos": externos or None,
                       "label": label}))
     return 0
 
@@ -361,6 +584,21 @@ def cmd_restore(zpath: Path, into: Path, force: bool) -> int:
     if sqlite_status is not None and sqlite_status != "ok":
         print(json.dumps({"ok": False, "erro": f"sqlite quick_check: "
                                                f"{sqlite_status}"}))
+        return 1
+    # dbs SQLite restaurados fora do nome canonico (externos etc.)
+    for rel, modo in sorted((manifest.get("sqlite_snapshot") or {}).items()):
+        if rel == "responses_store.db" or modo != "sqlite_backup_api":
+            continue
+        status = _quick_check_sqlite(into / rel)
+        if status is not None and status != "ok":
+            print(json.dumps({"ok": False,
+                              "erro": f"sqlite quick_check: {rel}: "
+                                      f"{status}"}))
+            return 1
+    # continuidade por registros: reconta e compara com o manifest
+    erros_linhas = _comparar_linhas_sqlite(manifest, into)
+    if erros_linhas:
+        print(json.dumps({"ok": False, "erro": erros_linhas[0]}))
         return 1
     erros_json = _validar_json_estado(into)
     if erros_json:

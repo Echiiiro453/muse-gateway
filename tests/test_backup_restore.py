@@ -302,3 +302,157 @@ def test_extra_file_inclui_arquivo_externo(tmp_path):
     zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
     with zipfile.ZipFile(zpath) as zf:
         assert "cookies-externos.txt" in zf.namelist()
+
+
+# ---------- R2 (auditoria): db externo no MESMO pipeline SQLite ----------
+
+def test_backup_db_externo_wal_preserva_dados_commitados(tmp_path,
+                                                         monkeypatch):
+    # R2: MUSE_RESPONSES_DB fora do state dir e SQLite -> backup API
+    # (nao read_bytes). Linha commitada vive SO no WAL (autocheckpoint=0,
+    # checkpoint TRUNCATE antes do INSERT) com a conexao de origem ABERTA:
+    # copia bruta do .db perderia o dado e ainda daria ok=true.
+    mod = _carrega_script()
+    state = tmp_path / "estado"
+    state.mkdir()
+    (state / "sessions.json").write_text("{}", encoding="utf-8")
+    ext_dir = tmp_path / "externo"
+    ext_dir.mkdir()
+    db = ext_dir / "responses_store.db"
+    con = sqlite3.connect(str(db))
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
+        con.execute("CREATE TABLE evidence (id INTEGER PRIMARY KEY, v TEXT)")
+        con.commit()
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("INSERT INTO evidence (v) VALUES ('commitado-no-wal')")
+        con.commit()
+        # origem continua ABERTA durante todo o backup (dado so no -wal)
+        assert (ext_dir / "responses_store.db-wal").is_file()
+        monkeypatch.setenv("MUSE_RESPONSES_DB", str(db))
+        out = tmp_path / "bk"
+        assert mod.cmd_backup(state, out, "externo-wal") == 0
+    finally:
+        con.close()
+
+    zpath = next(out.glob("muse-gateway-estado-*.zip"))
+    assert mod.cmd_verify(zpath) == 0
+    with zipfile.ZipFile(zpath) as zf:
+        nomes = set(zf.namelist())
+        manifest = json.loads(zf.read("manifest.json"))
+    rel = "responses_store.db"
+    assert rel in manifest["files"]
+    assert manifest["sqlite_snapshot"][rel] == "sqlite_backup_api"
+    # sidecars do db externo vivo nao viajam (snapshot auto-contido)
+    assert rel + "-wal" not in nomes and rel + "-shm" not in nomes
+    assert manifest["externos"] == [{
+        "arquivo": rel,
+        "origem": str(db.resolve()),
+        "papel": "MUSE_RESPONSES_DB",
+        "modo": "sqlite_backup_api",
+    }]
+    assert manifest["sqlite_linhas"][rel]["evidence"] == 1
+    assert manifest["row_counts_omitidas"] == []
+
+    destino = tmp_path / "restaurado"
+    assert mod.cmd_restore(zpath, destino, False) == 0
+    conr = sqlite3.connect(str(destino / rel))
+    try:
+        n = conr.execute("SELECT COUNT(*) FROM evidence").fetchone()[0]
+        qc = conr.execute("PRAGMA quick_check").fetchone()[0]
+    finally:
+        conr.close()
+    assert n == 1
+    assert qc == "ok"
+
+
+def test_restore_falha_se_linhas_divergem(tmp_path):
+    # R2: checksum valido continua valido (manifest nao entra em files),
+    # mas sqlite_linhas adulterado diverge da recontagem pos-extracao.
+    state = _estado_sintetico(tmp_path)
+    r = _roda("--state-dir", str(state), "--out", str(tmp_path / "bk"))
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
+    with zipfile.ZipFile(zpath) as zf:
+        conteudo = {n: zf.read(n) for n in zf.namelist()}
+    manifest = json.loads(conteudo["manifest.json"])
+    assert manifest["sqlite_linhas"]["responses_store.db"]["responses"] == 1
+    manifest["sqlite_linhas"]["responses_store.db"]["responses"] = 999
+    conteudo["manifest.json"] = json.dumps(
+        manifest, indent=1, sort_keys=True).encode("utf-8")
+    zbad = tmp_path / "linhas-divergentes.zip"
+    with zipfile.ZipFile(zbad, "w", zipfile.ZIP_DEFLATED) as zf:
+        for nome, data in conteudo.items():
+            zf.writestr(nome, data)
+    assert _roda("--verify", str(zbad)).returncode == 0
+    destino = tmp_path / "restaurado-div"
+    r = _roda("--restore", str(zbad), "--into", str(destino))
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    saida = _primeiro_json(r.stdout)
+    assert saida["ok"] is False
+    assert ("continuidade de registros divergiu: "
+            "responses_store.db.responses") in saida["erro"]
+
+
+# ---------- R2: backup de ESTADO nao arquiva codigo do repo ----------
+
+def test_zip_de_estado_nao_contem_codigo(tmp_path):
+    raiz = tmp_path / "repo_simulado"
+    raiz.mkdir()
+    for d in ("docs", "tests", "muse", "scripts", ".github", "backups"):
+        (raiz / d).mkdir()
+    (raiz / "server.py").write_text("print('codigo')\n", encoding="utf-8")
+    (raiz / "docs" / "guia.md").write_text("# doc\n", encoding="utf-8")
+    (raiz / "tests" / "test_x.py").write_text(
+        "def test_x(): pass\n", encoding="utf-8")
+    (raiz / "muse" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (raiz / "scripts" / "aux.py").write_text("X = 1\n", encoding="utf-8")
+    (raiz / ".github" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+    (raiz / "backups" / "velho.zip").write_bytes(b"zip-antigo")
+    (raiz / "README.md").write_text("# repo\n", encoding="utf-8")
+    (raiz / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    (raiz / "pyproject.toml").write_text("[tool]\n", encoding="utf-8")
+    (raiz / ".gitignore").write_text("backups/\n", encoding="utf-8")
+    (raiz / "Captura de tela 2026-12-16.png").write_bytes(b"\x89PNG\r\n")
+    (raiz / "docker-compose.yml").write_text("services: {}\n",
+                                             encoding="utf-8")
+    # estado que DEVE entrar (inclusive .db/.json de estado variados)
+    con = sqlite3.connect(str(raiz / "responses_store.db"))
+    try:
+        con.execute("CREATE TABLE responses (id TEXT PRIMARY KEY)")
+        con.execute("INSERT INTO responses VALUES ('r1')")
+        con.commit()
+    finally:
+        con.close()
+    (raiz / "gateway-tasks.json").write_text("{}", encoding="utf-8")
+    (raiz / "sessions.json").write_text("{}", encoding="utf-8")
+    (raiz / "gateway-api-key.txt").write_text("chave-sintetica",
+                                              encoding="utf-8")
+    (raiz / "gateway-nodes.json").write_text("{}", encoding="utf-8")
+    (raiz / "gateway-node.json").write_text("{}", encoding="utf-8")
+    (raiz / "cookies-muse.txt").write_text(
+        "# Netscape HTTP Cookie File\n", encoding="utf-8")
+    (raiz / "media_map.json").write_text("{}", encoding="utf-8")
+
+    r = _roda("--state-dir", str(raiz), "--out", str(tmp_path / "bk"))
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
+    with zipfile.ZipFile(zpath) as zf:
+        nomes = set(zf.namelist())
+    estado = {
+        "responses_store.db", "gateway-tasks.json", "sessions.json",
+        "gateway-api-key.txt", "gateway-nodes.json", "gateway-node.json",
+        "cookies-muse.txt", "media_map.json",
+    }
+    assert estado <= nomes
+    for proibido in (
+        "server.py", "README.md", "requirements.txt", "pyproject.toml",
+        ".gitignore", "Captura de tela 2026-12-16.png",
+        "docker-compose.yml", "docs/guia.md", "tests/test_x.py",
+        "muse/mod.py", "scripts/aux.py", ".github/ci.yml",
+        "backups/velho.zip",
+    ):
+        assert proibido not in nomes
+    assert not any(n.startswith(("docs/", "tests/", "muse/", "scripts/",
+                                 ".github/", "backups/")) for n in nomes)

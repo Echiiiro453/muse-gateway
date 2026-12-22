@@ -1725,8 +1725,15 @@ fixa `_REVIEW_OVERFLOW_NOTE` (sem nenhum par de chaves — nada
 parseavel como veredito) em TODOS os pontos de entrega (motor stream/
 no-stream, continuacao, e o caminho schema/json_object do
 _json_finalize); `result["review_overflow"]` carrega o estado ate os
-adaptadores; texto limpo de recuperacao por nudge nao e tainted
-(guarda `not nudge_entregou`). Bateria: `overflow_truncated` passa a
+adaptadores. [Reconciliado na 2a auditoria (30abacc, R1): a guarda
+`not nudge_entregou` era INCOMPLETA — limpar o taint por "nudge
+entregou texto" nao prova que o texto da recuperacao nao estourou o
+teto; a continuação com nudge truncado ainda concluia o goal. O taint
+agora segue a TENTATIVA que produziu o entregavel (campo `overflow`
+na Attempt, inicial vs. nudge) e o estado chega aos adaptadores
+(finish_reason length / stop_reason max_tokens / responses
+incomplete) — ver secao da segunda auditoria.] Bateria:
+`overflow_truncated` passa a
 exigir a nota e NOVO cenario `overflow_after_complete` (teto corta
 depois do objeto completo) — pre-fix: complete/1; pos-fix: paused/2.
 
@@ -1738,6 +1745,11 @@ resolucao do servico (`MUSE_STATE_DIR`, senao raiz do repo), respeita
 `MUSE_RESPONSES_DB` e aceita `--extra-file` (cookies/estado externo);
 saida lista os arquivos esperados (db/ledger/sessions/api-key/nodes)
 e exclui codigo/artefatos (DIRETORIOS_FORA: .git, caches, venv).
+[Reconciliado na 2a auditoria (30abacc, R2): a exclusao NAO cobria
+codigo do repo (server.py, muse/, tests/, docs/) quando o state dir e
+a raiz — agora ENTRADAS_FORA_RAIZ + codigo solto na raiz saem do zip;
+e db EXTERNO via MUSE_RESPONSES_DB era copiado BRUTO (perdia WAL) —
+mesmo pipeline snapshot agora, ver secao da segunda auditoria.]
 Ensaio REAL refeito: backup do estado vivo (125 arquivos, 8.3 MB,
 5/5 esperados, db via backup API) -> verify ok -> restore em temp ->
 quick_check "ok", ledger 104 tarefas, sessions/cookies/journal/
@@ -1780,8 +1792,11 @@ mensagem user diferente por continuação) criavam 60 entradas de sessao
 PROPRIA limitada (state["evidencias"], LRU 32 conversas) e NAO toca no
 mapa de sessoes; P14 ganhou assercao nova do teto. Vida util: enquanto
 o processo vive (a revisao acontece na conversa ativa do mesmo processo
-que viu as tools); apos restart o juiz SEM evidencia declara
-insuficiencia (fail-safe), nunca fabrica veredito. Limite honesto: o
+que viu as tools); apos restart o ledger esta VAZIO — o juiz NAO
+recebe evidencia e o gateway nunca fabrica veredito; a decisao dele,
+porem, e do modelo (nao ha garantia deterministica de que declare
+insuficiencia — reescrito como LIMITACAO na 2a auditoria, nao como
+garantia). Limite honesto: o
 ledger cobre o que o gateway VIU nesta conversa; compactacao ANTES de
 qualquer turno com tools nao tem evidencia retida (nada a reter).
 
@@ -1809,4 +1824,88 @@ e `.gitignore` passa a ignorar `execucoes.json` tambem.
 Total da bateria: 50 cenarios / 100 verificacoes (48 antigos + 2 novos
 de overflow/evidencia x 2 streams - 2 stream-only + 2 falsos
 positivos). 95 -> 100 no wrapper pytest.
+
+## Segunda auditoria (21/12, sobre 30abacc) — R1-R4 corrigidos
+
+Auditoria independente revalidou a rodada anterior (suite 1.252 passed
+/ 3 skipped, bateria 100/0 confirmados): os casos diretos de A1-A3
+estavam corrigidos, mas 4 lacunas restavam, reproduzidas de forma
+integrada (harness ASGI + backend simulado + revisor Node do projeto).
+Correcoes desta rodada, cada uma com o flip da reproducao coberto por
+teste:
+
+R1 (ALTO — overflow ainda concluia o goal na continuacao com nudge): a
+guarda `not nudge_entregou` tratava "a recuperacao entregou texto"
+como prova de integridade — o overflow da PROPRIA tentativa de nudge
+era ignorado e o prefixo truncado (com `done` completo antes do corte)
+era aceito como veredito. Correcao: overflow POR TENTATIVA — campo
+`overflow` na `Attempt` (muse/turn_policy.py), flags separados de
+inicial vs. nudge nas duas pernas, o taint segue a TENTATIVA que
+produziu o entregavel (inicial ou nudge) e `nudge_entregou` na rodada
+nova agora e setado so nos modos que entregam o best. Lacuna de
+sinalizacao fechada: `review_overflow` chega aos adaptadores —
+chat/completions `finish_reason=length`, `/v1/messages`
+`stop_reason=max_tokens`, `/v1/responses` `status=incomplete` (stream
+e no-stream). Reproducao `overflow_continuation_nudge`: pre-fix
+complete/contador 0 -> pos-fix pausa/finish length/contador +1. 18
+testes novos (tests/test_review_overflow.py).
+
+R2 (ALTO — banco externo perdia dados confirmados do WAL): arquivos de
+`MUSE_RESPONSES_DB`/`--extra-file` iam por `read_bytes()` (copia bruta
+do arquivo principal) — linha commitada no WAL nao ia pro zip, com
+backup/verify/restore retornando ok. Correcao (scripts/backup_state.py):
+MESMO pipeline `_snapshot_db` (backup API, WAL incluido) para externos
+SQLite (header de 16 bytes decide; nao-SQLite segue copia viva);
+manifest registra `externos` (origem/papel/modo) e `sqlite_linhas`
+(contagem por tabela dos bytes JA ARQUIVADOS; tabelas > 200k viram
+null e entram em `row_counts_omitidas`); `cmd_restore` reconta e recusa
+divergencia; codigo do repo (`ENTRADAS_FORA_RAIZ` + codigo solto na
+raiz) nao entra mais no zip quando o state dir e a raiz — a frase
+"backup de ESTADO, nao de codigo" agora e verdade. Reproducao
+`external_wal`: restored_rows 0 -> 1, `snapshot_modes` {} ->
+sqlite_backup_api. 5 testes novos em tests/test_backup_restore.py
+(db externo WAL com conexao aberta, recusa por divergencia de linhas,
+zip sem codigo).
+
+R3 (MEDIO — dedup por prefixo descartava falha mais recente): o ledger
+deduplicava por `text[:100]` — cabecalhos identicos com conclusoes
+opostas colapsavam e o sucesso antigo sobrevivia a falha nova que o
+contradiz. Correcao: identidade por sha256 do texto integral
+(reemissao identica nao duplica, explicito em docstring; ordem de
+insercao preservada); truncamento marcado no PROPRIO item (N real +
+sha256 do original, dentro do teto); cabecalho do bloco injetado
+declara retencao limitada — fragmento nao se passa por prova
+completa. Reproducao `evidence_prefix_collision`: 1 item sem FAIL_NEW
+-> 2 itens com FAIL_NEW (ordem preservada).
+
+R4 (MEDIO — evidencia sobrevivia a expiracao da conversa):
+`_expire_stale_conv` removia a sessao mas deixava
+`state["evidencias"][conv_key]` — execucao nova com o mesmo prefixo
+apos TTL herdava evidencia da conversa morta, e troca de instancia de
+sessao (restart/adocao) sem TTL mantinha o ledger antigo. Correcao:
+expiracao remove sessao E ledger; evidencia ligada a INSTANCIA da
+sessao (`{"sid", "itens"}`) — sid diferente ou sessao sumida nao
+injeta e itens de instancia morta sao descartados no registro
+seguinte; ledger nao-ligado (registrado antes da sessao existir)
+injeta e liga no registro seguinte sem perder itens. Reproducao
+`evidence_after_session_expiry`: old_evidence_retained true -> false.
+6 testes novos (tests/test_review_lifecycle.py) + casos novos de
+colisao/truncamento em tests/test_review_request.py.
+
+Reconciliacao documental (claims mais fortes que a evidencia):
+"todos os pontos de overflow corrigidos" e "snapshot consistente com
+overrides" agora sao verdade (R1/R2); "apos restart o juiz declara
+insuficiencia (fail-safe)" reescrita como LIMITACAO (a decisao e do
+modelo; o gateway nunca fabrica veredito, mas nao ha garantia
+deterministica); "backup exclui codigo" tornada verdade (R2).
+Paragrafos A1/A2/A5 e linhas G06/P10 do PLANO-GERAL-PROXY.md marcados
+com a reconciliacao.
+
+Validacao da rodada: suite completa 1283 passed / 3 skipped (EXIT=0);
+bateria de goals 100 verificacoes / 0 divergencias; harness de
+auditoria re-executado com os 4 flips acima. Push, CI e sondas
+pos-deploy ficaram FORA desta rodada (proibidos pela tarefa) —
+pendencia operacional: push + CI + sondas do plano em ambiente real
+(30/60/150 min, consumidor real do envelope, capacidade em conta
+real).
 
