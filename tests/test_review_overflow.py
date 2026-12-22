@@ -404,3 +404,316 @@ def test_adapter_review_overflow_finish(monkeypatch, adapter, stream):
         assert terminal[0]["response"]["status"] == "incomplete"
         assert terminal[0]["response"]["incomplete_details"] == {
             "reason": "max_output_tokens"}
+
+
+# --- P6: telemetria de overflow (residuos do R1) -------------------
+
+@pytest.mark.parametrize("mode", ["on", "legacy"])
+def test_two_nudge_attempts_clean_short_beats_overflow_long(
+        gateway_env, monkeypatch, mode):
+    # P6.3: 1a tentativa de nudge estoura o teto (prefixo longo no
+    # cap), 2a entrega JSON limpo e curto. Antes, o legacy
+    # selecionava por tamanho e ficava com o overflow (unsatisfied +
+    # truncado); agora a recuperacao limpa vence nos dois modos.
+    # (Em revisao o budget de geracoes corta a 2a tentativa, entao o
+    # cenario de duas tentativas competindo e o json_object.)
+    monkeypatch.setenv("MUSE_TURN_POLICY", mode)
+    gateway_env.chat_script.append(
+        _text_events(BROKEN, status="interrupted"))
+    gateway_env.chat_script.append(
+        _text_events(TAIL, status="interrupted"))
+    gateway_env.chat_script.append(_text_events('{"a": 1}'))
+    before = server._RESCUE["review_overflow"]
+    body = _tool_body("Responda em JSON", stream=True,
+                      response_format={"type": "json_object"})
+    result, items = asyncio.run(_run_round(body))
+    assert result["text"] == '{"a": 1}'
+    assert _streamed_text(items) == '{"a": 1}'
+    assert not result.get("json_unsatisfied")
+    assert not result.get("review_overflow")
+    assert server._RESCUE["review_overflow"] == before
+    assert len(gateway_env.recorded_chats) == 3  # inicial + 2 nudges
+
+
+def _json_rescue_overflow_body() -> dict:
+    return _tool_body("Responda em JSON", stream=True,
+                      response_format={"type": "json_object"})
+
+
+def _script_json_rescue_overflow(gateway_env) -> None:
+    # Inicial invalida (sem JSON) mas completa: sem nudge, cai direto
+    # no _json_finalize; o resgate estoura o teto curto do fixture.
+    gateway_env.chat_script.append(_text_events("lixo sem json"))
+    gateway_env.chat_script.append(_text_events(TAIL))
+
+
+def test_json_rescue_overflow_counts_and_propagates(gateway_env):
+    # P6.1: a base original completa segue entregue com
+    # json_unsatisfied, mas o overflow do resgate conta e marca o
+    # result (antes: invisivel, finish stop).
+    _script_json_rescue_overflow(gateway_env)
+    before = server._RESCUE["review_overflow"]
+    result, items = asyncio.run(_run_round(_json_rescue_overflow_body()))
+    assert result["text"] == "lixo sem json"
+    assert _streamed_text(items) == "lixo sem json"
+    assert result.get("json_unsatisfied") is True
+    assert result.get("review_overflow") is True
+    assert result.get("truncated") is True
+    assert server._RESCUE["review_overflow"] == before + 1
+    assert len(gateway_env.recorded_chats) == 2  # inicial + resgate
+
+
+def test_asgi_json_rescue_overflow_finish_length(gateway_env):
+    # P6.1 ponta a ponta: flag propagado vira finish_reason=length
+    # no SSE, com a base original como texto.
+    _script_json_rescue_overflow(gateway_env)
+    before = server._RESCUE["review_overflow"]
+
+    async def go():
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app),
+                base_url="http://127.0.0.1",
+                headers={"Authorization": f"Bearer {API_KEY}"}) as http:
+            return await http.post("/v1/chat/completions",
+                                   json=_json_rescue_overflow_body())
+
+    resp = asyncio.run(go())
+    assert resp.status_code == 200, resp.text
+    frames = [line[6:] for line in resp.text.splitlines()
+              if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]"
+    choices = [c for f in frames[:-1]
+               for c in json.loads(f).get("choices", [])]
+    text = "".join((c["delta"].get("content") or "") for c in choices)
+    assert text == "lixo sem json"
+    assert choices[-1]["finish_reason"] == "length"
+    assert server._RESCUE["review_overflow"] == before + 1
+
+
+def test_asgi_review_vazio_pos_reann_counts_log_finish_stop(
+        gateway_env, capsys):
+    # P6.2: continuacao de revisao em que o modelo repete o pre_text
+    # inteiro (reann suprime tudo) e os nudges voltam vazios: veredito
+    # pulado e finish stop com texto vazio (comportamento mantido),
+    # mas contador distinto + log registram o evento.
+    pre = "Vou verificar o resultado dos testes."
+    gateway_env.chat_script.append(
+        _text_events(pre)[:-1] + _invoke_events())
+    before = server._RESCUE.get("review_vazio_pos_reann", 0)
+
+    async def go():
+        result, _items = await _run_round(_tool_body("Rode os testes"))
+        assert result.get("calls"), "setup round should emit the invoke"
+        gateway_env.continue_script.append(_text_events(pre))
+        gateway_env.chat_script.append(_text_events(""))
+        gateway_env.chat_script.append(_text_events(""))
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app),
+                base_url="http://127.0.0.1",
+                headers={"Authorization": f"Bearer {API_KEY}"}) as http:
+            return await http.post("/v1/chat/completions",
+                                   json=_continuation_review_body())
+
+    resp = asyncio.run(go())
+    assert resp.status_code == 200, resp.text
+    frames = [line[6:] for line in resp.text.splitlines()
+              if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]"
+    choices = [c for f in frames[:-1]
+               for c in json.loads(f).get("choices", [])]
+    text = "".join((c["delta"].get("content") or "") for c in choices)
+    assert text == ""
+    assert choices[-1]["finish_reason"] == "stop"
+    assert server._RESCUE["review_vazio_pos_reann"] == before + 1
+    assert "ev=review_vazio_pos_reann" in capsys.readouterr().out
+
+
+# --- P7: Anthropic e /v1/responses ponta a ponta (motor real) -----
+# Os testes de adaptador acima usam run_chat_round fake (provam o
+# consumidor do flag). Aqui o produtor e o motor real: inicial
+# interrompida + nudge que estoura o teto (overflow) ou entrega
+# veredito limpo (controle), via ASGI nos dois protocolos que so
+# tinham cobertura fake.
+
+def _anthropic_review_body() -> dict:
+    return {
+        "model": "muse", "max_tokens": 512, "stream": True,
+        "messages": [{"role": "user", "content": REVIEWER}],
+        "tools": [{"name": "run_tests",
+                   "description": "Roda os testes",
+                   "input_schema": {"type": "object",
+                                    "properties": {}}}],
+    }
+
+
+def _responses_review_body() -> dict:
+    return {
+        "model": "muse", "stream": True, "input": REVIEWER,
+        "tools": [{"type": "function", "name": "run_tests",
+                   "description": "Roda os testes",
+                   "parameters": {"type": "object",
+                                  "properties": {}}}],
+    }
+
+
+async def _post_asgi(path: str, body: dict):
+    async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app),
+            base_url="http://127.0.0.1",
+            headers={"Authorization": f"Bearer {API_KEY}"}) as http:
+        return await http.post(path, json=body)
+
+
+def _sse_json_events(resp) -> list:
+    events = []
+    for line in resp.text.splitlines():
+        if line.startswith("data: ") and line[6:] != "[DONE]":
+            events.append(json.loads(line[6:]))
+    return events
+
+
+def _script_nudge_cenario(gateway_env, cenario: str) -> None:
+    gateway_env.chat_script.append(
+        _text_events(BROKEN, status="interrupted"))
+    gateway_env.chat_script.append(
+        _text_events(TAIL if cenario == "overflow" else CLEAN))
+
+
+@pytest.mark.parametrize("cenario", ["overflow", "limpo"])
+def test_asgi_anthropic_nudge_overflow_e_controle_limpo(
+        gateway_env, cenario):
+    _script_nudge_cenario(gateway_env, cenario)
+    before = server._RESCUE["review_overflow"]
+    resp = asyncio.run(_post_asgi("/v1/messages",
+                                  _anthropic_review_body()))
+    assert resp.status_code == 200, resp.text
+    events = _sse_json_events(resp)
+    text = "".join(
+        e["delta"].get("text") or "" for e in events
+        if e.get("type") == "content_block_delta"
+        and e["delta"].get("type") == "text_delta")
+    deltas = [e for e in events if e.get("type") == "message_delta"]
+    assert len(deltas) == 1
+    assert events[-1]["type"] == "message_stop"
+    assert len(gateway_env.recorded_chats) == 2  # inicial + 1 nudge
+    if cenario == "overflow":
+        assert text == server._REVIEW_OVERFLOW_NOTE
+        assert DONE not in text
+        assert deltas[0]["delta"]["stop_reason"] == "max_tokens"
+        assert server._RESCUE["review_overflow"] == before + 1
+    else:
+        assert text == CLEAN
+        assert deltas[0]["delta"]["stop_reason"] == "end_turn"
+        assert server._RESCUE["review_overflow"] == before
+
+
+@pytest.mark.parametrize("cenario", ["overflow", "limpo"])
+def test_asgi_responses_nudge_overflow_e_controle_limpo(
+        gateway_env, cenario):
+    _script_nudge_cenario(gateway_env, cenario)
+    before = server._RESCUE["review_overflow"]
+    resp = asyncio.run(_post_asgi("/v1/responses",
+                                  _responses_review_body()))
+    assert resp.status_code == 200, resp.text
+    events = _sse_json_events(resp)
+    text = "".join(e.get("delta") or "" for e in events
+                   if e.get("type") == "response.output_text.delta")
+    terminal = [e for e in events if e.get("type") in
+                ("response.completed", "response.incomplete")]
+    assert len(terminal) == 1
+    assert len(gateway_env.recorded_chats) == 2  # inicial + 1 nudge
+    if cenario == "overflow":
+        assert text == server._REVIEW_OVERFLOW_NOTE
+        assert DONE not in text
+        assert terminal[0]["type"] == "response.incomplete"
+        assert terminal[0]["response"]["status"] == "incomplete"
+        assert terminal[0]["response"]["incomplete_details"] == {
+            "reason": "max_output_tokens"}
+        assert server._RESCUE["review_overflow"] == before + 1
+    else:
+        assert text == CLEAN
+        assert terminal[0]["type"] == "response.completed"
+        assert terminal[0]["response"]["status"] == "completed"
+        assert terminal[0]["response"]["incomplete_details"] is None
+        assert server._RESCUE["review_overflow"] == before
+
+
+# --- P7: json_object + overflow explicito (fail-closed) ------------
+
+def test_asgi_json_object_overflow_nao_entrega_prefixo_parseavel(
+        gateway_env):
+    # Revisao COM response_format json_object: a tentativa estoura o
+    # teto do buffer JSON com um objeto done COMPLETO no prefixo
+    # (TAIL). Fail-closed: o cliente recebe a nota fixa sem JSON
+    # parseavel — nunca o objeto do prefixo —, finish length,
+    # metadata de unsatisfied e os dois contadores incrementam.
+    # Sem resgate/nudge: overflow nao gera nova tentativa.
+    gateway_env.chat_script.append(_text_events(TAIL))
+    before = server._RESCUE["review_overflow"]
+    before_unsat = server._RESCUE["json_unsatisfied"]
+    body = _tool_body(REVIEWER, stream=True,
+                      response_format={"type": "json_object"})
+    resp = asyncio.run(_post_asgi("/v1/chat/completions", body))
+    assert resp.status_code == 200, resp.text
+    frames = [line[6:] for line in resp.text.splitlines()
+              if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]"
+    payloads = [json.loads(f) for f in frames[:-1]]
+    choices = [c for p in payloads for c in p.get("choices", [])]
+    text = "".join((c["delta"].get("content") or "") for c in choices)
+    assert text == server._REVIEW_OVERFLOW_NOTE
+    assert DONE not in text
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(text)
+    assert choices[-1]["finish_reason"] == "length"
+    assert payloads[-1].get("metadata") == {
+        "gateway_json_unsatisfied": True}
+    assert server._RESCUE["review_overflow"] == before + 1
+    assert server._RESCUE["json_unsatisfied"] == before_unsat + 1
+    assert len(gateway_env.recorded_chats) == 1
+
+
+# --- P7: modos skip/suffix da entrega do nudge (ponta a ponta) -----
+# _nudge_delivery ja tem unitario (test_server_nudge/test_qos); aqui o
+# comportamento observavel no motor: em legacy o gatilho por tamanho
+# (<250) nudga resposta curta legitima ja streamada. skip = nudge
+# repetiu o streamado e NADA sai de novo (sem duplicar); suffix =
+# nudge estendeu e so o sufixo sai. Contadores por modo conferidos.
+
+_SKIP_SUFFIX_BASE = "Conferi e os 12 testes passaram."
+assert len(_SKIP_SUFFIX_BASE) < 250
+
+
+def test_nudge_skip_nao_duplica_texto_ja_streamado(
+        gateway_env, monkeypatch):
+    monkeypatch.setenv("MUSE_TURN_POLICY", "legacy")
+    gateway_env.chat_script.append(_text_events(_SKIP_SUFFIX_BASE))
+    gateway_env.chat_script.append(_text_events(_SKIP_SUFFIX_BASE))
+    before_skip = server._RESCUE["nudge_skip"]
+    before_suffix = server._RESCUE["nudge_suffix"]
+    result, items = asyncio.run(
+        _run_round(_tool_body("Rode os testes", stream=True)))
+    assert _streamed_text(items) == _SKIP_SUFFIX_BASE
+    assert result["text"] == _SKIP_SUFFIX_BASE
+    assert server._RESCUE["nudge_skip"] == before_skip + 1
+    assert server._RESCUE["nudge_suffix"] == before_suffix
+    assert len(gateway_env.recorded_chats) == 2  # inicial + 1 nudge
+
+
+def test_nudge_suffix_emite_so_o_sufixo_novo(gateway_env, monkeypatch):
+    monkeypatch.setenv("MUSE_TURN_POLICY", "legacy")
+    sufixo = " Detalhe: a suite completa ficou verde."
+    gateway_env.chat_script.append(_text_events(_SKIP_SUFFIX_BASE))
+    gateway_env.chat_script.append(
+        _text_events(_SKIP_SUFFIX_BASE + sufixo))
+    before_skip = server._RESCUE["nudge_skip"]
+    before_suffix = server._RESCUE["nudge_suffix"]
+    result, items = asyncio.run(
+        _run_round(_tool_body("Rode os testes", stream=True)))
+    textos = [v for kind, v in items if kind == "text"]
+    assert textos[-1] == sufixo
+    assert _streamed_text(items) == _SKIP_SUFFIX_BASE + sufixo
+    assert result["text"] == _SKIP_SUFFIX_BASE + sufixo
+    assert server._RESCUE["nudge_suffix"] == before_suffix + 1
+    assert server._RESCUE["nudge_skip"] == before_skip
+    assert len(gateway_env.recorded_chats) == 2  # inicial + 1 nudge

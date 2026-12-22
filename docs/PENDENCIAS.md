@@ -1799,6 +1799,16 @@ insuficiencia — reescrito como LIMITACAO na 2a auditoria, nao como
 garantia). Limite honesto: o
 ledger cobre o que o gateway VIU nesta conversa; compactacao ANTES de
 qualquer turno com tools nao tem evidencia retida (nada a reter).
+Limites reais (reconciliados na 3a rodada, ver secao abaixo): teto de
+8 itens x 2.000 chars por conversa; LRU de 32 conversas; recencia por
+ULTIMA observacao (reemissao identica move o item para o fim — antes
+era de primeira insercao); expulsao pelo teto de itens DECLARADA no
+cabecalho do bloco injetado ("items omitted by limit: N"); expulsao
+INTEIRA da conversa pelo LRU de 32 continua SEM declaracao no prompt
+(limitacao: sem estado extra nao se distingue "nunca houve evidencia"
+de "expulsa pelo LRU"); apos restart o ledger recomeca VAZIO;
+evidencia nao ligada (sid=None) nao injeta, nao e adotada no registro
+seguinte e expira por idade.
 
 A6 (MEDIO — falsos positivos do detector): substring do marcador nas
 ultimas 4 mensagens classificava como revisao (a) citacao literal
@@ -1825,7 +1835,7 @@ Total da bateria: 50 cenarios / 100 verificacoes (48 antigos + 2 novos
 de overflow/evidencia x 2 streams - 2 stream-only + 2 falsos
 positivos). 95 -> 100 no wrapper pytest.
 
-## Segunda auditoria (21/12, sobre 30abacc) — R1-R4 corrigidos
+## Segunda auditoria (21/12, sobre 30abacc) — R1-R4 corrigidos; lacunas sid=None/legado fechadas na 3a rodada (ver PLANO-AUDITORIA-42f5bd8)
 
 Auditoria independente revalidou a rodada anterior (suite 1.252 passed
 / 3 skipped, bateria 100/0 confirmados): os casos diretos de A1-A3
@@ -1870,9 +1880,10 @@ zip sem codigo).
 R3 (MEDIO — dedup por prefixo descartava falha mais recente): o ledger
 deduplicava por `text[:100]` — cabecalhos identicos com conclusoes
 opostas colapsavam e o sucesso antigo sobrevivia a falha nova que o
-contradiz. Correcao: identidade por sha256 do texto integral
-(reemissao identica nao duplica, explicito em docstring; ordem de
-insercao preservada); truncamento marcado no PROPRIO item (N real +
+contradiz. Correcao: identidade por sha256 do item armazenado (o
+marcador de truncamento embute o sha256 do original, separando
+textos que diferem alem do corte); reemissao identica nao duplica
+(explicito em docstring); truncamento marcado no PROPRIO item (N real +
 sha256 do original, dentro do teto); cabecalho do bloco injetado
 declara retencao limitada — fragmento nao se passa por prova
 completa. Reproducao `evidence_prefix_collision`: 1 item sem FAIL_NEW
@@ -1886,8 +1897,13 @@ sessao (restart/adocao) sem TTL mantinha o ledger antigo. Correcao:
 expiracao remove sessao E ledger; evidencia ligada a INSTANCIA da
 sessao (`{"sid", "itens"}`) — sid diferente ou sessao sumida nao
 injeta e itens de instancia morta sao descartados no registro
-seguinte; ledger nao-ligado (registrado antes da sessao existir)
-injeta e liga no registro seguinte sem perder itens. Reproducao
+seguinte. NOTA (conciliacao com a 3a rodada): a auditoria sobre
+42f5bd8 achou o R4 PARCIAL — ledger nao-ligado (registrado antes da
+sessao existir, sid=None) ainda injetava e era adotado no registro
+seguinte, e o fallback de formato legado (lista pura) sobrevivia.
+Comportamento vigente apos a 3a rodada: nao-ligado NAO injeta, NAO e
+adotado (itens antigos descartados) e expira POR IDADE mesmo sem
+sessao; detalhe na secao da 3a rodada abaixo. Reproducao
 `evidence_after_session_expiry`: old_evidence_retained true -> false.
 6 testes novos (tests/test_review_lifecycle.py) + casos novos de
 colisao/truncamento em tests/test_review_request.py.
@@ -1908,4 +1924,93 @@ pos-deploy ficaram FORA desta rodada (proibidos pela tarefa) —
 pendencia operacional: push + CI + sondas do plano em ambiente real
 (30/60/150 min, consumidor real do envelope, capacidade em conta
 real).
+
+## Terceira rodada (22/12, sobre 42f5bd8) — PLANO-AUDITORIA-42f5bd8
+
+Auditoria sobre 42f5bd8 confirmou R1/R2/R3 fechados no nucleo, mas
+achou o R4 PARCIAL (evidencia sid=None ainda injetava/adotava e o
+fallback de ledger legado sobrevivia) e bordas residuais no ledger e
+no backup. Itens do plano, estado nesta rodada:
+
+P1 (evidencia nao ligada, sid=None): NAO injeta mais — injecao exige
+sid nao nulo + sessao existente com o MESMO sid; NAO e adotada no
+registro seguinte (itens antigos descartados); expira POR IDADE
+(ultimo_ts monotonico vs SESSION_RESUME_TTL_S) mesmo sem sessao; e e
+descartada quando a sessao da rodada resolve com sid novo. Contador
+novo `review_evidencia_nao_ligada` registra as recusas de injecao.
+
+P2 (ledger legado): fallback de lista pura REMOVIDO — estrutura sem
+sid/itens e invalida, logada e descartada; estrutura unica
+{"sid", "itens", "ultimo_ts", "omitidos_total"}.
+
+P3 (declaracao de omissao e recencia): expulsao pelo teto de 8 itens
+agora e DECLARADA no cabecalho do bloco injetado ("items omitted by
+limit: N", via omitidos_total); recencia por ULTIMA observacao
+(reemissao identica move o item para o fim; politica documentada no
+cabecalho); injecao conta como uso (LRU); registro sem itens validos
+nao cria entrada nem toca o LRU. Limitacao honesta mantida: expulsao
+INTEIRA da conversa pelo LRU de 32 continua sem declaracao no prompt
+(sem estado extra nao se distingue "nunca houve" de "expulso") —
+comentario no codigo documenta.
+
+P4 (reconciliacao documental): esta secao + ajustes no titulo da 2a
+auditoria, nos paragrafos A5/R3/R4 acima e nas linhas G07/P10 do
+PLANO-GERAL-PROXY.md, para nenhuma alegacao ficar mais forte que a
+evidencia (limites 8 x 2.000, LRU 32, restart vazio, sid=None).
+
+P5 (bordas residuais do backup, scripts/backup_state.py): avisos
+destacados para MUSE_RESPONSES_DB inexistente e externo raw com
+papel de db; sidecars de externo em modo raw incluidos; restore com
+staging temporario (recusa nao suja o destino; retry limpo), lista
+`externos` + instrucao de reapontamento na saida e flag
+--restaurar-externos-na-origem (off por default); exclusao de codigo
+com casefold (Docs/, TESTS/, dockerfile nao escapam; trade-off
+documentado); --verify declara "checksum_apenas", com cegueiras
+documentadas (sqlite_linhas/quick_check validados no restore, nao no
+verify); ValueError/OSError/BadZipFile em main() viram
+{"ok": false, "erro": ...} com exit != 0.
+
+P6 (telemetria de overflow): resgate JSON que estoura o teto agora
+marca review_overflow=True + truncated=True e incrementa o contador
+UMA unica vez dentro do _json_finalize (a base completa segue
+entregue com json_unsatisfied); os adaptadores traduzem o flag -
+finish_reason=length / stop_reason=max_tokens / status=incomplete em
+vez de stop. Veredito vazio pos-reann ganhou estado proprio:
+contador `review_vazio_pos_reann` + log ev=review_vazio_pos_reann
+(finish continua stop, SSE fecha limpo). pick_best penaliza attempt
+com overflow em 0.5 no MESMO nivel de validade (limpa curta vence
+overflow longa no empate; overflow completa ainda vence promessa
+limpa - nao cruza niveis, e overflow sozinho continua sendo aceito:
+quem barra o veredito segue sendo a camada de review, R1/G06
+intactos). No legacy, excecao equivalente nas duas pernas.
+
+P7 (cobertura de testes): E2E com motor real para os adaptadores que
+so tinham teste de consumidor fake - Anthropic (/v1/messages:
+stop_reason=max_tokens + controle limpo) e /v1/responses
+(status=incomplete, incomplete_details=max_output_tokens + controle);
+json_object + overflow fail-closed no caminho de revisao (nota fixa
+nao parseavel, contadores review_overflow e json_unsatisfied);
+modos de entrega skip/suffix do nudge observados no motor com
+contadores; backup: tabela acima do limiar 200k (sqlite_linhas null +
+row_counts_omitidas; restore aceita null==null - cegueira documentada)
+e dedup de externo dentro do state dir + --extra-file duplicado.
+Fixture de tests/test_review_request.py isola evidencias E sessions.
+
+P8 (operacionais): pendente - carga real 30/60/150 min com
+TTFT/throughput medidos, consumidor real do envelope gateway_task e
+capacidade/concorrencia com conta real; exigem conta real, fora do
+escopo desta rodada. Sonda residual do auditor R2 em Temp apagada.
+
+Validacao executavel da rodada (registrada na integracao, sobre a
+arvore final): suite completa 1314 passed / 3 skipped (EXIT=0);
+bateria de goals 100 verificacoes / 0 divergencias (EXIT=0); harness
+de auditoria audit-autopilot-30abacc.py EXIT=0 com os flips
+anteriores mantidos (external_wal restored_rows=1;
+overflow_continuation_nudge finish=length + contador delta 1;
+overflow direto/json/nudge pausando com nota; evidence_prefix_collision
+retendo 2; evidence_after_session_expiry sem retencao) e flip NOVO
+evidence_unbound_sid_none (nao injeta sem sessao, nao injeta apos
+sessao nova, antiga nao retida, nova ligada ao sid). Push, CI,
+deploy e sondas em ambiente real ficaram FORA desta rodada
+(proibidos pela tarefa) - pendencia operacional.
 

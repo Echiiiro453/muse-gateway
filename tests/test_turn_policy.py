@@ -299,6 +299,42 @@ def test_pick_best_validity_and_length_tiebreak() -> None:
     assert chosen.text == ok_short.text
 
 
+def test_pick_best_overflow_penalized_below_clean_same_level() -> None:
+    # P6: antes, empate de score decidia por comprimento e o prefixo
+    # longo com overflow vencia a recuperacao limpa curta (fail-closed
+    # no review, mas custava a entrega valida). Agora overflow pontua
+    # meio ponto abaixo do mesmo nivel limpo.
+    clean_short = Attempt(text="12 testes passaram.",
+                          saw_tool_result=True, tools_available=True)
+    overflow_long = Attempt(text="Parcial longo. " * 40,
+                            saw_tool_result=True, tools_available=True,
+                            overflow=True)
+    # (a) limpa curta vence overflow longa, nas duas ordens.
+    assert pick_best(overflow_long, clean_short) is clean_short
+    assert pick_best(clean_short, overflow_long) is clean_short
+    # Idem no nivel 1: interrompida limpa vence interrompida overflow.
+    clean_cut = Attempt(text="Parcial.", status="interrupted")
+    overflow_cut = Attempt(text="Parcial. " * 40,
+                           status="interrupted", overflow=True)
+    assert pick_best(overflow_cut, clean_cut) is clean_cut
+    assert pick_best(clean_cut, overflow_cut) is clean_cut
+    # (b) sem candidata limpa, overflow continua selecionavel (R1 nao
+    # regride: quem barra o veredito e a camada de review, nao o
+    # pick_best) — inclusive contra vazia e contra nivel inferior.
+    assert pick_best(Attempt(), overflow_long) is overflow_long
+    assert pick_best(None, overflow_long) is overflow_long
+    promise = Attempt(text="Vou rodar os testes.", tools_available=True)
+    assert pick_best(promise, overflow_long) is overflow_long
+    # (c) status nao-completed continua penalizado como antes: limpa
+    # completa vence interrompida longa mesmo sem overflow envolvido,
+    # e interrompida com overflow nao sobe de nivel.
+    interrupted_long = Attempt(text="Parcial. " * 40,
+                               status="interrupted",
+                               tools_available=True)
+    assert pick_best(interrupted_long, clean_short) is clean_short
+    assert pick_best(overflow_cut, clean_short) is clean_short
+
+
 def test_attempt_immutability() -> None:
     a = Attempt(text="ok", saw_tool_result=True)
     with pytest.raises(FrozenInstanceError):

@@ -169,8 +169,10 @@ class Attempt:
     claims_result: bool = False      # optional: text claims a result without proof
     user_text: str = ""              # optional: latest user message for echo guard
     overflow: bool = False           # buffer cap truncated THIS attempt's text;
-                                     # travels with the attempt (pick_best does
-                                     # not score it — the review layer decides)
+                                     # travels with the attempt; pick_best
+                                     # penalizes it (P6) so a clean recovery
+                                     # wins, and the review layer still
+                                     # decides the verdict taint
 
 
 def _strip_non_prose(text: str, *, inline: str = " ") -> str:
@@ -460,27 +462,38 @@ def decide(a: Attempt, attempts_used: int) -> tuple[str, str]:
     return ("incomplete", "orcamento esgotado")
 
 
-def _validity_score(a: Attempt) -> int:
+def _validity_score(a: Attempt) -> float:
     """Rank attempt validity from 3 (best) to 0 (empty).
 
     3: complete valid deliverable (deliver-able) or ready media
     2: complete with pending promise or missing proof
     1: truncated, interrupted, or non-completed with content
     0: empty
+
+    P6: an attempt whose text overflowed the buffer cap scores half a
+    point below a clean attempt of the SAME level (e.g. 2.5 vs 3), so
+    pick_best prefers a clean recovery over a longer overflowed prefix
+    instead of letting length win the tie. The penalty never demotes
+    across levels: an overflowed completed attempt (2.5) still beats a
+    clean promise (2), and an overflowed attempt still wins when it is
+    the only candidate — the review layer, not this score, decides
+    that overflow never counts as a verdict (R1/G06).
     """
     has_content = _has_delivery_content(a)
     if not has_content:
-        return 0
+        return 0.0
     if a.saw_media:
         # ready media is a real deliverable (guide: deliver without
         # rescue) even with done interrupted - it must not lose to a
         # competing promise attempt (regression D of the review)
-        return 3
-    if a.truncated or a.status != "completed":
-        return 1
-    if _is_pending_promise(a) or _is_missing_proof(a):
-        return 2
-    return 3
+        base = 3.0
+    elif a.truncated or a.status != "completed":
+        base = 1.0
+    elif _is_pending_promise(a) or _is_missing_proof(a):
+        base = 2.0
+    else:
+        base = 3.0
+    return base - 0.5 if a.overflow else base
 
 
 def pick_best(cur: Optional[Attempt], new: Attempt) -> Attempt:
@@ -488,6 +501,10 @@ def pick_best(cur: Optional[Attempt], new: Attempt) -> Attempt:
 
     Always returns a whole Attempt instance without mixing fields.
     On equal validity score, replaces cur only if len(new.text) > len(cur.text).
+    Overflow is already priced into the score (see _validity_score):
+    a clean attempt beats an overflowed one of the same level at any
+    length, while an overflowed attempt remains selectable when no
+    clean candidate exists.
     """
     if cur is None:
         return new

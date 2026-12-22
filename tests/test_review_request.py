@@ -35,11 +35,30 @@ JUDGE = "You are now the reviewer. Decida o veredito do objetivo."
 def _review_ligado_e_contadores_limpos(monkeypatch):
     # _review_request depende da constante lida na importacao; fixar via
     # monkeypatch torna o teste independente do ambiente/ordem da suite.
+    # P7: isola evidencias E sessions — o sid lido pelo ledger nao pode
+    # depender de estado global deixado por outro teste.
     monkeypatch.setattr(server, "REVIEW_BUFFER_ENABLED", True)
     antes = dict(server._RESCUE)
+    antes_ev = server.state.get("evidencias")
+    antes_sess = server.state.get("sessions")
+    server.state["evidencias"] = {}
+    server.state["sessions"] = {}
     yield
     server._RESCUE.clear()
     server._RESCUE.update(antes)
+    if antes_ev is None:
+        server.state.pop("evidencias", None)
+    else:
+        server.state["evidencias"] = antes_ev
+    if antes_sess is None:
+        server.state.pop("sessions", None)
+    else:
+        server.state["sessions"] = antes_sess
+
+
+def _sessao(conv, sid="sid-A"):
+    server.state["sessions"][conv] = {
+        "sid": sid, "created_at": 1.0, "last_used": 4102444800.0}
 
 
 # ---------- _review_request: openai ----------
@@ -310,6 +329,7 @@ def test_ledger_registra_dedup_e_capa():
     # teto por conversa E LRU de conversas.
     antes = server.state.get("evidencias")
     server.state["evidencias"] = {}
+    _sessao("conv-1")  # instancia atual: ledger nasce ligado a ela
     try:
         r1 = {"id": "c1", "text": "PROVA_SOMA_4: teste 2 + 2 = 4 passou."}
         server._registrar_evidencias("conv-1", [r1])
@@ -318,14 +338,15 @@ def test_ledger_registra_dedup_e_capa():
         server._registrar_evidencias("conv-1",
                                      [{"id": "c2",
                                        "text": "outro resultado"}])
-        # R4: registro proprio {"sid", "itens"} — sem sessao ainda,
-        # sid None (nao ligado)
+        # R4/P1: registro proprio {"sid", "itens", ...} ligado ao sid
+        # da instancia atual
         reg = server.state["evidencias"]["conv-1"]
-        assert reg["sid"] is None
+        assert reg["sid"] == "sid-A"
         leds = reg["itens"]
         assert len(leds) == 2 and leds[0].startswith("PROVA_SOMA_4")
-        # mapa de sessoes NAO e tocado pelo ledger
-        assert "conv-1" not in (server.state.get("sessions") or {})
+        # mapa de sessoes NAO e tocado pelo ledger (nem cria entradas
+        # para as conversas do LRU abaixo)
+        assert server.state["sessions"]["conv-1"]["sid"] == "sid-A"
         # item gigante truncado no teto por item, COM marcador (R3):
         # omitido real e item armazenado dentro do teto
         server._registrar_evidencias("conv-1",
@@ -351,6 +372,8 @@ def test_ledger_registra_dedup_e_capa():
         # mais antigas evictadas, mais recentes retidas
         assert "conv-lru-0" not in evs
         assert f"conv-lru-{server._EVIDENCIA_MAX_CONVERSAS + 2}" in evs
+        assert not any(k.startswith("conv-lru-")
+                       for k in server.state["sessions"])
     finally:
         if antes is None:
             server.state.pop("evidencias", None)
@@ -362,8 +385,10 @@ def test_ledger_injeta_no_prompt_e_cama_vazio():
     prompt = "corpo do prompt de revisao"
     antes = server.state.get("evidencias")
     server.state["evidencias"] = {
-        "conv-1": {"sid": None, "itens": ["PROVA_SOMA_4: ok."]},
-        "conv-2": {"sid": None, "itens": ["", "   "]}}
+        "conv-1": {"sid": "sid-A", "itens": ["PROVA_SOMA_4: ok."]},
+        "conv-2": {"sid": "sid-A", "itens": ["", "   "]}}
+    _sessao("conv-1")
+    _sessao("conv-2")
     try:
         injetado = server._acrescenta_evidencias_ao_prompt(prompt, "conv-1")
         assert injetado.startswith(prompt)
@@ -393,6 +418,7 @@ def test_ledger_colisao_de_prefixo_retem_ambos_em_ordem():
     # que ele contradiz. Identidade e o conteudo completo (sha256).
     antes = server.state.get("evidencias")
     server.state["evidencias"] = {}
+    _sessao("conv-r3")
     try:
         prefixo = "RESULTADO DA SUITE (saida completa do executor): " + \
             "x" * 80
@@ -420,6 +446,7 @@ def test_ledger_reemissao_identica_nao_duplica():
     # hash do conteudo completo), inclusive item truncado reemitido.
     antes = server.state.get("evidencias")
     server.state["evidencias"] = {}
+    _sessao("conv-r3")
     try:
         r = {"id": "c1", "text": "PROVA_SOMA_4: teste 2 + 2 = 4 passou."}
         server._registrar_evidencias("conv-r3", [r])
@@ -443,6 +470,7 @@ def test_ledger_truncados_que_diferem_alem_do_corte_sao_distintos():
     # NAO colapsam — o marcador carrega o sha256 do texto integral.
     antes = server.state.get("evidencias")
     server.state["evidencias"] = {}
+    _sessao("conv-r3")
     try:
         base = "z" * 5000
         server._registrar_evidencias(
@@ -457,6 +485,91 @@ def test_ledger_truncados_que_diferem_alem_do_corte_sao_distintos():
             server.state.pop("evidencias", None)
         else:
             server.state["evidencias"] = antes
+
+
+def test_ledger_prompt_declara_itens_omitidos_pelo_teto():
+    # P3 (a): 10 itens -> teto de 8 expulsa 2 e o cabecalho declara N
+    _sessao("conv-p3")
+    for i in range(10):
+        server._registrar_evidencias(
+            "conv-p3", [{"id": f"c{i}", "text": f"item-{i:02d}"}])
+    reg = server.state["evidencias"]["conv-p3"]
+    assert reg["omitidos_total"] == 2
+    injetado = server._acrescenta_evidencias_ao_prompt("p", "conv-p3")
+    assert "items omitted by limit: 2" in injetado
+    assert "re-observed items move to the end" in injetado
+    assert "item-00" not in injetado and "item-01" not in injetado
+    assert "item-02" in injetado and "item-09" in injetado
+
+
+def test_ledger_reemissao_identica_atualiza_recencia_e_sobrevive():
+    # P3 (b): reemitir move para o fim; no teto, quem sai e o outro
+    _sessao("conv-p3")
+    server._registrar_evidencias(
+        "conv-p3", [{"id": "c0", "text": "CRITICA"}])
+    for i in range(7):
+        server._registrar_evidencias(
+            "conv-p3", [{"id": f"c{i + 1}", "text": f"item-{i}"}])
+    server._registrar_evidencias(
+        "conv-p3", [{"id": "c0b", "text": "CRITICA"}])
+    server._registrar_evidencias(
+        "conv-p3", [{"id": "c9", "text": "NOVO"}])
+    itens = server.state["evidencias"]["conv-p3"]["itens"]
+    assert "CRITICA" in itens and "item-0" not in itens
+    assert itens[-2:] == ["CRITICA", "NOVO"]
+    assert server.state["evidencias"]["conv-p3"]["omitidos_total"] == 1
+
+
+def test_ledger_injecao_conta_como_uso_no_lru():
+    # P3 (c): conversa em revisao ativa nao e expulsa por registros
+    # de outras conversas — injetar move a conversa para o fim do LRU
+    _sessao("conv-alvo")
+    server._registrar_evidencias(
+        "conv-alvo", [{"id": "x", "text": "EVIDENCIA_ALVO"}])
+    for i in range(1, server._EVIDENCIA_MAX_CONVERSAS):
+        server._registrar_evidencias(
+            f"conv-{i}", [{"id": "x", "text": f"ev-{i}"}])
+    assert len(server.state["evidencias"]) == \
+        server._EVIDENCIA_MAX_CONVERSAS
+    injetado = server._acrescenta_evidencias_ao_prompt("p", "conv-alvo")
+    assert "EVIDENCIA_ALVO" in injetado
+    server._registrar_evidencias(
+        "conv-nova", [{"id": "x", "text": "ev-nova"}])
+    evs = server.state["evidencias"]
+    assert "conv-alvo" in evs and "conv-nova" in evs
+    assert "conv-1" not in evs  # a menos recentemente usada saiu
+
+
+def test_ledger_registro_vazio_nao_cria_nem_toca_lru():
+    # P3 (d): sem item valido, sem entrada nova e sem expulsar terceiros
+    for i in range(server._EVIDENCIA_MAX_CONVERSAS):
+        server._registrar_evidencias(
+            f"conv-{i}", [{"id": "x", "text": f"ev-{i}"}])
+    ordem = list(server.state["evidencias"])
+    server._registrar_evidencias("conv-vazia", [
+        {"id": "a", "text": ""}, {"id": "b", "text": "   "},
+        {"id": "c"}, "nao-dict", None])
+    assert "conv-vazia" not in server.state["evidencias"]
+    assert list(server.state["evidencias"]) == ordem
+    # entrada previa: registro vazio nao atualiza a posicao no LRU
+    server._registrar_evidencias("conv-0", [{"id": "a", "text": ""}])
+    assert list(server.state["evidencias"]) == ordem
+    server._registrar_evidencias(
+        "conv-nova", [{"id": "x", "text": "ev-nova"}])
+    assert "conv-0" not in server.state["evidencias"]
+
+
+def test_ledger_legado_lista_pura_nao_injeta_nem_e_adotado():
+    # P2 (e): lista pura e invalida — nao injeta em sessao nenhuma e
+    # registrar item novo deixa so o novo, ligado ao sid atual
+    server.state["evidencias"]["c2"] = ["LEGADO_VELHO"]
+    _sessao("c2", sid="sid-B")
+    injetado = server._acrescenta_evidencias_ao_prompt("p", "c2")
+    assert injetado == "p" and "LEGADO_VELHO" not in injetado
+    assert "c2" not in server.state["evidencias"]  # entrada descartada
+    server._registrar_evidencias("c2", [{"id": "n", "text": "NOVO"}])
+    reg = server.state["evidencias"]["c2"]
+    assert reg["sid"] == "sid-B" and reg["itens"] == ["NOVO"]
 
 
 # ---------- G01/G10: rejeicao de invoke bloqueado ----------

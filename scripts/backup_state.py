@@ -14,8 +14,9 @@ saida so com logs/watchdog e fingia sucesso sem db, ledger, sessoes ou
 credenciais. Overrides respeitados: MUSE_RESPONSES_DB (db fora do dir)
 e --extra-file (cookies ou estado em caminho externo).
 
-Escopo (auditoria R2): backup de ESTADO, nunca snapshot de codigo.
-Quando o state dir e/ou contem a raiz do repo, ficam FORA do zip:
+Escopo (auditoria R2; bordas P5): backup de ESTADO, nunca snapshot
+de codigo. Quando o state dir e/ou contem a raiz do repo, ficam
+FORA do zip:
 - diretorios de codigo/artefatos: docs, muse, scripts, tests, .github,
   agx (primeiro componente do caminho) e, em qualquer nivel, .git,
   __pycache__, .venv, venv, node_modules, caches, execucoes-falha-ci,
@@ -25,6 +26,14 @@ Quando o state dir e/ou contem a raiz do repo, ficam FORA do zip:
   .gitignore, .dockerignore, Dockerfile, LICENSE; requirements*.txt.
 Arquivos de ESTADO (.db, .json, .jsonl, .txt de credenciais/cookies,
 gateway-*, sessions, ledger etc.) continuam entrando.
+Trade-off da exclusao (P5.5, consciente): a comparacao de nomes e
+casefold() — Docs/, TESTS/ e dockerfile NAO escapam num FS
+case-insensitive. Em troca: (a) codigo ANINHADO entra (sub/server.py
+fica: so a raiz e as entradas nomeadas sao excluidas, subdiretorio
+generico e tratado como estado); (b) estado legitimo com cara de
+codigo NA RAIZ sai (notas .md, config .toml, requirements*.txt na
+raiz nao viajam — mova para subdiretorio ou use --extra-file);
+(c) um arquivo de estado chamado docs/tests na raiz tambem sai.
 
 Snapshot consistente (A3, auditoria 21/12; R2): cada arquivo e lido
 UMA vez — os bytes lidos sao EXATAMENTE os que entram no zip e no
@@ -44,13 +53,42 @@ e o papel de cada override (nunca o conteudo). Antes de publicar
 sucesso, o zip temporario e reverificado byte a byte contra o proprio
 manifest; falha aborta sem renomear nada.
 
+Avisos (P5.1/P5.2): MUSE_RESPONSES_DB apontando arquivo inexistente
+ou viajando em modo raw (nao-SQLite, 0 bytes ou corrompido) NAO falha
+o backup — o operador pode ter movido de proposito — mas NUNCA sai
+ok silencioso: o JSON de saida (e o manifest) traz "avisos" com o
+papel e o nome. Externo em raw leva os sidecars -wal/-shm junto como
+evidencia (P5.3), igual ao interno em raw. Colisao so de caixa com
+arquivo ja incluido (interno Outro.db x externo outro.db, FS
+case-insensitive) RECUSA o externo com aviso, em vez de gerar zip que
+colide na restauracao.
+
 Restauracao: verifica TODOS os checksums do manifest antes de extrair
-um byte; roda PRAGMA quick_check nos dbs SQLite snapshotados quando
-presentes, reconta as linhas e recusa divergencia contra sqlite_linhas
+um byte; extrai para diretorio TEMPORARIO irmao do destino, roda
+PRAGMA quick_check nos dbs SQLite snapshotados quando presentes,
+reconta as linhas e recusa divergencia contra sqlite_linhas
 (continuidade de registros: "<arquivo>.<tabela>") e valida JSON do
-ledger/sessions; recusa destino nao-vazio. Nao inicie um servico
-restaurado apontando aos cookies/ledger ATIVOS do servico principal:
-use --into em diretorio NOVO.
+ledger/sessions; so apos TODAS as validacoes move os arquivos para o
+destino (P5.7: recusa nao deixa destino sujo nem bloqueia o retry;
+com --force, arquivos preexistentes nao sao tocados numa recusa).
+Recusa destino nao-vazio sem --force. A saida lista "externos"
+(arquivo/origem/papel) com instrucao de reapontamento (P5.4): o
+externo restaura em <into>/<arquivo>, NAO volta sozinho para a origem
+— reapointe MUSE_RESPONSES_DB/--extra-file ou copie; a flag
+--restaurar-externos-na-origem (OFF por default) faz essa copia de
+volta para a origem registrada, sobrescrevendo o que estiver la.
+Nao inicie um servico restaurado apontando aos cookies/ledger ATIVOS
+do servico principal: use --into em diretorio NOVO.
+
+--verify (P5.6, decisao consciente): valida SO manifest + checksum/
+tamanho de cada arquivo — e a checagem barata de integridade do zip
+contra o proprio manifest. NAO roda quick_check nem reconta
+sqlite_linhas: isso e papel do --restore, que tem o destino para
+validar. Cegueira conhecida e aceita: manifest adulterado em
+sqlite_linhas passa no --verify (e recusado no restore), e tabela
+acima de 200000 linhas e null nos dois lados (null == null passa
+mesmo com variacao grande acima do limiar). A saida declara
+"verificacao": "checksum_apenas" para ninguem confundir com restore.
 
 Limites explicitos (P10): memoria do processo (incl. o ledger de
 evidencias da revisao, A5 — in-memory com LRU), conexoes WSS e validade
@@ -63,8 +101,9 @@ zerado e as sessoes reabrem on-demand.
 Uso:
   python scripts\backup_state.py [--state-dir D] [--out D] [--label LBL]
       [--extra-file CAMINHO]...
-  python scripts\backup_state.py --verify ARQUIVO.zip
+  python scripts\backup_state.py --verify ARQUIVO.zip  (so checksum)
   python scripts\backup_state.py --restore ARQUIVO.zip --into D [--force]
+      [--restaurar-externos-na-origem]
 
 Exit code: 0 ok / 1 falha. Saida em JSON de uma linha; nomes de arquivo
 aparecem, CONTEUDO de arquivo nunca.
@@ -77,6 +116,7 @@ import datetime as _dt
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -120,8 +160,10 @@ SUFIXOS_CODIGO_RAIZ = frozenset((
     ".py", ".md", ".toml", ".yml", ".yaml", ".bat", ".cmd",
     ".ps1", ".sh", ".png",
 ))
+# P5.5: conjuntos comparados com casefold() — nomes aqui ja em caixa
+# baixa (dockerfile/license casam Dockerfile/LICENSE e vice-versa).
 NOMES_CODIGO_RAIZ = frozenset((
-    ".gitignore", ".dockerignore", "Dockerfile", "LICENSE",
+    ".gitignore", ".dockerignore", "dockerfile", "license",
 ))
 
 # Header de 16 bytes que identifica um banco SQLite (independente do
@@ -177,15 +219,21 @@ def _extras_com_papel(extras: list[Path] | None) -> list[tuple[Path, str]]:
 def _e_codigo_raiz(rel: str) -> bool:
     """Arquivo solto na raiz do state dir que e codigo/config/doc do
     repo (nunca estado). Estado na raiz (.db/.json/.jsonl/.txt de
-    credenciais/cookies/gateway-*) retorna False e entra no zip."""
+    credenciais/cookies/gateway-*) retorna False e entra no zip.
+
+    P5.5: comparacao casefold() (dockerfile, REQUIREMENTS.TXT,
+    README.MD saem igual as grafias canonicas). Trade-off: so a RAIZ
+    e filtrada — codigo aninhado (sub/server.py) retorna False e
+    entra, e estado legitimo .md/.toml/requirements*.txt na raiz sai
+    (documentado no docstring do modulo)."""
     if "/" in rel:
         return False
-    nome = rel
+    nome = rel.casefold()
     if nome in NOMES_CODIGO_RAIZ:
         return True
     if nome.startswith("requirements") and nome.endswith(".txt"):
         return True
-    return Path(nome).suffix.lower() in SUFIXOS_CODIGO_RAIZ
+    return Path(nome).suffix in SUFIXOS_CODIGO_RAIZ
 
 
 def _eh_sqlite(p: Path, tentativas: int = 8) -> bool:
@@ -433,27 +481,31 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
         # em qualquer nivel + ENTRADAS_FORA_RAIZ pelo primeiro
         # componente + codigo solto na raiz) e bytecode
         partes = rel.split("/")
-        if any(parto in DIRETORIOS_FORA for parto in partes[:-1]) \
-                or partes[0] in ENTRADAS_FORA_RAIZ \
-                or rel.endswith(".pyc") \
+        # P5.5: casefold em toda comparacao de nome (Docs/, TESTS/,
+        # Backups/ nao escapam num FS case-insensitive)
+        if any(parto.casefold() in DIRETORIOS_FORA
+               for parto in partes[:-1]) \
+                or partes[0].casefold() in ENTRADAS_FORA_RAIZ \
+                or rel.casefold().endswith(".pyc") \
                 or _e_codigo_raiz(rel):
             continue
         arquivos.append((p, rel))
     # dbs primeiro: o modo do snapshot decide o destino dos sidecars
     for p, rel in arquivos:
-        if p.suffix != ".db":
+        if p.suffix.casefold() != ".db":
             continue
         data, modo = _snapshot_db(p)
         modos[rel] = modo
         bytes_no_zip[rel] = data
         ja_incluidos.add(p.resolve())
     for p, rel in arquivos:
-        if p.suffix == ".db":
+        if p.suffix.casefold() == ".db":
             continue
         # snapshot auto-contido (backup API): o -wal/-shm do db VIVO
         # nem e LIDO — seria de outra versao dos dados e no Windows o
-        # outro processo pode negar a leitura do arquivo mapeado
-        if rel.endswith(("-wal", "-shm")) \
+        # outro processo pode negar a leitura do arquivo mapeado.
+        # Interno em modo raw: sidecars entram como evidencia (P5.3).
+        if rel.casefold().endswith(("-wal", "-shm")) \
                 and modos.get(rel[:-4]) == "sqlite_backup_api":
             continue
         bytes_no_zip[rel] = _ler_bytes_vivo(p)
@@ -463,9 +515,16 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
     # SQLite passa por backup API (WAL incluido), nao-SQLite por copia
     # viva de bytes. Origem/papel ficam no manifest (nunca conteudo).
     externos: list[dict] = []
+    avisos: list[str] = []
     vistos_extras: set[Path] = set()
     for extra, papel in _extras_com_papel(extras):
         if not extra.is_file():
+            # P5.1: configuracao explicita de servico apontando para o
+            # vazio nunca e sucesso silencioso (mas tambem nao falha:
+            # o operador pode ter movido o db de proposito)
+            if papel == "MUSE_RESPONSES_DB":
+                avisos.append(
+                    f"MUSE_RESPONSES_DB inexistente: {extra.name}")
             continue
         try:
             resolvido = extra.resolve()
@@ -477,6 +536,18 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
         rel = extra.name
         while rel in bytes_no_zip:
             rel = "externo/" + rel
+        # colisao SO de caixa (interno Outro.db x externo outro.db):
+        # num FS case-insensitive os dois viram o mesmo arquivo na
+        # restauracao — recusar o externo com aviso, nao arquivar
+        # ambiguo nem sobrescrever o interno em silencio
+        colide = next((n for n in bytes_no_zip
+                       if n != rel and n.casefold() == rel.casefold()),
+                      None)
+        if colide is not None:
+            avisos.append(
+                f"externo recusado por colisao de caixa: {rel} "
+                f"(papel {papel}) colide com {colide} ja incluido")
+            continue
         if _eh_sqlite(extra):
             data, modo = _snapshot_db(extra)
             modos[rel] = modo
@@ -484,15 +555,38 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
         else:
             modo = "raw"
             bytes_no_zip[rel] = _ler_bytes_vivo(extra)
+        if modo == "raw":
+            # P5.2: db esperado mas bytes nao-SQLite/0 bytes/corrompido
+            # viajando raw e destaque, nao ok mudo
+            if papel == "MUSE_RESPONSES_DB":
+                avisos.append(
+                    f"MUSE_RESPONSES_DB em modo raw "
+                    f"(nao-SQLite ou ilegivel): {rel}")
+            # P5.3: sidecars do externo raw viajam como evidencia,
+            # igual aos internos raw (antes: removidos/nunca lidos)
+            for suf in ("-wal", "-shm"):
+                side_src = Path(str(extra) + suf)
+                if not side_src.is_file():
+                    continue
+                side = rel + suf
+                if any(n.casefold() == side.casefold()
+                       for n in bytes_no_zip):
+                    avisos.append(
+                        f"sidecar externo nao incluido por colisao "
+                        f"de nome: {side}")
+                    continue
+                bytes_no_zip[side] = _ler_bytes_vivo(side_src)
         ja_incluidos.add(resolvido)
         externos.append({"arquivo": rel,
                          "origem": str(resolvido),
                          "papel": papel,
                          "modo": modo})
-    # sidecars -wal/-shm de db em modo raw viajam juntos (mesma
-    # evidencia); em modo backup_api o snapshot e auto-contido e os
-    # sidecars do db VIVO seriam de outra versao — ficam de fora
-    # (internos E externos: modos inclui os dois).
+    # sidecars -wal/-shm de INTERNO em modo backup_api que ja tenham
+    # sido lidos saem (snapshot auto-contido; sidecar do db VIVO seria
+    # de outra versao). Interno raw mantem os seus (evidencia) e
+    # externo raw teve os seus ADICIONADOS acima (P5.3); externo
+    # backup_api nunca teve sidecar lido. modos cobre internos e
+    # externos SQLite — o filtro abaixo so remove o que esta no zip.
     excluidos: list[str] = []
     for rel, modo in list(modos.items()):
         if modo != "sqlite_backup_api":
@@ -531,6 +625,7 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
                 "sqlite_linhas": sqlite_linhas,
                 "row_counts_omitidas": sorted(omitidas),
                 "externos": externos,
+                "avisos": avisos,
                 "sidecars_excluidos": sorted(excluidos)}
     esperado = {nome: nome in bytes_no_zip for nome in ESTADO_ESPERADO}
     # grava no temp do OUT e re-verifica ANTES de publicar: zip parcial
@@ -555,16 +650,19 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
                       "esperados": esperado,
                       "sqlite": modos or None,
                       "externos": externos or None,
+                      "avisos": avisos,
                       "label": label}))
     return 0
 
 
-def cmd_restore(zpath: Path, into: Path, force: bool) -> int:
+def cmd_restore(zpath: Path, into: Path, force: bool,
+                restaurar_externos_na_origem: bool = False) -> int:
     try:
         manifest = _verificar_zip(zpath)
     except (ValueError, zipfile.BadZipFile) as e:
         print(json.dumps({"ok": False, "erro": str(e)}))
         return 1
+    into_existia = into.is_dir()
     into.mkdir(parents=True, exist_ok=True)
     ja_tem = [p for p in into.iterdir()]
     if ja_tem and not force:
@@ -574,6 +672,26 @@ def cmd_restore(zpath: Path, into: Path, force: bool) -> int:
                                   "estado ativo do servico)"}))
         return 1
     arquivos = manifest.get("files") or {}
+    # P5.7: extrai e valida num staging temporario IRMAO do destino;
+    # so move para o destino apos TODAS as validacoes. Recusa
+    # (quick_check/linhas/JSON) nao deixa arquivo no destino, nao
+    # bloqueia o retry sem --force e, com --force, nao toca nos
+    # preexistentes. Daqui em diante `into` e o staging.
+    destino_final = into
+    staging = Path(tempfile.mkdtemp(prefix=".restore-staging-",
+                                     dir=str(into.parent)))
+    into = staging
+
+    def _recusa(erro: str) -> int:
+        shutil.rmtree(staging, ignore_errors=True)
+        if not into_existia:
+            try:
+                destino_final.rmdir()  # so remove se vazio
+            except OSError:
+                pass
+        print(json.dumps({"ok": False, "erro": erro}))
+        return 1
+
     with zipfile.ZipFile(zpath) as zf:
         for nome in arquivos:
             destino = into / nome
@@ -582,34 +700,67 @@ def cmd_restore(zpath: Path, into: Path, force: bool) -> int:
     db = into / "responses_store.db"
     sqlite_status = _quick_check_sqlite(db)
     if sqlite_status is not None and sqlite_status != "ok":
-        print(json.dumps({"ok": False, "erro": f"sqlite quick_check: "
-                                               f"{sqlite_status}"}))
-        return 1
+        return _recusa(f"sqlite quick_check: {sqlite_status}")
     # dbs SQLite restaurados fora do nome canonico (externos etc.)
     for rel, modo in sorted((manifest.get("sqlite_snapshot") or {}).items()):
         if rel == "responses_store.db" or modo != "sqlite_backup_api":
             continue
         status = _quick_check_sqlite(into / rel)
         if status is not None and status != "ok":
-            print(json.dumps({"ok": False,
-                              "erro": f"sqlite quick_check: {rel}: "
-                                      f"{status}"}))
-            return 1
+            return _recusa(f"sqlite quick_check: {rel}: {status}")
     # continuidade por registros: reconta e compara com o manifest
     erros_linhas = _comparar_linhas_sqlite(manifest, into)
     if erros_linhas:
-        print(json.dumps({"ok": False, "erro": erros_linhas[0]}))
-        return 1
+        return _recusa(erros_linhas[0])
     erros_json = _validar_json_estado(into)
     if erros_json:
-        print(json.dumps({"ok": False, "erro": "estado restaurado "
-                                               "invalido: " + "; ".join(erros_json)}))
-        return 1
+        return _recusa("estado restaurado invalido: "
+                       + "; ".join(erros_json))
     esperado = {nome: (into / nome).is_file() for nome in ESTADO_ESPERADO}
-    print(json.dumps({"ok": True, "destino": str(into.name),
+    # validado: move do staging para o destino (os.replace sobrescreve
+    # homonimos no --force; demais preexistentes ficam)
+    for nome in arquivos:
+        destino = destino_final / nome
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(into / nome, destino)
+    shutil.rmtree(staging, ignore_errors=True)
+    # P5.4: externos restauram em <destino>/<arquivo>, nao na origem —
+    # a saida lista arquivo/origem/papel e diz o reapontamento
+    externos = manifest.get("externos") or []
+    restaurados_na_origem: list[str] = []
+    if restaurar_externos_na_origem:
+        for ext in externos:
+            arquivo = str(ext.get("arquivo") or "")
+            origem = Path(str(ext.get("origem") or ""))
+            fonte = destino_final / arquivo
+            # arquivo do manifest tem de estar dentro do destino
+            if not arquivo or not fonte.is_file() \
+                    or destino_final.resolve() \
+                    not in fonte.resolve().parents:
+                continue
+            origem.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(fonte, origem)
+            restaurados_na_origem.append(arquivo)
+            # sidecars raw acompanham o externo de volta (evidencia)
+            for suf in ("-wal", "-shm"):
+                side = destino_final / (arquivo + suf)
+                if side.is_file():
+                    shutil.copyfile(side, Path(str(origem) + suf))
+    instrucao = None
+    if externos and not restaurar_externos_na_origem:
+        instrucao = ("externos restaurados dentro do destino; "
+                     "reapontar MUSE_RESPONSES_DB/--extra-file para "
+                     "<destino>/<arquivo> ou copiar para a origem "
+                     "registrada (ou repetir com "
+                     "--restaurar-externos-na-origem)")
+    print(json.dumps({"ok": True, "destino": str(destino_final.name),
                       "arquivos": len(arquivos),
                       "sqlite": sqlite_status or "sem-db",
-                      "esperados": esperado}))
+                      "esperados": esperado,
+                      "externos": externos,
+                      "instrucao_externos": instrucao,
+                      "restaurados_na_origem":
+                          restaurados_na_origem or None}))
     return 0
 
 
@@ -619,7 +770,11 @@ def cmd_verify(zpath: Path) -> int:
     except (ValueError, zipfile.BadZipFile) as e:
         print(json.dumps({"ok": False, "erro": str(e)}))
         return 1
+    # P5.6: verify e SO checksum/tamanho contra o manifest — nao
+    # roda quick_check nem reconta sqlite_linhas (papel do restore);
+    # a saida declara isso para nao parecer validacao completa
     print(json.dumps({"ok": True,
+                      "verificacao": "checksum_apenas",
                       "arquivos": len(manifest.get("files") or {}),
                       "label": manifest.get("label"),
                       "created_at": manifest.get("created_at")}))
@@ -634,22 +789,40 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--extra-file", type=Path, action="append", default=None,
                     help="arquivo de estado FORA do state dir (ex.: "
                          "cookies em outro caminho); repetivel")
-    ap.add_argument("--verify", type=Path, default=None)
+    ap.add_argument("--verify", type=Path, default=None,
+                    help="valida SO manifest+checksum/tamanho; NAO "
+                         "roda quick_check nem reconta sqlite_linhas "
+                         "(isso e papel do --restore; tabela >200000 "
+                         "linhas e null nos dois lados)")
     ap.add_argument("--restore", type=Path, default=None)
     ap.add_argument("--into", type=Path, default=None)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--restaurar-externos-na-origem",
+                    action="store_true",
+                    help="apos restaurar, copia os externos de volta "
+                         "para a origem registrada no manifest "
+                         "(sobrescreve; OFF por default)")
     args = ap.parse_args(argv)
-    if args.restore is not None:
-        if args.into is None:
-            print(json.dumps({"ok": False,
-                              "erro": "--restore exige --into"}))
-            return 1
-        return cmd_restore(args.restore, args.into, args.force)
-    if args.verify is not None:
-        return cmd_verify(args.verify)
-    return cmd_backup(args.state_dir or _estado_padrao(),
-                      args.out or Path.cwd(), args.label,
-                      args.extra_file)
+    # P5.8: ilegivel/contagem (ValueError) e erro operacional com
+    # JSON {ok: false, erro} e exit != 0, nunca traceback
+    try:
+        if args.restore is not None:
+            if args.into is None:
+                print(json.dumps({"ok": False,
+                                  "erro": "--restore exige --into"}))
+                return 1
+            return cmd_restore(
+                args.restore, args.into, args.force,
+                restaurar_externos_na_origem=
+                args.restaurar_externos_na_origem)
+        if args.verify is not None:
+            return cmd_verify(args.verify)
+        return cmd_backup(args.state_dir or _estado_padrao(),
+                          args.out or Path.cwd(), args.label,
+                          args.extra_file)
+    except (ValueError, OSError, zipfile.BadZipFile) as e:
+        print(json.dumps({"ok": False, "erro": str(e)}))
+        return 1
 
 
 if __name__ == "__main__":

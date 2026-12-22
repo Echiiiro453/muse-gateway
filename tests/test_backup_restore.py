@@ -393,6 +393,12 @@ def test_restore_falha_se_linhas_divergem(tmp_path):
     assert saida["ok"] is False
     assert ("continuidade de registros divergiu: "
             "responses_store.db.responses") in saida["erro"]
+    # P5.7: recusa nao deixa arquivo no destino (staging temporario)
+    # e o retry limpo, sem --force, funciona no MESMO destino
+    assert not destino.exists() or not any(destino.iterdir())
+    r = _roda("--restore", str(zpath), "--into", str(destino))
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert (destino / "responses_store.db").is_file()
 
 
 # ---------- R2: backup de ESTADO nao arquiva codigo do repo ----------
@@ -456,3 +462,297 @@ def test_zip_de_estado_nao_contem_codigo(tmp_path):
         assert proibido not in nomes
     assert not any(n.startswith(("docs/", "tests/", "muse/", "scripts/",
                                  ".github/", "backups/")) for n in nomes)
+
+
+# ---------- P5: bordas residuais do backup (R2) ----------
+
+def _estado_minimo(tmp: Path) -> Path:
+    state = tmp / "estado"
+    state.mkdir()
+    (state / "sessions.json").write_text("{}", encoding="utf-8")
+    return state
+
+
+def test_p5_responses_db_inexistente_avisa_sem_falhar(tmp_path,
+                                                      monkeypatch,
+                                                      capsys):
+    # P5.1: papel explicito apontando para o vazio = ok + aviso com
+    # o papel destacado, nunca sucesso silencioso (e nao falha)
+    mod = _carrega_script()
+    state = _estado_minimo(tmp_path)
+    monkeypatch.setenv("MUSE_RESPONSES_DB",
+                       str(tmp_path / "sumiu" / "meu.db"))
+    assert mod.cmd_backup(state, tmp_path / "bk", "p5") == 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert saida["ok"] is True
+    assert saida["avisos"] == ["MUSE_RESPONSES_DB inexistente: meu.db"]
+    zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
+    with zipfile.ZipFile(zpath) as zf:
+        manifest = json.loads(zf.read("manifest.json"))
+    assert manifest["avisos"] == saida["avisos"]
+    assert manifest["externos"] == []
+
+
+def test_p5_externo_raw_avisa_e_sidecars_viajam(tmp_path, monkeypatch,
+                                                capsys):
+    # P5.2+P5.3+P5.4: texto com nome .db + papel de db = aviso raw;
+    # -wal/-shm do externo raw entram no zip; restore lista externos
+    mod = _carrega_script()
+    state = _estado_minimo(tmp_path)
+    ext = tmp_path / "externo"
+    ext.mkdir()
+    db = ext / "meu.db"
+    db.write_text("isto nao e sqlite", encoding="utf-8")
+    (ext / "meu.db-wal").write_text("wal-evidencia", encoding="utf-8")
+    (ext / "meu.db-shm").write_text("shm-evidencia", encoding="utf-8")
+    monkeypatch.setenv("MUSE_RESPONSES_DB", str(db))
+    assert mod.cmd_backup(state, tmp_path / "bk", "p5") == 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert saida["ok"] is True
+    assert any("MUSE_RESPONSES_DB" in a and "raw" in a
+               for a in saida["avisos"]), saida["avisos"]
+    zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
+    with zipfile.ZipFile(zpath) as zf:
+        nomes = set(zf.namelist())
+        manifest = json.loads(zf.read("manifest.json"))
+    assert {"meu.db", "meu.db-wal", "meu.db-shm"} <= nomes
+    assert manifest["externos"][0]["modo"] == "raw"
+    destino = tmp_path / "restaurado"
+    assert mod.cmd_restore(zpath, destino, False) == 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert saida["externos"] == [{
+        "arquivo": "meu.db", "origem": str(db.resolve()),
+        "papel": "MUSE_RESPONSES_DB", "modo": "raw"}]
+    assert "reapontar" in saida["instrucao_externos"]
+    assert (destino / "meu.db-wal").is_file()
+
+
+def test_p5_externo_zero_bytes_avisa_raw(tmp_path, monkeypatch, capsys):
+    # P5.2: arquivo de 0 bytes com papel de db tambem e raw avisado
+    mod = _carrega_script()
+    state = _estado_minimo(tmp_path)
+    db = tmp_path / "vazio.db"
+    db.write_bytes(b"")
+    monkeypatch.setenv("MUSE_RESPONSES_DB", str(db))
+    assert mod.cmd_backup(state, tmp_path / "bk", "p5") == 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert any("MUSE_RESPONSES_DB" in a and "raw" in a
+               for a in saida["avisos"]), saida["avisos"]
+
+
+def _cria_db(path: Path, valor: str) -> None:
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("CREATE TABLE t (v TEXT)")
+        con.execute("INSERT INTO t VALUES (?)", (valor,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_p5_colisao_de_caixa_recusa_externo_com_aviso(tmp_path,
+                                                      monkeypatch,
+                                                      capsys):
+    # interno Outro.db x externo outro.db: num FS case-insensitive
+    # colidiriam na restauracao — externo recusado com aviso
+    mod = _carrega_script()
+    state = _estado_minimo(tmp_path)
+    _cria_db(state / "Outro.db", "interno")
+    ext = tmp_path / "externo"
+    ext.mkdir()
+    _cria_db(ext / "outro.db", "externo")
+    monkeypatch.setenv("MUSE_RESPONSES_DB", str(ext / "outro.db"))
+    assert mod.cmd_backup(state, tmp_path / "bk", "p5") == 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert any("colisao de caixa" in a for a in saida["avisos"]), saida
+    zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
+    with zipfile.ZipFile(zpath) as zf:
+        nomes = set(zf.namelist())
+        manifest = json.loads(zf.read("manifest.json"))
+    assert "Outro.db" in nomes
+    assert "outro.db" not in nomes
+    assert not any(n.startswith("externo/") for n in nomes)
+    assert manifest["externos"] == []
+
+
+def test_p5_exclusao_casefold_docs_dockerfile(tmp_path, monkeypatch):
+    # P5.5: Docs/, TESTS/, dockerfile, REQUIREMENTS.TXT nao escapam;
+    # codigo aninhado sub/server.py ENTRA (trade-off documentado)
+    mod = _carrega_script()
+    monkeypatch.delenv("MUSE_RESPONSES_DB", raising=False)
+    raiz = tmp_path / "repo_simulado"
+    (raiz / "Docs").mkdir(parents=True)
+    (raiz / "TESTS").mkdir()
+    (raiz / "sub").mkdir()
+    (raiz / "Docs" / "guia.txt").write_text("doc", encoding="utf-8")
+    (raiz / "TESTS" / "test_x.txt").write_text("t", encoding="utf-8")
+    (raiz / "dockerfile").write_text("FROM x", encoding="utf-8")
+    (raiz / "REQUIREMENTS.TXT").write_text("pytest", encoding="utf-8")
+    (raiz / "sub" / "server.py").write_text("X = 1", encoding="utf-8")
+    (raiz / "sessions.json").write_text("{}", encoding="utf-8")
+    assert mod.cmd_backup(raiz, tmp_path / "bk", "p5") == 0
+    zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
+    with zipfile.ZipFile(zpath) as zf:
+        nomes = set(zf.namelist())
+    assert "Docs/guia.txt" not in nomes
+    assert "TESTS/test_x.txt" not in nomes
+    assert "dockerfile" not in nomes
+    assert "REQUIREMENTS.TXT" not in nomes
+    assert "sub/server.py" in nomes  # aninhado entra: documentado
+    assert "sessions.json" in nomes
+
+
+def test_p5_restore_externos_flag_origem(tmp_path, monkeypatch, capsys):
+    # P5.4: sem flag, externo fica no destino e a saida instrui o
+    # reapontamento; com --restaurar-externos-na-origem, volta para
+    # a origem registrada (nome fora do canonico incluido)
+    mod = _carrega_script()
+    state = _estado_minimo(tmp_path)
+    ext = tmp_path / "externo"
+    ext.mkdir()
+    db = ext / "meu-banco.db"
+    _cria_db(db, "dado")
+    monkeypatch.setenv("MUSE_RESPONSES_DB", str(db))
+    assert mod.cmd_backup(state, tmp_path / "bk", "p5") == 0
+    capsys.readouterr()
+    zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
+    db.rename(ext / "meu-banco.db.bak")
+    destino = tmp_path / "restaurado"
+    assert mod.cmd_restore(zpath, destino, False) == 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert saida["externos"][0]["arquivo"] == "meu-banco.db"
+    assert saida["externos"][0]["papel"] == "MUSE_RESPONSES_DB"
+    assert "reapontar" in saida["instrucao_externos"]
+    assert (destino / "meu-banco.db").is_file()
+    assert not db.exists()  # sem flag: origem nao e tocada
+    destino2 = tmp_path / "restaurado2"
+    assert mod.cmd_restore(
+        zpath, destino2, False,
+        restaurar_externos_na_origem=True) == 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert saida["restaurados_na_origem"] == ["meu-banco.db"]
+    assert db.is_file()
+    con = sqlite3.connect(str(db))
+    try:
+        assert con.execute("SELECT v FROM t").fetchone()[0] == "dado"
+    finally:
+        con.close()
+
+
+def test_p5_main_valueerror_vira_json_sem_traceback(tmp_path,
+                                                    monkeypatch,
+                                                    capsys):
+    # P5.8: ValueError de ilegivel/contagem sai como JSON
+    # {ok: false, erro} com exit != 0, nunca traceback
+    mod = _carrega_script()
+    state = _estado_minimo(tmp_path)
+    (state / "responses_store.db").write_bytes(b"x")
+    monkeypatch.delenv("MUSE_RESPONSES_DB", raising=False)
+
+    def _ilegivel(_p):
+        raise ValueError("ilegivel: responses_store.db: simulado")
+
+    monkeypatch.setattr(mod, "_snapshot_db", _ilegivel)
+    rc = mod.main(["--state-dir", str(state),
+                   "--out", str(tmp_path / "bk")])
+    assert rc != 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert saida["ok"] is False
+    assert "ilegivel" in saida["erro"]
+
+
+# ---------- P7: limiar 200k e dedup dentro do state dir ----------
+
+def test_p7_tabela_acima_limiar_200k_null_e_restore_aceita(
+        tmp_path, monkeypatch):
+    # Tabela > LIMIAR_CONTAGEM_LINHAS: sqlite_linhas vira null e a
+    # tabela entra em row_counts_omitidas; tabela pequena segue com
+    # contagem exata. No restore, null == null e aceito (cegueira
+    # documentada: acima do limiar nao ha contagem exata dos dois
+    # lados). Linhas reais (200001) porque o limiar e default de
+    # funcao ligado na definicao — patch na constante nao alcanca
+    # cmd_backup/cmd_restore.
+    mod = _carrega_script()
+    assert mod.LIMIAR_CONTAGEM_LINHAS == 200000
+    state = _estado_minimo(tmp_path)
+    con = sqlite3.connect(str(state / "responses_store.db"))
+    try:
+        con.execute("CREATE TABLE grande (n INTEGER)")
+        con.execute("CREATE TABLE pequena (v TEXT)")
+        con.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL "
+            "SELECT n + 1 FROM seq WHERE n < 200001) "
+            "INSERT INTO grande SELECT n FROM seq")
+        con.executemany("INSERT INTO pequena VALUES (?)",
+                        [("a",), ("b",), ("c",)])
+        con.commit()
+    finally:
+        con.close()
+    monkeypatch.delenv("MUSE_RESPONSES_DB", raising=False)
+    assert mod.cmd_backup(state, tmp_path / "bk", "p7") == 0
+    zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
+    with zipfile.ZipFile(zpath) as zf:
+        manifest = json.loads(zf.read("manifest.json"))
+    assert manifest["sqlite_linhas"]["responses_store.db"] == {
+        "grande": None, "pequena": 3}
+    assert manifest["row_counts_omitidas"] == [
+        "responses_store.db.grande"]
+    assert mod.cmd_verify(zpath) == 0
+    destino = tmp_path / "restaurado"
+    assert mod.cmd_restore(zpath, destino, False) == 0
+    conr = sqlite3.connect(str(destino / "responses_store.db"))
+    try:
+        assert conr.execute(
+            "SELECT COUNT(*) FROM grande").fetchone()[0] == 200001
+        assert conr.execute(
+            "SELECT COUNT(*) FROM pequena").fetchone()[0] == 3
+        assert conr.execute(
+            "PRAGMA quick_check").fetchone()[0] == "ok"
+    finally:
+        conr.close()
+
+
+def test_p7_dedup_externo_dentro_state_dir_e_extra_duplicado(
+        tmp_path, monkeypatch, capsys):
+    # Dedup por caminho resolvido (ja_incluidos/vistos_extras):
+    # MUSE_RESPONSES_DB apontando para db JA dentro do state dir nao
+    # duplica a entrada no zip nem vira externo; o mesmo --extra-file
+    # passado 2x entra uma vez so, com um unico registro em externos.
+    mod = _carrega_script()
+    state = _estado_minimo(tmp_path)
+    _cria_db(state / "responses_store.db", "interno")
+    ext = tmp_path / "externo"
+    ext.mkdir()
+    _cria_db(ext / "extra.db", "externo")
+    monkeypatch.setenv("MUSE_RESPONSES_DB",
+                       str(state / "responses_store.db"))
+    assert mod.cmd_backup(state, tmp_path / "bk", "p7",
+                          extras=[ext / "extra.db",
+                                  ext / "extra.db"]) == 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert saida["ok"] is True
+    assert saida["avisos"] == []
+    zpath = next((tmp_path / "bk").glob("muse-gateway-estado-*.zip"))
+    with zipfile.ZipFile(zpath) as zf:
+        nomes = zf.namelist()
+        manifest = json.loads(zf.read("manifest.json"))
+    assert nomes.count("responses_store.db") == 1
+    assert nomes.count("extra.db") == 1
+    assert not any(n.startswith("externo/") for n in nomes)
+    assert manifest["externos"] == [{
+        "arquivo": "extra.db",
+        "origem": str((ext / "extra.db").resolve()),
+        "papel": "extra_file",
+        "modo": "sqlite_backup_api",
+    }]
+    assert manifest["avisos"] == []
+    destino = tmp_path / "restaurado"
+    assert mod.cmd_restore(zpath, destino, False) == 0
+    for nome, valor in (("responses_store.db", "interno"),
+                        ("extra.db", "externo")):
+        con = sqlite3.connect(str(destino / nome))
+        try:
+            assert con.execute(
+                "SELECT v FROM t").fetchone()[0] == valor
+        finally:
+            con.close()
