@@ -335,6 +335,17 @@ def test_auth_sinal_categoria_e_limpeza_explicita():
         metrics.note_auth_ok()
 
 
+def test_auth_limpa_nao_e_recente_em_maquina_recem_iniciada(monkeypatch):
+    monkeypatch.setattr(metrics.time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(metrics, "AUTH_REJEITADA",
+                        {"ultimo_ts": 0.0, "ultimo_status": None})
+    assert metrics._auth_recente() is False
+    metrics.note_auth_rejected(401)
+    assert metrics._auth_recente() is True
+    metrics.note_auth_ok()
+    assert metrics._auth_recente() is False
+
+
 def test_marker_403_tem_instrucao_de_permissao(monkeypatch, tmp_path):
     """P03: 403 NAO e 'expirado' — marcador de sessao com instrucao de
     permissao/estado de conta, sem mandar re-exportar cookies cego."""

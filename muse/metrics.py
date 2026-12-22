@@ -260,8 +260,11 @@ def note_auth_ok():
 
 def _auth_recente() -> bool:
     """Rejeicao de auth observada dentro da janela (relogio monotonic)."""
-    return (time.monotonic() - AUTH_REJEITADA["ultimo_ts"]) \
-        < AUTH_REJEITADA_JANELA_S
+    ultimo = AUTH_REJEITADA["ultimo_ts"]
+    # Zero significa sinal ausente/limpo, nao uma rejeicao no boot.
+    # Em runners recem-iniciados monotonic() ainda pode ser < 900s.
+    return ultimo > 0 and \
+        0 <= time.monotonic() - ultimo < AUTH_REJEITADA_JANELA_S
 
 
 def _marker_dir() -> Path:

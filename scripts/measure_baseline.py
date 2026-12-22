@@ -97,12 +97,17 @@ def _corpo() -> dict:
                           "content": "Carga de baseline do proxy."}]}
 
 
-async def _uma_rodada() -> float:
+async def _uma_rodada(cancel_ready: asyncio.Event | None = None) -> float:
     result: dict = {}
     t0 = time.perf_counter()
     async for _item in server._run_chat_round_impl(
             _RequestFake(), _corpo(), "openai", result):
-        pass  # consome o stream como um cliente SSE faria
+        if cancel_ready is not None and _item[0] == "text":
+            # Barreira no primeiro conteudo: cancelamento mid-stream
+            # independente da velocidade do SO/CPU. Um sleep de 1ms
+            # podia deixar a rodada inteira terminar antes de cancel().
+            cancel_ready.set()
+            await asyncio.Event().wait()
     return (time.perf_counter() - t0) * 1000.0
 
 
@@ -169,13 +174,16 @@ def main() -> int:
             for _ in range(args.rounds):
                 texto.append(await _uma_rodada())
             for _ in range(args.cancel):
-                t = asyncio.create_task(_uma_rodada())
-                await asyncio.sleep(0.001)
-                t.cancel()
+                pronto = asyncio.Event()
+                t = asyncio.create_task(_uma_rodada(pronto))
                 try:
-                    await t
-                except asyncio.CancelledError:
-                    cancelados += 1
+                    await asyncio.wait_for(pronto.wait(), timeout=5)
+                finally:
+                    t.cancel()
+                    try:
+                        await t
+                    except asyncio.CancelledError:
+                        cancelados += 1
             for _ in range(30):
                 await asyncio.sleep(0)
             return {
