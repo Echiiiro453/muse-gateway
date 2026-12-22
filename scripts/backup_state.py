@@ -59,6 +59,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -120,6 +121,26 @@ def _arquivos_extra() -> list[Path]:
     return extras
 
 
+def _ler_bytes_vivo(p: Path, tentativas: int = 8) -> bytes:
+    """Leitura de arquivo VIVO com retry curto em PermissionError.
+
+    No Windows, outro processo pode negar a leitura TRANSITORIAMENTE
+    (sharing violation: db em WAL, -shm mapeado, log sendo escrito).
+    Servico de backup: re-tentar e o comportamento correto, nao
+    mascara — quem falha em todas as tentativas levanta o OSError
+    original (ValueError no chamador), nunca ok fingido.
+    """
+    ultimo: OSError | None = None
+    for i in range(tentativas):
+        try:
+            return p.read_bytes()
+        except OSError as e:  # PermissionError incluido (e filha de OSError)
+            ultimo = e
+            time.sleep(0.025 * (i + 1))
+    assert ultimo is not None
+    raise ultimo
+
+
 def _snapshot_db(db: Path) -> tuple[bytes, str]:
     """Bytes CONSISTENTES de um db SQLite vivo.
 
@@ -141,12 +162,12 @@ def _snapshot_db(db: Path) -> tuple[bytes, str]:
                 dst.close()
         finally:
             src.close()
-        return Path(tmp).read_bytes(), "sqlite_backup_api"
+        return _ler_bytes_vivo(Path(tmp)), "sqlite_backup_api"
     except sqlite3.Error:
         # db corrompido/ilegivel: preserva os bytes brutos (e os
         # sidecars, la no chamador) em vez de falhar o backup inteiro
         try:
-            return db.read_bytes(), "raw"
+            return _ler_bytes_vivo(db), "raw"
         except OSError as e:
             raise ValueError(f"ilegivel: {db.name}: {e}") from None
     finally:
@@ -226,6 +247,7 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
     bytes_no_zip: dict[str, bytes] = {}
     modos: dict[str, str] = {}
     ja_incluidos: set[Path] = set()
+    arquivos: list[tuple[Path, str]] = []
     for p in sorted(state_dir.rglob("*")):
         if not p.is_file():
             continue
@@ -238,13 +260,25 @@ def cmd_backup(state_dir: Path, out_dir: Path, label: str,
         if any(parto in DIRETORIOS_FORA for parto in rel.split("/")[:-1]) \
                 or rel.endswith(".pyc"):
             continue
+        arquivos.append((p, rel))
+    # dbs primeiro: o modo do snapshot decide o destino dos sidecars
+    for p, rel in arquivos:
+        if p.suffix != ".db":
+            continue
+        data, modo = _snapshot_db(p)
+        modos[rel] = modo
+        bytes_no_zip[rel] = data
+        ja_incluidos.add(p.resolve())
+    for p, rel in arquivos:
         if p.suffix == ".db":
-            data, modo = _snapshot_db(p)
-            modos[rel] = modo
-            bytes_no_zip[rel] = data
-            ja_incluidos.add(p.resolve())
-        else:
-            bytes_no_zip[rel] = p.read_bytes()
+            continue
+        # snapshot auto-contido (backup API): o -wal/-shm do db VIVO
+        # nem e LIDO — seria de outra versao dos dados e no Windows o
+        # outro processo pode negar a leitura do arquivo mapeado
+        if rel.endswith(("-wal", "-shm")) \
+                and modos.get(rel[:-4]) == "sqlite_backup_api":
+            continue
+        bytes_no_zip[rel] = _ler_bytes_vivo(p)
     # overrides fora do state dir (MUSE_RESPONSES_DB / --extra-file)
     for extra in list(extras or []) + _arquivos_extra():
         if not extra.is_file():
