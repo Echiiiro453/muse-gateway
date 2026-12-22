@@ -64,8 +64,11 @@ def test_ttl_remove_sessao_e_evidencia_e_nova_execucao_comeca_limpa():
     server._expire_stale_conv(server.state["sessions"], CONV)
     assert CONV not in server.state["sessions"]
     assert CONV not in server.state["evidencias"]
-    # prompt de revisao nao contem mais a evidencia antiga
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    # prompt de revisao nao contem mais a evidencia antiga (A05: nota neutra)
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "PASS_OLD" not in _p
+    assert "Evidências anteriores indisponíveis; isso não comprova que " \
+        "não houve execução." in _p
     # nova execucao com o mesmo prefixo: sessao nova abre primeiro e
     # so a evidencia registrada ja ligada a ela entra no ledger (P1)
     _sessao("sid-B")
@@ -95,17 +98,22 @@ def test_ligacao_por_sid_na_injecao():
         PROMPT, CONV)
     # instancia substituida (restart/adocao sem TTL): NAO injeta
     _sessao("sid-B")
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "PROVA_SOMA_4" not in _p
+    assert "Evidências anteriores indisponíveis" in _p
     # sessao sumida com ledger ligado: NAO injeta
     server.state["sessions"].pop(CONV)
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "PROVA_SOMA_4" not in _p
     # P1: ledger nao ligado (sid None) NUNCA injeta, com ou sem sessao
     server.state["evidencias"][CONV] = {
         "sid": None, "itens": ["PROVA_SOMA_4: ok."]}
     antes = server._RESCUE["review_evidencia_nao_ligada"]
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "PROVA_SOMA_4" not in _p
     _sessao("sid-B")
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "PROVA_SOMA_4" not in _p
     assert server._RESCUE["review_evidencia_nao_ligada"] == antes + 2
 
 
@@ -117,7 +125,8 @@ def test_registro_liga_ao_sid_atual_e_substituicao_descarta_itens():
     assert reg["sid"] == "sid-A" and reg["itens"] == ["EVIDENCIA_A"]
     # sessao substituida sem TTL: evidencia de A nao injeta em B...
     _sessao("sid-B")
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "EVIDENCIA_A" not in _p
     # ...e registrar evidencia nova em B nao re-liga os itens de A
     server._registrar_evidencias(
         CONV, [{"id": "c2", "text": "EVIDENCIA_B"}])
@@ -136,7 +145,9 @@ def test_registro_sem_sessao_nao_injeta_nem_e_adotado_depois():
     reg = server.state["evidencias"][CONV]
     assert reg["sid"] is None and "ultimo_ts" in reg
     _sessao("sid-A")  # sessao aberta depois do registro
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "EVIDENCIA_ANTIGA" not in _p
+    assert "Evidências anteriores indisponíveis" in _p
     server._registrar_evidencias(
         CONV, [{"id": "c2", "text": "EVIDENCIA_NOVA"}])
     reg = server.state["evidencias"][CONV]
@@ -157,7 +168,8 @@ def test_sessao_sumida_registro_novo_nao_ressuscita_itens_velhos():
     reg = server.state["evidencias"][CONV]
     assert reg["sid"] is None and reg["itens"] == ["EVIDENCIA_NOVA"]
     # sem instancia, nem a evidencia nova injeta (P1)
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "EVIDENCIA_NOVA" not in _p
 
 
 def test_nao_ligado_sem_sessao_expire_nao_injeta():
@@ -165,7 +177,9 @@ def test_nao_ligado_sem_sessao_expire_nao_injeta():
     server._registrar_evidencias(
         CONV, [{"id": "c1", "text": "VELHA_NAO_LIGADA"}])
     server._expire_stale_conv(server.state["sessions"], CONV)
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "VELHA_NAO_LIGADA" not in _p
+    assert "Evidências anteriores indisponíveis" in _p
 
 
 def test_nao_ligado_mais_velho_que_ttl_expira_por_idade():
@@ -176,7 +190,8 @@ def test_nao_ligado_mais_velho_que_ttl_expira_por_idade():
     reg["ultimo_ts"] = time.monotonic() - server.SESSION_RESUME_TTL_S - 1
     server._expire_stale_conv(server.state["sessions"], CONV)
     assert CONV not in server.state["evidencias"]
-    assert server._acrescenta_evidencias_ao_prompt(PROMPT, CONV) == PROMPT
+    _p = server._acrescenta_evidencias_ao_prompt(PROMPT, CONV)
+    assert _p.startswith(PROMPT) and "VELHA_NAO_LIGADA" not in _p
     # sem ultimo_ts valido tambem nao prova frescor: descarta
     server.state["evidencias"][CONV] = {
         "sid": None, "itens": ["SEM_TIMESTAMP"]}
@@ -214,11 +229,11 @@ class _FakeMetricsHistory:
 
 def test_integracao_asgi_registro_antes_da_sessao_nao_injeta_depois(
         monkeypatch, tmp_path):
-    # P1 (e): request real de revisao cujo registro de evidencia
-    # precede a abertura da sessao. O prompt dessa rodada e o da
-    # revisao subsequente (mesma conv_key, sem re-registrar o tool
-    # result) nao levam o bloco de evidencias: o ledger nao ligado e
-    # descartado na resolucao do sid, nunca adotado.
+    # P1/A04 (e): request real de revisao com tool result no request atual
+    # e sessao AINDA NAO aberta. A evidencia local e registrada somente
+    # depois de resolver a instancia nova e entra no prompt final; a
+    # revisao seguinte (mesma conv_key/instancia) reutiliza o ledger
+    # ligado a ela. O ledger antigo sem vinculo continua sem ser adotado.
     api_key = "k-review-lifecycle-test-1234567890"
     ScriptedMuseClient.reset()
     monkeypatch.setenv("MUSE_PREWARM", "0")
@@ -256,9 +271,9 @@ def test_integracao_asgi_registro_antes_da_sessao_nao_injeta_depois(
             {"role": "assistant", "content": None, "tool_calls": [{
                 "id": "inv-lifecycle-1", "type": "function",
                 "function": {"name": "run_tests", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "inv-lifecycle-1",
-             "content": "EVIDENCIA_ANTES_DA_SESSAO: PASS"},
             {"role": "user", "content": juiz},
+            {"role": "tool", "tool_call_id": "inv-lifecycle-1",
+             "content": "EVIDENCIA_ATUAL_DA_SESSAO: PASS"},
         ]}
     corpo_revisao = {
         "model": "muse", "tools": tools, "messages": [
@@ -287,16 +302,19 @@ def test_integracao_asgi_registro_antes_da_sessao_nao_injeta_depois(
         prompts = [c["prompt"]
                    for c in ScriptedMuseClient.recorded_chats]
         assert len(prompts) == 2
-        # rodada 1: registro precede a abertura; sem bloco injetado
-        assert "[evidence ledger]" not in prompts[0]
-        # revisao subsequente: sessao existe, mas a evidencia nao
-        # ligada nao foi adotada — nem bloco, nem marcador
-        assert "[evidence ledger]" not in prompts[1]
-        assert "EVIDENCIA_ANTES_DA_SESSAO" not in prompts[1]
-        assert server.state["sessions"]  # sessao foi aberta de fato
-        assert not any(
-            "EVIDENCIA_ANTES_DA_SESSAO" in str(reg)
-            for reg in server.state["evidencias"].values())
+        # rodada 1: sessao aberta e local registrada DEPOIS da resolucao;
+        # evidencia atual aparece no bloco ligado a instancia nova
+        assert "[evidence ledger]" in prompts[0]
+        assert "EVIDENCIA_ATUAL_DA_SESSAO" in prompts[0]
+        # revisao subsequente: mesma instancia, ledger retido reutilizado
+        assert "[evidence ledger]" in prompts[1]
+        assert "EVIDENCIA_ATUAL_DA_SESSAO" in prompts[1]
+        sid = server.state["sessions"][server.compute_conv_key(
+            corpo_com_tool, "openai")]["sid"]
+        regs = [reg for reg in server.state["evidencias"].values()
+                if reg.get("sid") == sid]
+        assert regs and any(
+            "EVIDENCIA_ATUAL_DA_SESSAO" in str(reg) for reg in regs)
     finally:
         asyncio.run(pool.close_all())
         server.state.clear()

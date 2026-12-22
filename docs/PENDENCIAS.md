@@ -1,5 +1,14 @@
 # Pendências de correção e validação
 
+> **Revisão após `5dfed77` — 22/12/2026:** as rodadas abaixo são histórico.
+> “P1–P7 concluídos” não significa que todos os critérios do plano posterior
+> tenham sido atendidos. O descarte de `sid=None` também perdia evidência
+> atual na abertura; a ausência do LRU era silenciosa; o contador de itens
+> omitidos era cumulativo; restore ainda precisava conter caminhos e
+> garantir recusa/limpeza em erros SQLite. Acompanhar testes, correções e
+> limites em [VALIDACAO-5dfed77.md](VALIDACAO-5dfed77.md).
+> Não interpretar “E2E real” dos testes ASGI como conta Muse real.
+
 **Referência:** `35facba` — commit 74, 17/12/2026.
 
 Conferido no código atual e cruzado com auditoria somente leitura do muse.
@@ -2013,4 +2022,73 @@ evidence_unbound_sid_none (nao injeta sem sessao, nao injeta apos
 sessao nova, antiga nao retida, nova ligada ao sid). Push, CI,
 deploy e sondas em ambiente real ficaram FORA desta rodada
 (proibidos pela tarefa) - pendencia operacional.
+
+## GOAL-REVIEW v4 + integridade de backup (22/12): decisao vinculada a tentativa, nivel superior e orcamento unico
+
+Correcao do objetivo "OpenCode nao conclui goal com geracao falha,
+cancelada, truncada ou com decisoes conflitantes". Evidencia executada
+nesta rodada, sobre a arvore final: sonda de 120 combinacoes
+`CASOS 120 FALHAS 0` (antes: `78` falhas, `docs/sonda-antes.txt`);
+suite completa 1485 passed / 4 skipped (EXIT=0; antes: 6 failed /
+1417 passed, `docs/suite-antes.txt`); bateria vendida do pacote goal
+3 passed; conjunto exigido de revisao/backup 180 passed; relatorio
+completo em [RESULTADO-INTEGRIDADE-5dfed77.md](RESULTADO-INTEGRIDADE-5dfed77.md).
+
+Correcoes das afirmacoes v2/v3 (o que o texto anterior dizia x o que e):
+
+- "Objetos duplicados viram o ULTIMO objeto valido" (v2, item 1):
+  RAIZ duplicada de campo decisório (`verdict`/`reason`/`next_step`)
+  agora INVALIDA a decisão (`_json_root_com_dups`); semanticas
+  conflitantes NUNCA sao decididas por ordem (texto original segue ao
+  juiz em base; nota sem JSON quando o parser do consumidor leria o
+  bruto). Equivalentes continuam consolidando a ultima ocorrencia.
+- "Veredito validado pelo contrato" (v3): a validacao NAO olhava o
+  ESTADO DA TENTATIVA que produziu o texto. Agora a decisao e
+  vinculada: `failed`/`cancelled`/`canceled`/`interrupted`, status
+  AUSENTE (fim de fluxo sem `delta.message_done`) e truncamento de
+  transporte NUNCA viram veredito — nota fixa sem JSON quando o parser
+  de referencia (1o `{` ao ultimo `}`) leria o texto bruto, texto
+  original caso contrario (`review_failed_status` preservado). Uma
+  recuperacao autorizada limpa decide por si (falha anterior nao
+  contamina; resposta falha nova nao ganha por ser mais longa).
+- "Orçamento 2 gerações por request" (v3): o teto so era checado antes
+  de nudges — resgate JSON em obj/schema abria 3a geracao e `invoke`
+  rejeitado ainda permitia resgate. Agora inicio, retry vazio, nudge e
+  resgate compartilham o MESMO orcamento (`review_ger` chega ao
+  `_json_finalize`) e apos invoke rejeitado nenhuma geracao nova
+  acontece (teto 1 no caso `invoke` da sonda).
+- Objeto aninhado em campo/array NUNCA e veredito (o parser de
+  referencia lerla: nota sem JSON na entrega); cauda acima de
+  `_JSON_EXTRACT_MAX_CHARS` e fail-closed (`corte_cauda`).
+- Overflow (P6 re-fechado): contagem `review_overflow` unica por
+  request (finalize decide com nucleo puro `_review_verdict_calc`;
+  contagem acontece na revalidacao unica do fechamento), calls
+  preservadas com overflow e `stop_reason`/`finish_reason` de
+  `tool_use` vence `max_tokens` nos adaptadores Anthropic/OpenAI.
+
+Backup (P10, rodada `5dfed77`): colisao de nome em mesmo segundo
+resolvida por hardlink exclusivo com sufixo deterministico (nada e
+sobrescrito); restore em destino novo via staging privado + `os.rename`
+atomico; `--force` com diario `.restore-original-*` antes da 1a
+substituicao e rollback por identidade `(st_dev, st_ino)`; rollback
+falho preserva diario/originais com `estado_publicacao=parcial`. Limites
+nao-bloqueantes aceitos pela 2a revisao independente (sem bloqueantes):
+janela TOCTOU em destino novo criado entre preflight e rollback;
+`recuperacao.json` nao cobre `principal_movido`/criacoes novas;
+`stack.clear()` acima de 512 niveis de aninhamento em texto adversarial.
+
+Isolamento de teste corrigido (sem mudanca de expectativa): o
+`MUSE_RESPONSES_DB` global do conftest vazava para o backup sintetico
+quando testes de revisao criavam o banco no temp —
+`_backup_tres_arquivos` agora e hermetico (delenv); achado do conjunto
+exigido, nao de producao. Achado funcional da 2a revisao corrigido:
+em revisao com `json_object`/`json_schema`, veredito valido seguido de
+`{}` perdia a decisao para a extracao generica (fechamento mais
+tardio) — o span extraido so e entregue se ele mesmo satisfaz o
+contrato; regressao coberta em `tests/test_review_verdict_binding.py`
+(27 testes) e sonda integrada ao pytest em `tests/test_goal_review_sonda.py`.
+
+Pendencia operacional mantida: push/CI, conta real, carga 30/60/150 min,
+concorrencia real e consumidor real de `gateway_task` — fora desta
+execucao (proibidos pela tarefa).
 

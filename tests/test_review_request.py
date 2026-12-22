@@ -399,12 +399,17 @@ def test_ledger_injeta_no_prompt_e_cama_vazio():
         assert "Retention is limited" in injetado
         assert "most recent" in injetado
         assert "truncated" in injetado
-        # ledger so de strings vazias: prompt intacto
-        assert server._acrescenta_evidencias_ao_prompt(
-            prompt, "conv-2") == prompt
-        # sem ledger (sessao nova/sem tool results): prompt intacto
-        assert server._acrescenta_evidencias_ao_prompt(
-            prompt, "conv-inexistente") == prompt
+        # ledger so de strings vazias: sem evidencia, nota neutra A05
+        _vazio = server._acrescenta_evidencias_ao_prompt(prompt, "conv-2")
+        assert _vazio.startswith(prompt) and "PROVA" not in _vazio
+        assert "Evidências anteriores indisponíveis" in _vazio
+        assert "[evidence ledger]" not in _vazio
+        # sem ledger (sessao nova/sem tool results): nota neutra A05
+        _sem = server._acrescenta_evidencias_ao_prompt(
+            prompt, "conv-inexistente")
+        assert _sem.startswith(prompt)
+        assert "Evidências anteriores indisponíveis" in _sem
+        assert "[evidence ledger]" not in _sem
     finally:
         if antes is None:
             server.state.pop("evidencias", None)
@@ -496,8 +501,11 @@ def test_ledger_prompt_declara_itens_omitidos_pelo_teto():
     reg = server.state["evidencias"]["conv-p3"]
     assert reg["omitidos_total"] == 2
     injetado = server._acrescenta_evidencias_ao_prompt("p", "conv-p3")
-    assert "items omitted by limit: 2" in injetado
+    assert "eviction events by the item limit" in injetado.lower()
+    assert "(this session instance): 2" in injetado
+    assert "not a count of distinct items currently absent" in injetado
     assert "re-observed items move to the end" in injetado
+    assert "items omitted by limit" not in injetado
     assert "item-00" not in injetado and "item-01" not in injetado
     assert "item-02" in injetado and "item-09" in injetado
 
@@ -565,7 +573,8 @@ def test_ledger_legado_lista_pura_nao_injeta_nem_e_adotado():
     server.state["evidencias"]["c2"] = ["LEGADO_VELHO"]
     _sessao("c2", sid="sid-B")
     injetado = server._acrescenta_evidencias_ao_prompt("p", "c2")
-    assert injetado == "p" and "LEGADO_VELHO" not in injetado
+    assert injetado.startswith("p") and "LEGADO_VELHO" not in injetado
+    assert "Evidências anteriores indisponíveis" in injetado
     assert "c2" not in server.state["evidencias"]  # entrada descartada
     server._registrar_evidencias("c2", [{"id": "n", "text": "NOVO"}])
     reg = server.state["evidencias"]["c2"]

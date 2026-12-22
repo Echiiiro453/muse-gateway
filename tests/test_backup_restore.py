@@ -23,12 +23,14 @@ O que o ensaio prova (aceite do plano P10 + auditoria 21/12):
 """
 
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -496,7 +498,8 @@ def test_p5_responses_db_inexistente_avisa_sem_falhar(tmp_path,
 def test_p5_externo_raw_avisa_e_sidecars_viajam(tmp_path, monkeypatch,
                                                 capsys):
     # P5.2+P5.3+P5.4: texto com nome .db + papel de db = aviso raw;
-    # -wal/-shm do externo raw entram no zip; restore lista externos
+    # -wal/-shm entram no ZIP como evidencia, mas A02 recusa retomar banco
+    # declarado invalido, inclusive se seu nome nao e o canonico.
     mod = _carrega_script()
     state = _estado_minimo(tmp_path)
     ext = tmp_path / "externo"
@@ -518,13 +521,17 @@ def test_p5_externo_raw_avisa_e_sidecars_viajam(tmp_path, monkeypatch,
     assert {"meu.db", "meu.db-wal", "meu.db-shm"} <= nomes
     assert manifest["externos"][0]["modo"] == "raw"
     destino = tmp_path / "restaurado"
-    assert mod.cmd_restore(zpath, destino, False) == 0
+    assert mod.cmd_verify(zpath) == 0
+    assert _primeiro_json(capsys.readouterr().out)["avisos_backup"]
+    assert mod.cmd_restore(zpath, destino, False) == 1
     saida = _primeiro_json(capsys.readouterr().out)
-    assert saida["externos"] == [{
-        "arquivo": "meu.db", "origem": str(db.resolve()),
-        "papel": "MUSE_RESPONSES_DB", "modo": "raw"}]
-    assert "reapontar" in saida["instrucao_externos"]
-    assert (destino / "meu.db-wal").is_file()
+    assert saida["ok"] is False
+    assert "sqlite quick_check" in saida["erro"]
+    assert saida["externos_planejados"] == ["meu.db"]
+    assert saida["externos_no_destino"] == []
+    assert saida["avisos_backup"] == manifest["avisos"]
+    assert not destino.exists()
+    assert not list(tmp_path.glob(".restore-staging-*"))
 
 
 def test_p5_externo_zero_bytes_avisa_raw(tmp_path, monkeypatch, capsys):
@@ -603,9 +610,9 @@ def test_p5_exclusao_casefold_docs_dockerfile(tmp_path, monkeypatch):
 
 
 def test_p5_restore_externos_flag_origem(tmp_path, monkeypatch, capsys):
-    # P5.4: sem flag, externo fica no destino e a saida instrui o
-    # reapontamento; com --restaurar-externos-na-origem, volta para
-    # a origem registrada (nome fora do canonico incluido)
+    # A03: origem do manifest NAO e escrita implicitamente; flag antiga
+    # recusa com migracao; copia externa exige --restaurar-externo
+    # MEMBRO=CAMINHO (e --servico-parado para SQLite).
     mod = _carrega_script()
     state = _estado_minimo(tmp_path)
     ext = tmp_path / "externo"
@@ -624,11 +631,18 @@ def test_p5_restore_externos_flag_origem(tmp_path, monkeypatch, capsys):
     assert saida["externos"][0]["papel"] == "MUSE_RESPONSES_DB"
     assert "reapontar" in saida["instrucao_externos"]
     assert (destino / "meu-banco.db").is_file()
-    assert not db.exists()  # sem flag: origem nao e tocada
+    assert not db.exists()  # origem nao e tocada
     destino2 = tmp_path / "restaurado2"
     assert mod.cmd_restore(
         zpath, destino2, False,
-        restaurar_externos_na_origem=True) == 0
+        restaurar_externos_na_origem=True) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert erro["ok"] is False and "--restaurar-externo" in erro["erro"]
+    assert not db.exists() and not destino2.exists()
+    assert mod.cmd_restore(
+        zpath, destino2, False,
+        restaurar_externos=[f"meu-banco.db={db}"],
+        servico_parado=True) == 0
     saida = _primeiro_json(capsys.readouterr().out)
     assert saida["restaurados_na_origem"] == ["meu-banco.db"]
     assert db.is_file()
@@ -714,10 +728,10 @@ def test_p7_tabela_acima_limiar_200k_null_e_restore_aceita(
 
 def test_p7_dedup_externo_dentro_state_dir_e_extra_duplicado(
         tmp_path, monkeypatch, capsys):
-    # Dedup por caminho resolvido (ja_incluidos/vistos_extras):
-    # MUSE_RESPONSES_DB apontando para db JA dentro do state dir nao
-    # duplica a entrada no zip nem vira externo; o mesmo --extra-file
-    # passado 2x entra uma vez so, com um unico registro em externos.
+    # A07: dedup por caminho resolvido nao apaga papeis. DB dentro do
+    # state dir apontado por MUSE_RESPONSES_DB nao duplica bytes no zip,
+    # mas preserva a associacao papel -> membro em externos; o mesmo
+    # --extra-file 2x entra uma vez so, com um unico registro.
     mod = _carrega_script()
     state = _estado_minimo(tmp_path)
     _cria_db(state / "responses_store.db", "interno")
@@ -744,6 +758,11 @@ def test_p7_dedup_externo_dentro_state_dir_e_extra_duplicado(
         "origem": str((ext / "extra.db").resolve()),
         "papel": "extra_file",
         "modo": "sqlite_backup_api",
+    }, {
+        "arquivo": "responses_store.db",
+        "origem": str((state / "responses_store.db").resolve()),
+        "papel": "MUSE_RESPONSES_DB",
+        "modo": "sqlite_backup_api",
     }]
     assert manifest["avisos"] == []
     destino = tmp_path / "restaurado"
@@ -756,3 +775,293 @@ def test_p7_dedup_externo_dentro_state_dir_e_extra_duplicado(
                 "SELECT v FROM t").fetchone()[0] == valor
         finally:
             con.close()
+
+
+# Limite registrado: falhas recuperaveis sao ensaiadas; queda abrupta/energia
+# desligada entre syscalls nao e simulada (sem fsync do diario) e pode exigir
+# recuperacao operacional pelo journal/.restore-original-* preservados.
+def _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch):
+    """ZIP sintetico com tres arquivos para ensaiar publicacao.
+
+    Hermético: remove MUSE_RESPONSES_DB herdado do conftest — quando
+    testes anteriores do MESMO processo criam esse db no temp, o
+    backup o incluiria como externo e o restore publicaria arquivos
+    alem dos tres sinteticos (isolamento de ordem, achado do conjunto
+    exigido em 22/12)."""
+    monkeypatch.delenv("MUSE_RESPONSES_DB", raising=False)
+    state = tmp_path / "estado"
+    state.mkdir(exist_ok=True)
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (state / name).write_bytes(("novo-" + name).encode())
+    out = tmp_path / "bk"
+    assert mod.cmd_backup(state, out, "falha") == 0
+    capsys.readouterr()
+    return next(out.glob("*.zip"))
+
+
+def test_colisao_mesmo_segundo_preserva_ambas_versoes(tmp_path, monkeypatch, capsys):
+    """Mesmo segundo+label: dois ZIPs distintos, cada um com sua versao.
+
+    Relogio fixado em 2026-12-22 12:34:56; dado.txt muda entre os backups.
+    O sufixo e deterministico (-1, -2, ...) e o primeiro nome nao e
+    sobrescrito. Limite: publicacao por hardlink exclusivo no mesmo
+    diretorio/volume; queda abrupta entre syscalls pode deixar temporario
+    orfao, nunca um nome final apontando para ZIP parcial.
+    """
+    mod = _carrega_script()
+    real_datetime = mod._dt.datetime
+
+    class Relogio(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime(2026, 12, 22, 12, 34, 56, tzinfo=tz)
+
+    monkeypatch.setattr(mod._dt, "datetime", Relogio)
+    monkeypatch.delenv("MUSE_RESPONSES_DB", raising=False)
+    state = tmp_path / "estado"
+    state.mkdir()
+    out = tmp_path / "bk"
+    base_nome = "muse-gateway-estado-20261222-123456-igual"
+    resultados = []
+    for version in (b"primeiro", b"segundo"):
+        (state / "dado.txt").write_bytes(version)
+        assert mod.cmd_backup(state, out, "igual") == 0
+        result = _primeiro_json(capsys.readouterr().out)
+        assert (out / result["zip"]).exists()
+        resultados.append((result["zip"], version))
+    nomes = [nome for nome, _ in resultados]
+    assert len(set(nomes)) == 2
+    assert nomes[0] == base_nome + ".zip"
+    assert nomes[1] != nomes[0] and nomes[1].startswith(base_nome)
+    assert sorted(p.name for p in out.iterdir()) == sorted(nomes)
+    for index, (nome, version) in enumerate(resultados):
+        zpath = out / nome
+        assert mod.cmd_verify(zpath) == 0
+        verificacao = _primeiro_json(capsys.readouterr().out)
+        assert verificacao["ok"] is True
+        assert verificacao["verificacao"] == "checksum_apenas"
+        with zipfile.ZipFile(zpath) as zf:
+            assert zf.read("dado.txt") == version
+        destino = tmp_path / f"restore-{index}"
+        assert mod.cmd_restore(zpath, destino, False) == 0
+        capsys.readouterr()
+        assert (destino / "dado.txt").read_bytes() == version
+
+
+def test_colisao_concorrente_nao_sobrescreve(tmp_path, monkeypatch, capsys):
+    """Concorrencia no mesmo segundo+label preserva o primeiro e os dois novos.
+
+    Um backup previo (versao "primeiro") ja existe no diretorio; dois
+    backups concorrentes de estados distintos publicam no mesmo out_dir,
+    segundo e label. Os tres ZIPs sao distintos, verificaveis e restauram
+    cada qual sua propria versao. Limite: exclusao mutua e por hardlink
+    exclusivo no FS local (nao e lock distribuido); queda abrupta entre
+    syscalls nao e simulada.
+    """
+    mod = _carrega_script()
+    real_datetime = mod._dt.datetime
+
+    class Relogio(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime(2026, 12, 22, 12, 34, 56, tzinfo=tz)
+
+    monkeypatch.setattr(mod._dt, "datetime", Relogio)
+    monkeypatch.delenv("MUSE_RESPONSES_DB", raising=False)
+    out = tmp_path / "bk"
+    estados = {}
+    for nome, versao in (("primeiro", b"primeiro"),
+                         ("concorrente-a", b"concorrente-a"),
+                         ("concorrente-b", b"concorrente-b")):
+        state = tmp_path / f"estado-{nome}"
+        state.mkdir()
+        (state / "dado.txt").write_bytes(versao)
+        estados[nome] = state
+    assert mod.cmd_backup(estados["primeiro"], out, "igual") == 0
+    capsys.readouterr()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(
+            lambda chave: mod.cmd_backup(estados[chave], out, "igual"),
+            ("concorrente-a", "concorrente-b")))
+    capsys.readouterr()
+    assert results == [0, 0]
+    zips = sorted(out.glob("*.zip"))
+    assert len(zips) == 3
+    assert len({z.name for z in zips}) == 3
+    versoes = []
+    for i, zpath in enumerate(zips):
+        assert mod.cmd_verify(zpath) == 0
+        capsys.readouterr()
+        with zipfile.ZipFile(zpath) as zf:
+            versoes.append(zf.read("dado.txt"))
+        destino = tmp_path / f"concorrente-{i}"
+        assert mod.cmd_restore(zpath, destino, False) == 0
+        capsys.readouterr()
+        assert (destino / "dado.txt").read_bytes() == versoes[-1]
+    assert sorted(versoes) == [
+        b"concorrente-a", b"concorrente-b", b"primeiro"]
+
+
+def test_falha_segundo_movimento_destino_novo_retry_limpo(
+        tmp_path, monkeypatch, capsys):
+    """Falha na publicacao de destino NOVO: sem residuos e retry sem --force.
+
+    Regressao do cenario antigo (OSError no segundo movimento deixava um
+    arquivo no destino e o staging). A publicacao nova e UM rename atomico
+    do diretorio validado; a falha e injetada nessa nova fronteira
+    (os.rename staging -> destino) e o teste prova que ela foi atingida.
+    Limite: queda abrupta/energia entre syscalls nao e simulada; o rename
+    atomico evita estado parcial, sem prometer durabilidade sem fsync.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original = mod.os.rename
+    chamadas = []
+
+    def falhar_rename(src, dst):
+        if Path(dst) == destino:
+            chamadas.append((Path(src), Path(dst)))
+            raise OSError("falha de publicacao simulada")
+        return original(src, dst)
+
+    monkeypatch.setattr(mod.os, "rename", falhar_rename)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(chamadas) == 1, "fronteira de publicacao nao foi atingida"
+    assert chamadas[0][0].name.startswith(".restore-staging-")
+    assert chamadas[0][1] == destino
+    assert erro["ok"] is False and "falha de publicacao simulada" in erro["erro"]
+    assert erro["modo_publicacao"] == "rename_atomico"
+    assert erro["estado_publicacao"] == "revertido"
+    assert erro["arquivos_publicados"] == []
+    assert erro["limpeza"] == "ok"
+    assert erro["originais_preservados"] == []
+    assert not destino.exists()
+    assert not list(tmp_path.rglob(".restore-*"))
+    monkeypatch.setattr(mod.os, "rename", original)
+    assert mod.cmd_restore(zpath, destino, False) == 0
+    capsys.readouterr()
+    assert sorted(p.name for p in destino.iterdir()) == [
+        "a.txt", "b.txt", "c.txt"]
+    for name in ("a.txt", "b.txt", "c.txt"):
+        assert (destino / name).read_bytes() == ("novo-" + name).encode()
+
+
+def test_falha_segundo_movimento_force_preserva_originais(
+        tmp_path, monkeypatch, capsys):
+    """--force + falha na segunda substituicao: originais voltam byte a byte.
+
+    Destino existente com a.txt/b.txt/c.txt originais e alheio.txt;
+    publicacao substitui a.txt, falha em b.txt e o rollback reverte.
+    Originais restaurados byte a byte, alheio preservado, sem temporarios
+    soltos e retry com --force funciona. Limite: rollback arquivo a arquivo
+    por rename no mesmo volume nao e transacao atomica do conjunto nem
+    sobrevive a queda abrupta/energia sem fsync do diario.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "existente"
+    destino.mkdir()
+    originais = {"a.txt": b"\x00original-A", "b.txt": b"\xfforiginal-B",
+                 "c.txt": b"\x01original-C", "alheio.txt": b"intocado"}
+    for name, data in originais.items():
+        (destino / name).write_bytes(data)
+    original = mod.os.replace
+    publicacoes = []
+
+    def falhar_segundo(src, dst):
+        if ".restore-staging-" in str(src) and str(dst).startswith(str(destino)):
+            publicacoes.append((src, dst))
+            if len(publicacoes) == 2:
+                raise OSError("segundo movimento simulado")
+        return original(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", falhar_segundo)
+    assert mod.cmd_restore(zpath, destino, True) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(publicacoes) == 2, "segundo movimento nao foi atingido"
+    assert Path(publicacoes[1][1]) == destino / "b.txt"
+    assert erro["ok"] is False and "segundo movimento simulado" in erro["erro"]
+    assert erro["modo_publicacao"] == "rollback_arquivo_a_arquivo"
+    assert erro["estado_publicacao"] == "revertido", erro
+    assert erro["arquivos_publicados"] == []
+    assert erro["alvos_nao_revertidos"] == []
+    assert erro["limpeza"] == "ok"
+    assert erro["originais_preservados"] == []
+    assert {name: (destino / name).read_bytes() for name in originais} == originais
+    assert not list(tmp_path.rglob(".restore-*"))
+    monkeypatch.setattr(mod.os, "replace", original)
+    assert mod.cmd_restore(zpath, destino, True) == 0
+    capsys.readouterr()
+    assert {name: (destino / name).read_bytes()
+            for name in ("a.txt", "b.txt", "c.txt")} == {
+        name: ("novo-" + name).encode() for name in ("a.txt", "b.txt", "c.txt")}
+    assert (destino / "alheio.txt").read_bytes() == b"intocado"
+    assert not list(tmp_path.rglob(".restore-*"))
+
+
+def test_falha_publicacao_force_rollback_falha_preserva_recuperacao(
+        tmp_path, monkeypatch, capsys):
+    """--force com falha de publicacao E de rollback: estado parcial explicito.
+
+    Se a reversao de a.txt falhar, a copia .restore-original-* e o journal
+    ficam preservados; a saida declara estado_publicacao=parcial,
+    alvos_nao_revertidos, erro_rollback, journal_recuperacao e
+    originais_preservados com os bytes originais. Exit 1, JSON estruturado,
+    sem staging solto; b.txt/c.txt originais e alheio.txt intactos.
+    Limite: recuperacao e manual pelo journal/copia; queda abrupta durante
+    a propria recuperacao nao e simulada (sem fsync).
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "existente"
+    destino.mkdir()
+    originais = {"a.txt": b"\x00original-A", "b.txt": b"\xfforiginal-B",
+                 "c.txt": b"\x01original-C", "alheio.txt": b"intocado"}
+    for name, data in originais.items():
+        (destino / name).write_bytes(data)
+    original = mod.os.replace
+    publicacoes = []
+    rollbacks = []
+
+    def falhar_publicacao_e_rollback(src, dst):
+        src_p, dst_p = Path(src), Path(dst)
+        if any(p.startswith(".restore-staging-") for p in src_p.parts) \
+                and dst_p.parent == destino:
+            publicacoes.append((src_p, dst_p))
+            if len(publicacoes) == 2:
+                raise OSError("segundo movimento simulado")
+        if src_p.name.startswith(".restore-original-") \
+                and dst_p == destino / "a.txt":
+            rollbacks.append((src_p, dst_p))
+            raise OSError("falha de rollback simulada")
+        return original(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", falhar_publicacao_e_rollback)
+    assert mod.cmd_restore(zpath, destino, True) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(publicacoes) == 2 and len(rollbacks) == 1
+    assert erro["ok"] is False and "segundo movimento simulado" in erro["erro"]
+    assert erro["estado_publicacao"] == "parcial"
+    assert erro["erro_rollback"] and "a.txt" in erro["erro_rollback"][0]
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [
+        destino / "a.txt"]
+    assert erro["limpeza"] == "preservada_para_recuperacao"
+    assert erro["arquivos_publicados"] == ["a.txt"]
+    journal = Path(erro["journal_recuperacao"])
+    assert journal.is_dir()
+    assert json.loads((journal / "recuperacao.json").read_text(
+        encoding="utf-8"))
+    preservados = erro["originais_preservados"]
+    assert len(preservados) == 1
+    assert Path(preservados[0]["destino"]) == destino / "a.txt"
+    saved = Path(preservados[0]["backup"])
+    assert saved.read_bytes() == originais["a.txt"]
+    assert (destino / "b.txt").read_bytes() == originais["b.txt"]
+    assert (destino / "c.txt").read_bytes() == originais["c.txt"]
+    assert (destino / "alheio.txt").read_bytes() == originais["alheio.txt"]
+    assert not list(tmp_path.rglob(".restore-staging-*"))
+    # recuperacao manual apenas do sandbox sintetico: devolve copia e journal
+    original(saved, destino / "a.txt")
+    shutil.rmtree(journal)
