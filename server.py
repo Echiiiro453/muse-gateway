@@ -2418,14 +2418,39 @@ _REVIEW_ESTADO_NOTE = (
     "nenhum veredito utilizavel nesta resposta.")
 
 
+class _ReviewParseInconclusivo(ValueError):
+    """O parser local nao concluiu (limite de digitos de inteiro do
+    Python), mas o JSON.parse do juiz pode aceitar o mesmo texto.
+    Nao e prova de JSON invalido nem de veredito utilizavel: a
+    tentativa inteira e recusada de forma fail-closed."""
+
+
+class _ReviewConstanteNaoJson(ValueError):
+    """Constante nao-JSON (NaN/Infinity/-Infinity) no parse de
+    revisao: o json.loads do Python a aceitaria, o JSON.parse do
+    juiz a recusa. Recusa definitiva, distinta do ValueError
+    inconclusivo de limite de digitos de inteiro."""
+
+
+def _review_rejeita_constante(nome: str):
+    # parse_constant dos json.loads de revisao (raiz, espelho do
+    # juiz e projecao): sem isso uma raiz valida com extra NaN era
+    # contada como valida e a projecao de schema removia o extra,
+    # fabricando um JSON limpo que o juiz nao leria do original.
+    # Dentro de string nao e constante e nao passa por aqui.
+    raise _ReviewConstanteNaoJson(nome)
+
+
 def _review_juiz_aceitaria(texto: str) -> bool:
     """Espelho do parser do consumidor real (revisor.mts parseVerdict):
     do PRIMEIRO { ao ULTIMO } + JSON.parse + decodeVerdict. True quando
     o texto BRUTO entregue ao juiz produziria um veredito utilizavel —
     nesse caso o gateway recusado nao pode entregar o texto original
     (o objeto tem que sair da entrega; sobra a nota sem JSON).
-    Recursao do parser local e inconclusiva: JSON.parse aceita mais
-    profundidade, portanto nesse caso a guarda tambem exige a nota."""
+    Recursao e limite de digitos de inteiro do parser local sao
+    inconclusivos: JSON.parse aceita mais profundidade e inteiros
+    mais longos, portanto nesses casos a guarda tambem exige a nota.
+    Constante nao-JSON (NaN/Infinity) e recusa definitiva do juiz."""
     if not texto:
         return False
     i = texto.find("{")
@@ -2433,11 +2458,24 @@ def _review_juiz_aceitaria(texto: str) -> bool:
     if i < 0 or j <= i:
         return False
     try:
-        obj = json.loads(texto[i:j + 1])
+        obj = json.loads(texto[i:j + 1],
+                         parse_constant=_review_rejeita_constante)
+    except _ReviewConstanteNaoJson:
+        return False  # JSON.parse recusa: original nao conclui o goal
     except RecursionError:
         return True  # limite do Python nao prova recusa pelo juiz
-    except Exception:
+    except json.JSONDecodeError:
         return False
+    except ValueError:
+        # Limite de digitos de inteiro (sys.get_int_max_str_digits):
+        # inconclusivo, nunca prova de recusa — o juiz leria a raiz
+        # valida com extra inteiro longo e concluiria com o contador
+        # de validos zerado se o original fosse entregue.
+        return True
+    except TypeError:
+        return True  # falha inesperada do parser local: inconclusiva
+    except Exception:
+        return True  # outra falha local tampouco prova recusa pelo juiz
     return _review_valida_objeto(obj) is None
 
 
@@ -2447,7 +2485,11 @@ def _json_root_com_dups(sub: str) -> tuple[object, list]:
     raiz), logo a ULTIMA chamada e o objeto raiz; o valor montado usa
     ultimo-vence (mesma semantica do JSON.parse de referencia), e as
     duplicatas de verdict/reason/next_step da raiz sao devolvidas.
-    Retorna (valor|None, dups) — valor None quando nao parseia."""
+    Retorna (valor|None, dups) — valor None quando nao parseia.
+    Constante nao-JSON (NaN/Infinity) nao parseia aqui, alinhado ao
+    JSON.parse do juiz. ValueError de limite de digitos de inteiro
+    levanta _ReviewParseInconclusivo: nao e JSON invalido provado,
+    e o chamador recusa a tentativa inteira sem escolher candidato."""
     dups = {"raiz": []}
 
     def hook(pairs):
@@ -2464,7 +2506,14 @@ def _json_root_com_dups(sub: str) -> tuple[object, list]:
         return d
 
     try:
-        obj = json.loads(sub, object_pairs_hook=hook)
+        obj = json.loads(sub, object_pairs_hook=hook,
+                         parse_constant=_review_rejeita_constante)
+    except (_ReviewConstanteNaoJson, json.JSONDecodeError):
+        return None, []
+    except (ValueError, TypeError) as exc:
+        # Sem alterar o limite global de digitos nem substituir o
+        # inteiro por placeholder: inconclusivo e fail-closed.
+        raise _ReviewParseInconclusivo(str(exc)) from exc
     except Exception:
         return None, []
     return obj, dups["raiz"]
@@ -2488,6 +2537,10 @@ def _scan_vereditos_top_level(texto: str):
       cauda sozinha nao comprova decisao unica (fail-closed);
     - profundidade maior que 512 recusa a tentativa inteira, sem
       reinterpretar filhos ou candidatos posteriores como nova raiz;
+    - raiz de nivel superior inconclusiva por limite de digitos de
+      inteiro invalida a tentativa inteira (sticky, como
+      campo_repetido): outro candidato limpo nao autoriza escolher
+      uma decisao sem saber a semantica da raiz nao parseada;
     - varredura O(n), memoria limitada (semanticas distintas com teto).
 
     Retorna (semanticas, ultima_invalidade, cortado) onde semanticas e
@@ -2499,6 +2552,7 @@ def _scan_vereditos_top_level(texto: str):
     semanticas: dict = {}
     estouro = False
     campo_repetido = False
+    limite_inteiro = False
     ultima_invalidade = ""
     pairs = {"{": "}", "[": "]"}
     stack: list = []  # (fechamento esperado, start) — so rastreio
@@ -2533,7 +2587,14 @@ def _scan_vereditos_top_level(texto: str):
             elif not stack and esperado == "}":
                 # fecho de OBJETO de nivel superior
                 sub = scan[start:i + 1]
-                obj, dups = _json_root_com_dups(sub)
+                try:
+                    obj, dups = _json_root_com_dups(sub)
+                except _ReviewParseInconclusivo:
+                    # Raiz nao parseada por limite local: semantica
+                    # desconhecida, nunca ignorar em favor de outro
+                    # candidato (sticky no fim da varredura).
+                    limite_inteiro = True
+                    obj, dups = None, []
                 if obj is None:
                     pass  # nao parseia: sem candidato
                 elif dups:
@@ -2554,7 +2615,11 @@ def _scan_vereditos_top_level(texto: str):
                         ultima_invalidade = cat
                 # dict/array/escalar sem contrato: sem veredito aqui
         i += 1
-    if campo_repetido:
+    if limite_inteiro:
+        # Idem campo_repetido: a raiz inconclusiva pertence a
+        # resposta inteira e nenhum candidato limpo a apaga.
+        ultima_invalidade = "limite_inteiro_excedido"
+    elif campo_repetido:
         # A invalidade pertence a resposta inteira; outro objeto valido
         # ou invalido posterior nao pode apagar esse sinal.
         ultima_invalidade = "campo_repetido"
@@ -2591,7 +2656,8 @@ def _review_verdict_calc(texto: str, *, overflow: bool = False,
     Retorna (texto_final, categoria):
     valid | invalid_json | missing_field | invalid_type | invalid_enum |
     ambiguous | campo_repetido | estado_tentativa | truncado |
-    corte_cauda | profundidade_excedida | overflow."""
+    corte_cauda | profundidade_excedida | limite_inteiro_excedido |
+    overflow."""
     if overflow:
         return _REVIEW_OVERFLOW_NOTE, "overflow"
     if not texto or not texto.strip():
@@ -2618,10 +2684,14 @@ def _review_verdict_calc(texto: str, *, overflow: bool = False,
         # daqui recusa por recursao. Nao use esse parser mais restrito
         # como prova de que o trecho profundo seria inofensivo.
         return _REVIEW_ESTADO_NOTE, ultima_invalidade
-    if ultima_invalidade == "campo_repetido":
+    if ultima_invalidade in ("campo_repetido",
+                             "limite_inteiro_excedido"):
         # Mesmo com outro candidato valido, nao escolha uma decisao de
-        # uma tentativa recusada. O consumidor nao pode aproveitar o
-        # trecho que nos recusamos (inclusive dentro de arrays profundos).
+        # uma tentativa recusada/inconclusiva. O consumidor nao pode
+        # aproveitar o trecho que nos recusamos (inclusive dentro de
+        # arrays profundos): nota quando o espelho do juiz aceitaria
+        # ou nao conclui (inteiro longo), original quando o span do
+        # juiz nem parseia e ele pausa por conta propria.
         if _review_juiz_aceitaria(texto):
             return _REVIEW_ESTADO_NOTE, ultima_invalidade
         return texto, ultima_invalidade
@@ -2655,7 +2725,7 @@ def _review_verdict_final(texto: str, *, overflow: bool = False,
     decide; aqui so registra telemetria. Categorias: valid |
     invalid_json | missing_field | invalid_type | invalid_enum |
     ambiguous | overflow | campo_repetido | estado_tentativa | truncado |
-    corte_cauda | profundidade_excedida.
+    corte_cauda | profundidade_excedida | limite_inteiro_excedido.
 
     Rodada 22/12 (A): a decisao e vinculada a TENTATIVA que produziu o
     texto. `status` e o delta.message_done terminal DESSA tentativa e
@@ -3660,7 +3730,16 @@ def _review_format_decisao(decisao: str, spec: dict) -> str:
     """
     if spec.get("type") != "json_schema":
         return decisao
-    obj = json.loads(decisao)
+    try:
+        obj = json.loads(decisao,
+                         parse_constant=_review_rejeita_constante)
+    except (ValueError, RecursionError, TypeError):
+        # Constante nao-JSON ou limite local (digitos/recursao):
+        # nunca projetar — remover o extra fabricaria JSON limpo
+        # que o juiz nao leria do original. Original intacto.
+        return decisao
+    if not isinstance(obj, dict):
+        return decisao
     schema = spec.get("schema") or {}
     if not _schema_min_errors(obj, schema):
         return decisao
