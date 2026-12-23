@@ -911,11 +911,11 @@ def test_validacao_injetada_limpa_e_retry_funciona(
 def test_falha_primeira_publicacao_nao_cria_destino(
         tmp_path, mod, capsys, monkeypatch):
     # A publicacao de destino novo mudou de os.replace arquivo-a-arquivo
-    # para UM os.rename do diretorio validado; a falha e injetada nessa
-    # nova fronteira e o teste prova que ela foi atingida.
+    # para UM _rename_sem_substituir do diretorio validado; a falha e
+    # injetada nessa fronteira e o teste prova que ela foi atingida.
     archive = _zip(tmp_path / "valid.zip", {"a.txt": b"synthetic"})
     into = tmp_path / "destination"
-    rename = mod.os.rename
+    rename = mod._rename_sem_substituir
     chamadas = []
 
     def fail_rename(source, destination):
@@ -924,7 +924,7 @@ def test_falha_primeira_publicacao_nao_cria_destino(
             raise OSError("synthetic first publication failure")
         return rename(source, destination)
 
-    monkeypatch.setattr(mod.os, "rename", fail_rename)
+    monkeypatch.setattr(mod, "_rename_sem_substituir", fail_rename)
     assert mod.main(["--restore", str(archive), "--into", str(into)]) == 1
     payload = _json(capsys)
     assert len(chamadas) == 1, "fronteira de publicacao nao foi atingida"

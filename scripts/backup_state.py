@@ -99,8 +99,18 @@ Validacoes SQLite usam conexao read-only (URI ?mode=ro)
 e recusam arquivo canonico vazio/corrompido, quick_check != ok, linhas
 divergentes de sqlite_linhas e JSON invalido de ledger/sessions; arquivo
 raw nao declarado banco permanece evidencia restauravel. Publicacao em
-destino NOVO e rename atomico do diretorio validado no mesmo volume;
-destino EXISTENTE com --force usa diario de rollback arquivo a arquivo e
+destino NOVO e rename atomico sem substituir do diretorio validado no
+mesmo volume (Windows: os.rename; Linux: renameat2/RENAME_NOREPLACE;
+macOS: renamex_np/RENAME_EXCL; sem primitiva exclusiva, falha fechada,
+nunca fallback POSIX que possa substituir diretorio vazio alheio).
+Antes do rename, identidade do staging e intencao sao registradas no
+journal para que interrupcao apos o syscall reverta somente a arvore
+conhecida (colisao/incerteza preserva recuperacao e declara parcial).
+A identidade do journal e validada antes e depois de cada escrita nele
+e a intencao e criada exclusivamente, sem sobrescrever arquivo alheio;
+journal substituido aborta antes do rename. Interrupcao capturavel na
+inspecao/verificacao do rollback declara parcial e preserva os residuos.
+Destino EXISTENTE com --force usa diario de rollback arquivo a arquivo e
 informa `modo_publicacao`/estado; falha nunca produz ok=true. Sidecars
 -wal/-shm preexistentes no destino para banco SQLite snapshotado sao
 recusados (nao herdar WAL/SHM antigo); isso e check-then-use, sem lock
@@ -159,7 +169,11 @@ de arquivo aparecem, CONTEUDO de arquivo nunca. A restauracao nao altera
 ACLs por chamadas de configuracao; arquivos substituidos podem herdar as
 regras do diretorio. Rollback conserva o objeto original via rename no
 mesmo volume (incluindo ADS/atributos), sem escrita in-place atraves de links.
-Falha de rollback preserva originais e journal para recuperacao explicita.
+Falha de rollback preserva originais e journal para recuperacao explicita;
+parcial do rename principal preserva tambem o staging, e identidade
+incerta (st_ino=0/falha de captura) nunca autoriza apagar/mover: o
+material fica preservado e reportado (staging_recuperacao/
+journal_recuperacao/erro_limpeza) com exit 1.
 Falhas recuperaveis de publicacao revertem e removem staging/journal/residuos;
 queda abrupta/energia entre syscalls nao tem garantia de durabilidade (sem
 fsync do diario) e pode deixar staging, journal ou .restore-original-* para
@@ -170,6 +184,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import errno
 import hashlib
 import json
 import os
@@ -247,6 +262,91 @@ _CARACTERES_INVALIDOS_WINDOWS = frozenset('<>:"|?*')
 
 _ATTR_REPARSE_WINDOWS = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 _CHARS_PROIBIDOS_COMPONENTE = frozenset('<>:"/\\|?*')
+
+
+def _rename_sem_substituir(src: Path, dst: Path) -> None:
+    """Rename de diretorio que nunca substitui um destino existente.
+
+    Usado somente na publicacao principal e no seu rename reverso.
+    Windows: os.rename ja falha se o destino existe. Linux:
+    renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE). macOS:
+    renamex_np(src, dst, RENAME_EXCL). Sem primitiva exclusiva, falha
+    fechado com OSError; nunca usa os.rename POSIX como fallback, pois
+    ele pode substituir um diretorio vazio alheio criado apos o lexists.
+    """
+    if os.name == "nt":
+        os.rename(src, dst)
+        return
+    if sys.platform.startswith("linux"):
+        biblioteca_nome, simbolo = "libc.so.6", "renameat2"
+    elif sys.platform == "darwin":
+        biblioteca_nome, simbolo = "libSystem.dylib", "renamex_np"
+    else:
+        raise OSError(
+            errno.ENOTSUP,
+            "rename sem substituir indisponivel nesta plataforma",
+            str(src), None, str(dst))
+
+    import ctypes
+
+    try:
+        biblioteca = ctypes.CDLL(biblioteca_nome, use_errno=True)
+    except (OSError, NotImplementedError) as primeiro_erro:
+        try:
+            # Mesmo simbolo exclusivo via libc ja carregada no processo
+            # (ex.: Linux sem libc.so.6); nao e fallback de rename.
+            biblioteca = ctypes.CDLL(None, use_errno=True)
+        except (OSError, NotImplementedError) as e:
+            raise OSError(
+                getattr(e, "errno", None)
+                or getattr(primeiro_erro, "errno", None)
+                or errno.ENOSYS,
+                f"primitiva exclusiva indisponivel: {simbolo}",
+                str(src), None, str(dst)) from e
+    try:
+        funcao = getattr(biblioteca, simbolo)
+    except (AttributeError, NotImplementedError) as e:
+        raise OSError(
+            errno.ENOSYS,
+            f"primitiva exclusiva indisponivel: {simbolo}",
+            str(src), None, str(dst)) from e
+    if funcao is None:
+        raise OSError(
+            errno.ENOSYS,
+            f"primitiva exclusiva indisponivel: {simbolo}",
+            str(src), None, str(dst))
+    try:
+        if simbolo == "renameat2":
+            funcao.argtypes = [
+                ctypes.c_int, ctypes.c_char_p,
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        else:
+            funcao.argtypes = [
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        funcao.restype = ctypes.c_int
+    except (AttributeError, TypeError, NotImplementedError) as e:
+        raise OSError(
+            errno.ENOSYS,
+            f"primitiva exclusiva indisponivel: {simbolo}",
+            str(src), None, str(dst)) from e
+    ctypes.set_errno(0)
+    try:
+        if simbolo == "renameat2":
+            # AT_FDCWD=-100; RENAME_NOREPLACE=1.
+            resultado = funcao(
+                -100, os.fsencode(src), -100, os.fsencode(dst), 1)
+        else:
+            # RENAME_EXCL=0x00000004.
+            resultado = funcao(
+                os.fsencode(src), os.fsencode(dst), 0x00000004)
+    except NotImplementedError as e:
+        raise OSError(
+            errno.ENOTSUP,
+            f"primitiva exclusiva indisponivel: {simbolo}",
+            str(src), None, str(dst)) from e
+    if resultado != 0:
+        codigo = ctypes.get_errno() or errno.EIO
+        raise OSError(codigo, os.strerror(codigo), str(src), None, str(dst))
 
 
 def _json_sem_duplicados(pares):
@@ -1359,7 +1459,10 @@ def cmd_restore(zpath: Path, into: Path, force: bool,
     identidades_temporarias: dict[Path, tuple[int, int]] = {}
     alvos_nao_revertidos: list[str] = []
     alvos_revertidos: set[str] = set()
-    principal_movido = False
+    staging_identidade: tuple[int, int] | None = None
+    journal_identidade: tuple[int, int] | None = None
+    principal_identidade: tuple[int, int] | None = None
+    principal_intencao = False
     sqlite_status: str | None = None
     esperado: dict[str, bool] = {}
     erro: str | None = None
@@ -1543,6 +1646,12 @@ def cmd_restore(zpath: Path, into: Path, force: bool,
                             criados=criados_pais)
         staging = Path(tempfile.mkdtemp(
             prefix=".restore-staging-", dir=str(destino_original.parent)))
+        try:
+            _st_staging = os.lstat(staging)
+        except OSError:
+            _st_staging = None  # identidade incerta: preservar, nao apagar
+        if _st_staging is not None and _st_staging.st_ino:
+            staging_identidade = (_st_staging.st_dev, _st_staging.st_ino)
 
         # extracao validada em staging; nenhum byte vai ao destino ainda
         with zipfile.ZipFile(zpath) as zf:
@@ -1595,12 +1704,87 @@ def cmd_restore(zpath: Path, into: Path, force: bool,
         # de atomico); principal + externos mapeados revertem juntos.
         journal = Path(tempfile.mkdtemp(
             prefix=".restore-journal-", dir=str(destino_original.parent)))
+        try:
+            _st_journal = os.lstat(journal)
+        except OSError:
+            _st_journal = None  # identidade incerta: preservar, nao apagar
+        if _st_journal is not None and _st_journal.st_ino:
+            journal_identidade = (_st_journal.st_dev, _st_journal.st_ino)
         criados_publicacao: list[Path] = []
+        recuperacao_identidade: tuple[int, int] | None = None
         estado_publicacao = "em_publicacao"
 
         def _identidade(path: Path) -> tuple[int, int]:
             st = os.lstat(path)
             return st.st_dev, st.st_ino
+
+        def _validar_journal() -> None:
+            # A identidade capturada na criacao e a unica prova do journal:
+            # diretorio substituido/reparse no mesmo caminho nunca recebe
+            # escrita nem autoriza prosseguir com a publicacao.
+            if journal is None or journal_identidade is None \
+                    or not journal_identidade[1]:
+                raise ValueError("filesystem nao informa identidade do journal")
+            st = os.lstat(journal)
+            if ((st.st_dev, st.st_ino) != journal_identidade
+                    or not stat.S_ISDIR(st.st_mode)
+                    or _eh_reparse_st(st)):
+                raise ValueError("journal substituido antes da publicacao")
+            _validar_sem_reparse(journal, rotulo="journal")
+
+        def _escrever_journal(nome: str, texto: str, *,
+                              exclusivo: bool) -> None:
+            # Escrita somente no journal provado, antes E depois: troca
+            # durante a escrita aborta antes do rename/publicacao. Criacao
+            # exclusiva nunca sobrescreve arquivo alheio com o mesmo nome;
+            # atualizacao (recuperacao.json) exige a identidade do arquivo
+            # criado por esta operacao.
+            nonlocal recuperacao_identidade
+            _validar_journal()
+            caminho = journal / nome
+            dados = texto.encode("utf-8")
+            if exclusivo or not os.path.lexists(caminho):
+                fd = os.open(caminho, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             0o600)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or not st.st_ino:
+                        raise ValueError(
+                            "filesystem nao informa identidade do journal")
+                    identidade_arquivo = (st.st_dev, st.st_ino)
+                    with os.fdopen(fd, "wb") as fh:
+                        fd = -1
+                        fh.write(dados)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+                if not exclusivo:
+                    recuperacao_identidade = identidade_arquivo
+            else:
+                st = os.lstat(caminho)
+                if (recuperacao_identidade is None
+                        or (st.st_dev, st.st_ino) != recuperacao_identidade
+                        or not stat.S_ISREG(st.st_mode)
+                        or _eh_reparse_st(st)):
+                    raise ValueError("journal substituido antes da publicacao")
+                # Nao truncar antes de provar o descritor: o caminho pode
+                # ter sido trocado depois do lstat (inclusive seu pai).
+                fd = os.open(caminho, os.O_WRONLY
+                             | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    st = os.fstat(fd)
+                    if ((st.st_dev, st.st_ino) != recuperacao_identidade
+                            or not stat.S_ISREG(st.st_mode)):
+                        raise ValueError(
+                            "journal substituido antes da publicacao")
+                    os.ftruncate(fd, 0)
+                    with os.fdopen(fd, "wb") as fh:
+                        fd = -1
+                        fh.write(dados)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            _validar_journal()
 
         def _preparar_alvo(target: Path, ops: list) -> None:
             # Rename no MESMO diretorio/volume conserva o objeto original:
@@ -1620,10 +1804,11 @@ def cmd_restore(zpath: Path, into: Path, force: bool,
                 identidades_temporarias[bak] = _identidade(bak)
                 originais.append((target, bak))
             ops.append((target, bak))
-            (journal / "recuperacao.json").write_text(
+            _escrever_journal(
+                "recuperacao.json",
                 json.dumps([{"destino": str(t), "backup": str(b),
                              "identidade_original": identidades_originais[b]}
-                            for t, b in originais]), encoding="utf-8")
+                            for t, b in originais]), exclusivo=False)
             # Diario em memoria e no disco preparado ANTES do rename. Se um
             # sinal chegar logo apos o syscall, a identidade permite saber
             # se o original ainda esta no alvo ou ja foi para o backup.
@@ -1656,6 +1841,148 @@ def cmd_restore(zpath: Path, into: Path, force: bool,
                     alvos_nao_revertidos.append(str(target))
             return falhas
 
+        def _rollback_principal() -> bool:
+            """Reverte o rename principal pela identidade, nao por flag.
+
+            Retorna True quando o estado final nao pode ser declarado
+            revertido (falha do rename reverso, colisao ou incerteza).
+            Arvore com identidade desconhecida nunca e movida/apagada.
+            """
+            nonlocal publicados_principais
+            if (modo_publicacao != "rename_atomico"
+                    or not principal_intencao or staging is None):
+                return False
+            if principal_identidade is None or not principal_identidade[1]:
+                # st_ino=0/ausente nao e prova: igualdade (dev, 0) nunca
+                # autoriza mover nem declarar reversao completa.
+                publicados_principais = []
+                rollback_erros.append(
+                    "rename reverso: identidade principal indisponivel")
+                if str(destino_original) not in alvos_nao_revertidos:
+                    alvos_nao_revertidos.append(str(destino_original))
+                return True
+
+            def _ids() -> tuple[tuple[int, int] | None,
+                                tuple[int, int] | None]:
+                id_staging = (_identidade(staging)
+                              if os.path.lexists(staging) else None)
+                id_destino = (_identidade(destino_original)
+                              if os.path.lexists(destino_original) else None)
+                return id_staging, id_destino
+
+            def _seguro(path: Path) -> bool:
+                # Identidade igual nao basta: conversao para junction/
+                # reparse no Windows pode manter o fileid. So move/
+                # declara revertido diretorio regular sem reparse.
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    return False
+                if not stat.S_ISDIR(st.st_mode) or _eh_reparse_st(st):
+                    return False
+                try:
+                    _validar_sem_reparse(path, rotulo="rollback principal")
+                except (OSError, ValueError):
+                    return False
+                return True
+
+            def _ancestrais_seguros(path: Path) -> bool:
+                try:
+                    _validar_sem_reparse(path, rotulo="rollback principal")
+                except (OSError, ValueError):
+                    return False
+                return True
+
+            def _falha(mensagem: str,
+                       id_destino: tuple[int, int] | None) -> bool:
+                nonlocal publicados_principais
+                publicados_principais = (
+                    list(nomes_arquivos)
+                    if id_destino is not None and id_destino[1]
+                    and id_destino == principal_identidade else [])
+                rollback_erros.append(mensagem)
+                if str(destino_original) not in alvos_nao_revertidos:
+                    alvos_nao_revertidos.append(str(destino_original))
+                return True
+
+            def _falha_interrupcao(mensagem: str) -> bool:
+                # Interrupcao capturavel na inspecao/verificacao nao escapa
+                # sem relatorio: nao tenta mover nada depois dela, apenas
+                # reinspeciona (best-effort) para listar o que de fato
+                # ficou publicado e declara parcial com os residuos reais
+                # preservados pelo cleanup (staging/journal/destino).
+                try:
+                    _id_staging, id_destino = _ids()
+                except BaseException:
+                    id_destino = None
+                return _falha(mensagem, id_destino)
+
+            try:
+                id_staging, id_destino = _ids()
+            except KeyboardInterrupt as re:
+                return _falha_interrupcao(
+                    f"rename reverso: inspecao {type(re).__name__}")
+            except OSError as re:
+                return _falha(
+                    f"rename reverso: inspecao {type(re).__name__}", None)
+            if ((id_staging is not None and not id_staging[1])
+                    or (id_destino is not None and not id_destino[1])):
+                return _falha(
+                    "rename reverso: identidade atual indisponivel",
+                    id_destino)
+            if (id_staging == principal_identidade and id_destino is None
+                    and _seguro(staging)):
+                publicados_principais = []
+                return False
+            if id_destino == principal_identidade and id_staging is None:
+                publicados_principais = list(nomes_arquivos)
+                try:
+                    # Reinspeciona imediatamente antes de mover: se o
+                    # estado mudou, nao tocar em arvore desconhecida.
+                    id_staging, id_destino = _ids()
+                    if (id_staging is not None
+                            or id_destino != principal_identidade
+                            or not _seguro(destino_original)
+                            or not _ancestrais_seguros(staging)):
+                        raise OSError(
+                            "estado principal mudou/tipo inseguro")
+                    _rename_sem_substituir(destino_original, staging)
+                except BaseException as re:
+                    try:
+                        id_staging, id_destino = _ids()
+                    except KeyboardInterrupt:
+                        return _falha_interrupcao(
+                            "rename reverso: inspecao apos "
+                            f"{type(re).__name__}: KeyboardInterrupt")
+                    except OSError:
+                        return _falha(
+                            "rename reverso: inspecao apos "
+                            f"{type(re).__name__}", None)
+                    if (id_staging == principal_identidade
+                            and id_destino is None and _seguro(staging)):
+                        publicados_principais = []
+                        return False
+                    return _falha(
+                        f"rename reverso: {type(re).__name__}", id_destino)
+                try:
+                    id_staging, id_destino = _ids()
+                except KeyboardInterrupt as re:
+                    return _falha_interrupcao(
+                        f"rename reverso: verificacao {type(re).__name__}")
+                except OSError as re:
+                    return _falha(
+                        f"rename reverso: verificacao {type(re).__name__}",
+                        None)
+                if (id_staging == principal_identidade
+                        and id_destino is None and _seguro(staging)):
+                    publicados_principais = []
+                    return False
+                return _falha(
+                    "rename reverso: verificacao divergiu", id_destino)
+            return _falha(
+                "rename reverso: estado principal incerto/colisao",
+                id_destino)
+
         try:
             # Prepare TODO o diario de reversao antes da primeira escrita
             # publicada. Os originais ficam em arquivos irmaos no mesmo
@@ -1680,12 +2007,44 @@ def cmd_restore(zpath: Path, into: Path, force: bool,
                                           rotulo="publicacao externa")
                     _preparar_alvo(target_ext, ops_externos)
             if modo_publicacao == "rename_atomico":
-                # rename falha se o nome ja existe no Windows; nunca
-                # substituir um destino criado entre preflight e publicacao.
+                # F4: identidade/intencao ANTES do rename. Um sinal pode
+                # chegar depois que o syscall efetiva a publicacao e antes
+                # de qualquer flag em memoria; o rollback inspeciona o
+                # estado real e so move a arvore com esta identidade.
+                # So a identidade capturada na criacao prova a arvore;
+                # recaptura tardia poderia adotar staging substituido.
+                principal_identidade = staging_identidade
+                principal_intencao = True
+                if principal_identidade is None or not principal_identidade[1]:
+                    raise ValueError(
+                        "filesystem nao informa identidade do staging")
+                if journal_identidade is None or not journal_identidade[1]:
+                    raise ValueError(
+                        "filesystem nao informa identidade do journal")
+                _id_staging_atual = _identidade(staging)
+                if not _id_staging_atual[1] or _id_staging_atual != principal_identidade:
+                    raise ValueError("staging substituido antes da publicacao")
+                _validar_sem_reparse(staging, rotulo="publicacao")
+                _escrever_journal(
+                    "publicacao-principal.json",
+                    json.dumps({
+                        "destino": str(destino_original),
+                        "staging": str(staging),
+                        "identidade_staging": principal_identidade,
+                        "arquivos": nomes_arquivos}), exclusivo=True)
+                # Troca de staging/journal durante a escrita da intencao
+                # aborta antes do rename; nada alheio e publicado/apagado.
+                _id_staging_atual = _identidade(staging)
+                if not _id_staging_atual[1] or _id_staging_atual != principal_identidade:
+                    raise ValueError("staging substituido antes da publicacao")
+                _validar_sem_reparse(staging, rotulo="publicacao")
+                _validar_journal()
+                # O helper falha se o nome ja existe em qualquer
+                # plataforma suportada; nunca substituir um destino
+                # criado entre preflight/lexists e a primitiva.
                 if os.path.lexists(destino_original):
                     raise ValueError("destino apareceu antes da publicacao")
-                os.rename(staging, destino_original)
-                principal_movido = True
+                _rename_sem_substituir(staging, destino_original)
                 publicados_principais = list(nomes_arquivos)
             else:
                 for rel in nomes_arquivos:
@@ -1738,17 +2097,23 @@ def cmd_restore(zpath: Path, into: Path, force: bool,
             externos_publicados = [
                 item for item in externos_publicados
                 if str(Path(item["destino"])) not in alvos_revertidos]
-            rename_reverso_falhou = False
-            if principal_movido:
-                try:
-                    os.rename(destino_original, staging)
-                except OSError as re:
-                    rename_reverso_falhou = True
-                    rollback_erros.append(
-                        f"rename reverso: {type(re).__name__}")
+            try:
+                rename_reverso_falhou = _rollback_principal()
+            except KeyboardInterrupt:
+                # Rede de seguranca: interrupcao em qualquer inspecao do
+                # rollback principal (ex.: _seguro) vira parcial reportado,
+                # com staging/journal/destino preservados pelo cleanup.
+                rollback_erros.append("rename reverso: KeyboardInterrupt")
+                if str(destino_original) not in alvos_nao_revertidos:
+                    alvos_nao_revertidos.append(str(destino_original))
+                rename_reverso_falhou = True
             for d in reversed(criados_publicacao):
                 try:
                     d.rmdir()
+                except KeyboardInterrupt:
+                    rollback_erros.append(
+                        "rollback: KeyboardInterrupt ao remover diretorio")
+                    break
                 except OSError:
                     pass
             if not rb_pri and not rename_reverso_falhou:
@@ -1761,33 +2126,73 @@ def cmd_restore(zpath: Path, into: Path, force: bool,
     except (ValueError, OSError, sqlite3.Error, zipfile.BadZipFile, EOFError) as e:
         erro = str(e) or type(e).__name__
     finally:
-        if staging is not None and os.path.lexists(staging):
-            try:
-                shutil.rmtree(staging)
-            except OSError as e:
-                cleanup_erros.append(f"staging: {type(e).__name__}")
         pode_descartar_originais = (
             not rollback_erros
             and estado_publicacao in ("publicado", "revertido"))
+
+        def _cleanup_temp(path, identidade, rotulo, preservar):
+            # So apaga arvore provada: identidade original conhecida
+            # (st_ino != 0), igual a atual, diretorio regular sem reparse.
+            # Desconhecida/diferente/reparse/falha de inspecao preserva e
+            # reporta; preservar=True e a retencao intencional de material
+            # de recuperacao (sem erro se a identidade for a conhecida).
+            if path is None:
+                return
+            try:
+                if not os.path.lexists(path):
+                    return
+                st = os.lstat(path)
+            except (OSError, KeyboardInterrupt) as e:
+                cleanup_erros.append(
+                    f"{rotulo}: identidade indisponivel preservada "
+                    f"({type(e).__name__})")
+                return
+            atual = (st.st_dev, st.st_ino)
+            if (identidade is None or not identidade[1] or not atual[1]
+                    or atual != identidade
+                    or not stat.S_ISDIR(st.st_mode)
+                    or _eh_reparse_st(st)):
+                cleanup_erros.append(
+                    f"{rotulo}: identidade incerta/inesperada preservada")
+                return
+            if preservar:
+                return
+            try:
+                _validar_sem_reparse(path, rotulo=rotulo)
+                st = os.lstat(path)
+                if ((st.st_dev, st.st_ino) != identidade
+                        or not stat.S_ISDIR(st.st_mode)
+                        or _eh_reparse_st(st)):
+                    cleanup_erros.append(
+                        f"{rotulo}: identidade mudou, preservada")
+                    return
+                shutil.rmtree(path)
+            except (OSError, ValueError, KeyboardInterrupt) as e:
+                cleanup_erros.append(f"{rotulo}: {type(e).__name__}")
+
+        # Parcial do rename principal preserva o staging (conhecido ou
+        # nao) como material de recuperacao; parcial arquivo-a-arquivo
+        # mantem o contrato antigo de limpar o staging conhecido.
+        _cleanup_temp(
+            staging, staging_identidade, "staging",
+            preservar=(modo_publicacao == "rename_atomico"
+                       and estado_publicacao == "parcial"))
         if pode_descartar_originais:
             for _target, bak in originais:
                 if os.path.lexists(bak):
                     try:
                         bak.unlink()
-                    except OSError as e:
+                    except (OSError, KeyboardInterrupt) as e:
                         cleanup_erros.append(
                             f"original preservado {bak}: {type(e).__name__}")
-        if journal is not None and os.path.lexists(journal) \
-                and pode_descartar_originais and not cleanup_erros:
-            try:
-                shutil.rmtree(journal)
-            except OSError as e:
-                cleanup_erros.append(f"journal: {type(e).__name__}")
+        _cleanup_temp(
+            journal, journal_identidade, "journal",
+            preservar=(not pode_descartar_originais or bool(cleanup_erros)))
         if erro is not None and estado_publicacao != "publicado":
             for d in reversed(criados_pais):
                 try:
                     d.rmdir()
-                except OSError:
+                except (OSError, KeyboardInterrupt):
                     pass
 
     if propagar is not None:
@@ -1811,7 +2216,9 @@ def cmd_restore(zpath: Path, into: Path, force: bool,
             extra["erro_rollback"] = rollback_erros
         if cleanup_erros:
             extra["erro_limpeza"] = cleanup_erros
-        if journal is not None and journal.exists():
+        if staging is not None and os.path.lexists(staging):
+            extra["staging_recuperacao"] = str(staging)
+        if journal is not None and os.path.lexists(journal):
             extra["journal_recuperacao"] = str(journal)
         extra["originais_preservados"] = [
             {"destino": str(t), "backup": str(b)}

@@ -2423,7 +2423,9 @@ def _review_juiz_aceitaria(texto: str) -> bool:
     do PRIMEIRO { ao ULTIMO } + JSON.parse + decodeVerdict. True quando
     o texto BRUTO entregue ao juiz produziria um veredito utilizavel —
     nesse caso o gateway recusado nao pode entregar o texto original
-    (o objeto tem que sair da entrega; sobra a nota sem JSON)."""
+    (o objeto tem que sair da entrega; sobra a nota sem JSON).
+    Recursao do parser local e inconclusiva: JSON.parse aceita mais
+    profundidade, portanto nesse caso a guarda tambem exige a nota."""
     if not texto:
         return False
     i = texto.find("{")
@@ -2432,6 +2434,8 @@ def _review_juiz_aceitaria(texto: str) -> bool:
         return False
     try:
         obj = json.loads(texto[i:j + 1])
+    except RecursionError:
+        return True  # limite do Python nao prova recusa pelo juiz
     except Exception:
         return False
     return _review_valida_objeto(obj) is None
@@ -2475,13 +2479,15 @@ def _scan_vereditos_top_level(texto: str):
     - SO objetos na raiz do texto contam (objeto dentro de array ou de
       outro objeto NAO e a decisao — o consumidor le a raiz);
     - campos decisórios duplicados (verdict/reason/next_step) na raiz
-      invalidam o candidato (categoria campo_repetido): escolher um
+      invalidam a tentativa inteira (categoria campo_repetido): escolher um
       valor diferente do que o JSON.parse de referencia resolveria e
       fabricar seguranca semantica;
     - conflito NAO e decidido por ordem: semanticas distintas viram
       conflito; equivalentes consolidam na ultima ocorrencia;
     - texto acima de _JSON_EXTRACT_MAX_CHARS e marcado `cortado`: a
       cauda sozinha nao comprova decisao unica (fail-closed);
+    - profundidade maior que 512 recusa a tentativa inteira, sem
+      reinterpretar filhos ou candidatos posteriores como nova raiz;
     - varredura O(n), memoria limitada (semanticas distintas com teto).
 
     Retorna (semanticas, ultima_invalidade, cortado) onde semanticas e
@@ -2492,6 +2498,7 @@ def _scan_vereditos_top_level(texto: str):
     scan = texto[-_JSON_EXTRACT_MAX_CHARS:] if cortado else texto
     semanticas: dict = {}
     estouro = False
+    campo_repetido = False
     ultima_invalidade = ""
     pairs = {"{": "}", "[": "]"}
     stack: list = []  # (fechamento esperado, start) — so rastreio
@@ -2513,9 +2520,12 @@ def _scan_vereditos_top_level(texto: str):
         if stack and c == '"':
             in_str = True
         elif c in pairs:
+            if len(stack) >= 512:
+                # Nao perder a ancestralidade: limpar a pilha promoveria
+                # filhos a raizes. Recuse TODA esta tentativa, sem crescer
+                # a memoria nem tentar reinterpretar seu sufixo.
+                return None, "profundidade_excedida", cortado
             stack.append((pairs[c], i))
-            if len(stack) > 512:
-                stack.clear()
         elif c in "}]" and stack:
             esperado, start = stack.pop()
             if c != esperado:
@@ -2527,6 +2537,7 @@ def _scan_vereditos_top_level(texto: str):
                 if obj is None:
                     pass  # nao parseia: sem candidato
                 elif dups:
+                    campo_repetido = True
                     ultima_invalidade = "campo_repetido"
                 elif isinstance(obj, dict):
                     cat = _review_valida_objeto(obj)
@@ -2543,6 +2554,10 @@ def _scan_vereditos_top_level(texto: str):
                         ultima_invalidade = cat
                 # dict/array/escalar sem contrato: sem veredito aqui
         i += 1
+    if campo_repetido:
+        # A invalidade pertence a resposta inteira; outro objeto valido
+        # ou invalido posterior nao pode apagar esse sinal.
+        ultima_invalidade = "campo_repetido"
     if estouro:
         return None, ultima_invalidade, cortado
     return semanticas, ultima_invalidade, cortado
@@ -2576,7 +2591,7 @@ def _review_verdict_calc(texto: str, *, overflow: bool = False,
     Retorna (texto_final, categoria):
     valid | invalid_json | missing_field | invalid_type | invalid_enum |
     ambiguous | campo_repetido | estado_tentativa | truncado |
-    corte_cauda | overflow."""
+    corte_cauda | profundidade_excedida | overflow."""
     if overflow:
         return _REVIEW_OVERFLOW_NOTE, "overflow"
     if not texto or not texto.strip():
@@ -2598,6 +2613,18 @@ def _review_verdict_calc(texto: str, *, overflow: bool = False,
         if _review_juiz_aceitaria(texto):
             return _REVIEW_ESTADO_NOTE, "corte_cauda"
         return texto, "corte_cauda"
+    if ultima_invalidade == "profundidade_excedida":
+        # JSON.parse do juiz pode aceitar profundidades que json.loads
+        # daqui recusa por recursao. Nao use esse parser mais restrito
+        # como prova de que o trecho profundo seria inofensivo.
+        return _REVIEW_ESTADO_NOTE, ultima_invalidade
+    if ultima_invalidade == "campo_repetido":
+        # Mesmo com outro candidato valido, nao escolha uma decisao de
+        # uma tentativa recusada. O consumidor nao pode aproveitar o
+        # trecho que nos recusamos (inclusive dentro de arrays profundos).
+        if _review_juiz_aceitaria(texto):
+            return _REVIEW_ESTADO_NOTE, ultima_invalidade
+        return texto, ultima_invalidade
     if semanticas is None or len(semanticas) > 1:
         # conflito de semanticas (ou teto de distinctas estourado):
         # NUNCA decidir por ordem. O texto original segue ao juiz
@@ -2628,7 +2655,7 @@ def _review_verdict_final(texto: str, *, overflow: bool = False,
     decide; aqui so registra telemetria. Categorias: valid |
     invalid_json | missing_field | invalid_type | invalid_enum |
     ambiguous | overflow | campo_repetido | estado_tentativa | truncado |
-    corte_cauda.
+    corte_cauda | profundidade_excedida.
 
     Rodada 22/12 (A): a decisao e vinculada a TENTATIVA que produziu o
     texto. `status` e o delta.message_done terminal DESSA tentativa e
@@ -3622,6 +3649,30 @@ def _json_ok(text: str, spec: dict | None) -> bool:
     return bool(spec) and _validate_json_text(text or "", spec)[0] is not None
 
 
+def _review_format_decisao(decisao: str, spec: dict) -> str:
+    """Formata SOMENTE a raiz ja autorizada, nunca extrai outro candidato.
+
+    Um schema estrito pode rejeitar extras como evidence. A projecao
+    remove apenas os extras e so e usada se satisfizer o schema, sem
+    mudar valor ou presenca de verdict/reason/next_step. Se o schema
+    conflitar com a decisao autorizada, prevalece o contrato da revisao.
+    Fora da revisao a extracao generica continua inalterada.
+    """
+    if spec.get("type") != "json_schema":
+        return decisao
+    obj = json.loads(decisao)
+    schema = spec.get("schema") or {}
+    if not _schema_min_errors(obj, schema):
+        return decisao
+    raiz = {k: v for k, v in obj.items()
+            if k in _REVIEW_CAMPOS_DECISORIOS}
+    if not _schema_min_errors(raiz, schema):
+        # Escapes preservam inclusive surrogates solitarios aceitos pelo
+        # JSON.parse, sem gerar texto impossivel de codificar em UTF-8.
+        return json.dumps(raiz, ensure_ascii=True)
+    return decisao
+
+
 def _json_rescue_prompt(spec: dict) -> str:
     """Prompt do rescate: reemissao JSON pura (mesmo padrao do TURN_NUDGE)."""
     return ("(Sistema: a resposta anterior NAO satisfazia o formato "
@@ -3763,6 +3814,9 @@ async def _json_finalize(request, client, session_id, spec, pending,
     rejeitado (review_bloqueado). O texto entregue sai com
     ``out["review_status"]`` = estado da tentativa que o produziu,
     para a revalidacao unica do fechamento usar o estado certo.
+    Em revisao os chamadores retêm os itens de texto daqui: so publicam
+    conteudo na entrega canonica do motor, junto da contagem final, para
+    que nenhum delta anteceda a guarda final (pings continuam imediatos).
     """
     # truncated=None: manter o estado do chamador (texto base entregue
     # como veio); bool quando o entregavel final e decidido aqui.
@@ -3790,30 +3844,17 @@ async def _json_finalize(request, client, session_id, spec, pending,
         if is_stream and base:
             yield ("text", base)
         return
-    extracted, err = _validate_json_text(base, spec)
+    # A revisao decide a raiz antes de aplicar qualquer formato; a
+    # extracao generica pode escolher um exemplo interno com outro voto.
+    extracted, err = (None, "no usable review verdict") if review \
+        else _validate_json_text(base, spec)
     decisao, cat = base, ""
     if review:
         # A/B: decisao so de nivel superior e vinculada a tentativa.
         decisao, cat = _review_verdict_calc(
             base, status=review_status, truncated=review_truncated)
         if cat == "valid":
-            # veredito genuino de nivel superior: entrega o span
-            # validado pela spec; se a spec estrita rejeitar (extras),
-            # o span da decisao segue (o decoder do juiz ignora
-            # campos a mais) — sem resgate sobre veredito limpo.
-            # 2a revisao (achado 1): a extracao generica escolhe o
-            # FECHAMENTO mais tardio — veredito valido seguido de
-            # "{}"/objeto sem contrato devolveria o ruído e perderia
-            # a decisao. So use o span extraido se ele MESMO satisfaz
-            # o contrato (e o mesmo objeto validado pela camada).
-            if extracted is not None and extracted != decisao:
-                try:
-                    if _review_valida_objeto(
-                            json.loads(extracted)) is not None:
-                        extracted = None
-                except Exception:
-                    extracted = None
-            out["text"] = extracted if extracted is not None else decisao
+            out["text"] = _review_format_decisao(decisao, spec)
             out["truncated"] = False
             out["review_status"] = review_status or "completed"
             if is_stream and out["text"]:
@@ -3931,20 +3972,7 @@ async def _json_finalize(request, client, session_id, spec, pending,
             truncated=bool(rescue.get("truncated")),
             overflow=bool(rescue.get("overflow")))
         if rescue_cat == "valid":
-            extracted2, err2 = _validate_json_text(
-                rescue.get("text") or "", spec)
-            # 2a revisao (achado 1): idem entrega principal — so use o
-            # span extraido se ele MESMO satisfaz o contrato (veredito
-            # valido seguido de "{}" nao pode virar o ruído final).
-            if extracted2 is not None and extracted2 != rescue_decisao:
-                try:
-                    if _review_valida_objeto(
-                            json.loads(extracted2)) is not None:
-                        extracted2 = None
-                except Exception:
-                    extracted2 = None
-            out["text"] = extracted2 if extracted2 is not None \
-                else rescue_decisao
+            out["text"] = _review_format_decisao(rescue_decisao, spec)
             out["truncated"] = False
             out["review_status"] = rescue.get("md_status") or "completed"
             if is_stream and out["text"]:
@@ -6122,7 +6150,10 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     # (rodada nova E continuacao). Sem force_call, stream com JSON
     # mode BUFFERIZA os deltas: o cliente so recebe o delta unico do
     # _json_finalize (ou o flush do texto pre-tool se vierem calls).
-    json_force = _json_force_call(body, protocol)
+    # Revisao normaliza tool_choice para none. A mesma prioridade deve
+    # valer ANTES de escolher os buffers, nao apenas ao chamar o modelo.
+    review_req = _review_request(body, protocol)
+    json_force = _json_force_call(body, protocol) and not review_req
     json_buffer = bool(json_spec and body.get("stream")
                        and not json_force)
     # GOAL-REVIEW: pedido de revisao com stream bufferiza como o JSON
@@ -6131,7 +6162,6 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     # completo sai em UM delta no fim; interrupted entrega so o nudge.
     # review_req cobre os DOIS modos (o bloqueio de invoke e a entrega
     # validada valem tambem no no-stream; o buffer so no stream).
-    review_req = _review_request(body, protocol)
     review_buffer = bool(not json_spec and body.get("stream")
                          and not json_force and review_req)
     hold_buf = json_buffer or review_buffer
@@ -6853,7 +6883,10 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 review_truncated=truncated,
                                 review_bloqueado=review_invoke_bloqueado,
                                 review_ger=review_ger):
-                            yield item
+                            # Revisao so publica conteudo na entrega
+                            # canonica abaixo, APOS a validacao final.
+                            if not review_req or item[0] != "text":
+                                yield item
                         if jout.get("calls"):
                             calls = jout["calls"]
                         full = jout["text"]
@@ -6879,12 +6912,15 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     # sai o entregavel final inteiro (nudge entregou ->
                     # best limpo) com o CONTRATO do veredito validado
                     # (G02) e overflow como estado explicito (G06).
-                    if review_buffer and not calls and not json_final:
+                    if (review_buffer or (review_req and json_final
+                                          and body.get("stream"))) \
+                            and not calls:
                         entregue = (streamed if (reann_suprimiu
-                                                 and not nudge_entregou)
+                                                 and not nudge_entregou
+                                                 and not json_final)
                                     else full)
                         if not entregue and reann_suprimiu \
-                                and not nudge_entregou:
+                                and not nudge_entregou and not json_final:
                             # P6: vazio pos-reann nao some da
                             # telemetria (finish segue stop)
                             _registrar_review_vazio_pos_reann(turn_id)
@@ -7650,11 +7686,13 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         review_truncated=truncated,
                         review_bloqueado=review_invoke_bloqueado,
                         review_ger=review_ger):
-                    yield item
+                    if not review_req or item[0] != "text":
+                        yield item
                 if jout.get("calls"):
                     calls = jout["calls"]
                     calls_via_nudge = True
                 full = jout["text"]
+                json_final = True
                 result["input_tokens"] = (
                     result.get("input_tokens") or 0) + int(
                     jout.get("input_tokens_extra") or 0)
@@ -7674,12 +7712,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             # na rodada nova (idem continuacao: contrato do veredito
             # validado, overflow estado explicito). Nudge entregou ->
             # full e o entregavel limpo; sem nudge -> texto do turno.
-            if review_buffer and not calls:
+            if (review_buffer or (review_req and json_final
+                                  and body.get("stream"))) and not calls:
                 entregue = (streamed if (reann_suprimiu
-                                         and not nudge_entregou)
+                                         and not nudge_entregou
+                                         and not json_final)
                             else full)
                 if not entregue and reann_suprimiu \
-                        and not nudge_entregou:
+                        and not nudge_entregou and not json_final:
                     # P6: idem continuacao (hoje reann so suprime
                     # la; o registro fica correto se isso mudar)
                     _registrar_review_vazio_pos_reann(turn_id)

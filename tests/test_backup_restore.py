@@ -22,6 +22,7 @@ O que o ensaio prova (aceite do plano P10 + auditoria 21/12):
    db vivo com escrita WAL concorrente restaura consistente.
 """
 
+import errno
 import json
 import shutil
 import sqlite3
@@ -29,9 +30,12 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "backup_state.py"
@@ -909,14 +913,15 @@ def test_falha_segundo_movimento_destino_novo_retry_limpo(
     Regressao do cenario antigo (OSError no segundo movimento deixava um
     arquivo no destino e o staging). A publicacao nova e UM rename atomico
     do diretorio validado; a falha e injetada nessa nova fronteira
-    (os.rename staging -> destino) e o teste prova que ela foi atingida.
+    (_rename_sem_substituir staging -> destino) e o teste prova que ela
+    foi atingida.
     Limite: queda abrupta/energia entre syscalls nao e simulada; o rename
     atomico evita estado parcial, sem prometer durabilidade sem fsync.
     """
     mod = _carrega_script()
     zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
     destino = tmp_path / "novo"
-    original = mod.os.rename
+    original = mod._rename_sem_substituir
     chamadas = []
 
     def falhar_rename(src, dst):
@@ -925,7 +930,7 @@ def test_falha_segundo_movimento_destino_novo_retry_limpo(
             raise OSError("falha de publicacao simulada")
         return original(src, dst)
 
-    monkeypatch.setattr(mod.os, "rename", falhar_rename)
+    monkeypatch.setattr(mod, "_rename_sem_substituir", falhar_rename)
     assert mod.cmd_restore(zpath, destino, False) == 1
     erro = _primeiro_json(capsys.readouterr().out)
     assert len(chamadas) == 1, "fronteira de publicacao nao foi atingida"
@@ -939,7 +944,7 @@ def test_falha_segundo_movimento_destino_novo_retry_limpo(
     assert erro["originais_preservados"] == []
     assert not destino.exists()
     assert not list(tmp_path.rglob(".restore-*"))
-    monkeypatch.setattr(mod.os, "rename", original)
+    monkeypatch.setattr(mod, "_rename_sem_substituir", original)
     assert mod.cmd_restore(zpath, destino, False) == 0
     capsys.readouterr()
     assert sorted(p.name for p in destino.iterdir()) == [
@@ -1065,3 +1070,823 @@ def test_falha_publicacao_force_rollback_falha_preserva_recuperacao(
     # recuperacao manual apenas do sandbox sintetico: devolve copia e journal
     original(saved, destino / "a.txt")
     shutil.rmtree(journal)
+
+
+def _bytes_tres(destino):
+    return {name: (destino / name).read_bytes()
+            for name in ("a.txt", "b.txt", "c.txt")}
+
+
+def _esperado_tres():
+    return {name: ("novo-" + name).encode()
+            for name in ("a.txt", "b.txt", "c.txt")}
+
+
+def test_interrupcao_antes_rename_destino_novo_retry_sem_force(
+        tmp_path, monkeypatch, capsys):
+    """F4: KeyboardInterrupt antes do rename nao publica nem deixa residuo."""
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original = mod._rename_sem_substituir
+    chamadas = []
+
+    def interromper_antes(src, dst):
+        if Path(dst) == destino:
+            chamadas.append((Path(src), Path(dst)))
+            raise KeyboardInterrupt("interrupcao antes do rename")
+        return original(src, dst)
+
+    monkeypatch.setattr(mod, "_rename_sem_substituir", interromper_antes)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(chamadas) == 1
+    assert chamadas[0][0].name.startswith(".restore-staging-")
+    assert erro["estado_publicacao"] == "revertido", erro
+    assert erro["arquivos_publicados"] == []
+    assert erro["limpeza"] == "ok"
+    assert not destino.exists()
+    assert not list(tmp_path.rglob(".restore-*"))
+    monkeypatch.setattr(mod, "_rename_sem_substituir", original)
+    assert mod.cmd_restore(zpath, destino, False) == 0
+    capsys.readouterr()
+    assert _bytes_tres(destino) == _esperado_tres()
+
+
+def test_interrupcao_depois_rename_destino_novo_reverte_e_retry(
+        tmp_path, monkeypatch, capsys):
+    """F4: sinal apos o syscall de rename ainda reverte a arvore publicada.
+
+    O wrapper executa o rename real e so entao levanta KeyboardInterrupt,
+    reproduzindo a janela entre efetivar a publicacao e registrar uma flag
+    em memoria. O rollback precisa reconhecer a identidade conhecida,
+    deixar o alvo novo ausente e permitir retry sem --force.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original = mod._rename_sem_substituir
+    chamadas = []
+
+    def interromper_depois(src, dst):
+        if Path(dst) == destino:
+            chamadas.append((Path(src), Path(dst)))
+            original(src, dst)
+            raise KeyboardInterrupt("interrupcao depois do rename")
+        return original(src, dst)
+
+    monkeypatch.setattr(mod, "_rename_sem_substituir", interromper_depois)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(chamadas) == 1
+    assert erro["estado_publicacao"] == "revertido", erro
+    assert erro["arquivos_publicados"] == []
+    assert erro["alvos_nao_revertidos"] == []
+    assert erro["limpeza"] == "ok"
+    assert not destino.exists()
+    assert not list(tmp_path.rglob(".restore-*"))
+    monkeypatch.setattr(mod, "_rename_sem_substituir", original)
+    assert mod.cmd_restore(zpath, destino, False) == 0
+    capsys.readouterr()
+    assert _bytes_tres(destino) == _esperado_tres()
+    assert not list(tmp_path.rglob(".restore-*"))
+
+
+def test_rollback_rename_falha_preserva_publicado_e_journal(
+        tmp_path, monkeypatch, capsys):
+    """F4: rename reverso falho declara parcial e preserva recuperacao."""
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original = mod._rename_sem_substituir
+    reversos = []
+
+    def publicar_interromper_e_falhar_reverso(src, dst):
+        src_p, dst_p = Path(src), Path(dst)
+        if dst_p == destino:
+            original(src, dst)
+            raise KeyboardInterrupt("interrupcao depois do rename")
+        if src_p == destino and dst_p.name.startswith(".restore-staging-"):
+            reversos.append((src_p, dst_p))
+            raise OSError("rename reverso simulado")
+        return original(src, dst)
+
+    monkeypatch.setattr(
+        mod, "_rename_sem_substituir",
+        publicar_interromper_e_falhar_reverso)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(reversos) == 1
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == ["a.txt", "b.txt", "c.txt"]
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    assert erro["erro_rollback"]
+    assert erro["limpeza"] == "preservada_para_recuperacao"
+    assert _bytes_tres(destino) == _esperado_tres()
+    journal = Path(erro["journal_recuperacao"])
+    intencao = json.loads((journal / "publicacao-principal.json").read_text(
+        encoding="utf-8"))
+    assert Path(intencao["destino"]) == destino
+    assert Path(intencao["staging"]) == reversos[0][1]
+    assert intencao["identidade_staging"][1]
+    assert not list(tmp_path.glob(".restore-staging-*"))
+    shutil.rmtree(destino)
+    shutil.rmtree(journal)
+
+
+def test_colisao_destino_alheio_nao_apaga_arvore(tmp_path, monkeypatch, capsys):
+    """F4: destino alheio que aparece na publicacao e preservado."""
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original = mod._rename_sem_substituir
+
+    def criar_alheio_e_colidir(src, dst):
+        if Path(dst) == destino:
+            destino.mkdir()
+            (destino / "alheio.txt").write_bytes(b"arvore-alheia")
+            return original(src, dst)
+        return original(src, dst)
+
+    monkeypatch.setattr(mod, "_rename_sem_substituir", criar_alheio_e_colidir)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == []
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    assert (destino / "alheio.txt").read_bytes() == b"arvore-alheia"
+    assert not (destino / "a.txt").exists()
+    journal = Path(erro["journal_recuperacao"])
+    assert journal.is_dir()
+    # Parcial principal preserva tambem o staging conhecido inteiro:
+    # e material de recuperacao, com caminho real reportado.
+    staging = Path(erro["staging_recuperacao"])
+    assert list(tmp_path.glob(".restore-staging-*")) == [staging]
+    assert _bytes_tres(staging) == _esperado_tres()
+    assert erro["limpeza"] == "preservada_para_recuperacao"
+    shutil.rmtree(destino)
+    shutil.rmtree(staging)
+    shutil.rmtree(journal)
+
+
+def test_colisao_staging_no_rollback_nao_apaga_alheio(
+        tmp_path, monkeypatch, capsys):
+    """F4: staging recriado por terceiro bloqueia reverso sem ser apagado."""
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original = mod._rename_sem_substituir
+    staging_alheio = []
+
+    def publicar_e_recriar_staging(src, dst):
+        if Path(dst) == destino:
+            original(src, dst)
+            Path(src).mkdir()
+            (Path(src) / "alheio.txt").write_bytes(b"staging-alheio")
+            staging_alheio.append(Path(src))
+            raise KeyboardInterrupt("interrupcao depois do rename")
+        return original(src, dst)
+
+    monkeypatch.setattr(mod, "_rename_sem_substituir", publicar_e_recriar_staging)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(staging_alheio) == 1
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == ["a.txt", "b.txt", "c.txt"]
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    assert _bytes_tres(destino) == _esperado_tres()
+    assert (staging_alheio[0] / "alheio.txt").read_bytes() == b"staging-alheio"
+    assert Path(erro["staging_recuperacao"]) == staging_alheio[0]
+    journal = Path(erro["journal_recuperacao"])
+    assert journal.is_dir()
+    shutil.rmtree(destino)
+    shutil.rmtree(staging_alheio[0])
+    shutil.rmtree(journal)
+
+
+def test_destino_substituido_apos_rename_eh_parcial_sem_apagar_alheio(
+        tmp_path, monkeypatch, capsys):
+    """F4: identidade desconhecida no destino nao e revertida nem apagada."""
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    deslocada = tmp_path / "arvore-conhecida-deslocada"
+    original = mod._rename_sem_substituir
+    identidade_conhecida = []
+
+    def publicar_substituir_e_interromper(src, dst):
+        if Path(dst) == destino:
+            original(src, dst)
+            st = destino.stat()
+            identidade_conhecida.append((st.st_dev, st.st_ino))
+            # Desloca (nao apaga) a arvore conhecida: impede reciclagem
+            # imediata de inode no Linux e mantem os bytes conferiveis.
+            original(destino, deslocada)
+            destino.mkdir()
+            (destino / "alheio.txt").write_bytes(b"substituido")
+            raise KeyboardInterrupt("interrupcao depois do rename")
+        return original(src, dst)
+
+    monkeypatch.setattr(mod, "_rename_sem_substituir", publicar_substituir_e_interromper)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == []
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    assert (destino / "alheio.txt").read_bytes() == b"substituido"
+    st_deslocada = deslocada.stat()
+    assert (st_deslocada.st_dev, st_deslocada.st_ino) == identidade_conhecida[0]
+    st_alheia = destino.stat()
+    assert (st_alheia.st_dev, st_alheia.st_ino) != identidade_conhecida[0]
+    assert _bytes_tres(deslocada) == _esperado_tres()
+    assert "staging_recuperacao" not in erro
+    journal = Path(erro["journal_recuperacao"])
+    assert journal.is_dir()
+    shutil.rmtree(destino)
+    shutil.rmtree(deslocada)
+    shutil.rmtree(journal)
+
+
+def test_destino_existente_controle_sem_rename_principal(
+        tmp_path, monkeypatch, capsys):
+    """Controle F4: destino existente nao usa o rename do conjunto."""
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "existente"
+    destino.mkdir()
+    (destino / "alheio.txt").write_bytes(b"intocado")
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert "nao vazio" in erro["erro"]
+    assert (destino / "alheio.txt").read_bytes() == b"intocado"
+    assert mod.cmd_restore(zpath, destino, True) == 0
+    saida = _primeiro_json(capsys.readouterr().out)
+    assert saida["modo_publicacao"] == "rollback_arquivo_a_arquivo"
+    assert _bytes_tres(destino) == _esperado_tres()
+    assert (destino / "alheio.txt").read_bytes() == b"intocado"
+    assert not list(tmp_path.rglob(".restore-*"))
+
+
+def test_interrupcao_apos_rename_reverso_revertido_e_retry(
+        tmp_path, monkeypatch, capsys):
+    """F4: sinal apos o rename REVERSO efetivar nao vira parcial falso."""
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original = mod._rename_sem_substituir
+    chamadas = []
+
+    def interromper_nos_dois_renames(src, dst):
+        src_p, dst_p = Path(src), Path(dst)
+        if dst_p == destino or src_p == destino:
+            chamadas.append((src_p, dst_p))
+            original(src, dst)
+            raise KeyboardInterrupt("interrupcao apos rename efetivado")
+        return original(src, dst)
+
+    monkeypatch.setattr(mod, "_rename_sem_substituir", interromper_nos_dois_renames)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(chamadas) == 2
+    assert chamadas[1][0] == destino
+    assert chamadas[1][1].name.startswith(".restore-staging-")
+    assert erro["estado_publicacao"] == "revertido", erro
+    assert erro["arquivos_publicados"] == []
+    assert erro["alvos_nao_revertidos"] == []
+    assert erro["limpeza"] == "ok"
+    assert not destino.exists()
+    assert not list(tmp_path.rglob(".restore-*"))
+    monkeypatch.setattr(mod, "_rename_sem_substituir", original)
+    assert mod.cmd_restore(zpath, destino, False) == 0
+    capsys.readouterr()
+    assert _bytes_tres(destino) == _esperado_tres()
+    assert not list(tmp_path.rglob(".restore-*"))
+
+
+def test_identidade_indisponivel_preserva_residuos_e_falha(
+        tmp_path, monkeypatch, capsys):
+    """F4: st_ino=0 nas raizes temporarias nunca autoriza apagar/mover.
+
+    A injecao vale so para os roots .restore-staging-*/.restore-journal-*
+    sob tmp_path. Sem identidade provavel, a publicacao principal e
+    recusada antes do rename e antes de gravar publicacao-principal.json
+    (por isso esse arquivo falta no journal); staging com os bytes e o
+    journal ficam preservados, reportados e com rc=1, nunca ok=true.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    real_lstat = mod.os.lstat
+
+    def lstat_sem_identidade(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        p = Path(path)
+        if p.parent == tmp_path and p.name.startswith(
+                (".restore-staging-", ".restore-journal-")):
+            copia = {nome: getattr(st, nome) for nome in (
+                "st_mode", "st_dev", "st_nlink", "st_uid", "st_gid",
+                "st_size", "st_atime", "st_mtime", "st_ctime")}
+            copia["st_ino"] = 0
+            copia["st_file_attributes"] = getattr(
+                st, "st_file_attributes", 0)
+            return type("StatSemIdentidade", (), copia)()
+        return st
+
+    monkeypatch.setattr(mod.os, "lstat", lstat_sem_identidade)
+    rc = mod.cmd_restore(zpath, destino, False)
+    monkeypatch.setattr(mod.os, "lstat", real_lstat)
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert rc != 0 and erro["ok"] is False
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == []
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    assert erro["erro_limpeza"]
+    assert not destino.exists()
+    staging = Path(erro["staging_recuperacao"])
+    journal = Path(erro["journal_recuperacao"])
+    assert list(tmp_path.glob(".restore-staging-*")) == [staging]
+    assert list(tmp_path.glob(".restore-journal-*")) == [journal]
+    assert _bytes_tres(staging) == _esperado_tres()
+    assert not (journal / "publicacao-principal.json").exists()
+    shutil.rmtree(staging)
+    shutil.rmtree(journal)
+
+
+def test_destino_reparse_mesma_identidade_nao_reverte(
+        tmp_path, monkeypatch, capsys):
+    """F4: identidade igual mas reparse/junction nao autoriza rename reverso.
+
+    Simula, so no root do destino apos a publicacao, o atributo Windows
+    de reparse point mantendo (st_dev, st_ino) e o modo de diretorio:
+    o rollback deve declarar parcial sem mover a arvore.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original_rename = mod._rename_sem_substituir
+    real_lstat = mod.os.lstat
+    publicado = []
+    reversos = []
+
+    def publicar_e_interromper(src, dst):
+        if Path(dst) == destino:
+            original_rename(src, dst)
+            publicado.append(True)
+            raise KeyboardInterrupt("interrupcao depois do rename")
+        if Path(src) == destino:
+            reversos.append((Path(src), Path(dst)))
+        return original_rename(src, dst)
+
+    def lstat_reparse_no_destino(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if publicado and Path(path) == destino:
+            copia = {nome: getattr(st, nome) for nome in (
+                "st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime")}
+            copia["st_file_attributes"] = (
+                getattr(st, "st_file_attributes", 0) | 0x400)
+            return type("StatReparse", (), copia)()
+        return st
+
+    monkeypatch.setattr(mod, "_rename_sem_substituir", publicar_e_interromper)
+    monkeypatch.setattr(mod.os, "lstat", lstat_reparse_no_destino)
+    rc = mod.cmd_restore(zpath, destino, False)
+    monkeypatch.setattr(mod.os, "lstat", real_lstat)
+    monkeypatch.setattr(mod, "_rename_sem_substituir", original_rename)
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert rc == 1 and erro["ok"] is False
+    assert reversos == []
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == ["a.txt", "b.txt", "c.txt"]
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    assert erro["erro_rollback"]
+    assert _bytes_tres(destino) == _esperado_tres()
+    assert "staging_recuperacao" not in erro
+    journal = Path(erro["journal_recuperacao"])
+    assert journal.is_dir()
+    shutil.rmtree(destino)
+    shutil.rmtree(journal)
+
+
+def test_diretorio_vazio_alheio_na_publicacao_nao_e_substituido(
+        tmp_path, monkeypatch, capsys):
+    """F4/Linux: destino vazio alheio criado na primitiva nao e substituido.
+
+    O diretorio vazio nasce dentro do wrapper do helper, imediatamente
+    antes de chamar a primitiva real. No Linux, os.rename comum poderia
+    substituir esse destino vazio; _rename_sem_substituir precisa falhar
+    preservando a identidade alheia e o staging conhecido.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original = mod._rename_sem_substituir
+    chamadas = []
+    identidade_alheia = []
+
+    def criar_vazio_e_chamar_primitiva(src, dst):
+        if Path(dst) == destino and not identidade_alheia:
+            chamadas.append((Path(src), Path(dst)))
+            destino.mkdir()
+            st = destino.stat()
+            identidade_alheia.append((st.st_dev, st.st_ino))
+            return original(src, dst)
+        return original(src, dst)
+
+    monkeypatch.setattr(
+        mod, "_rename_sem_substituir", criar_vazio_e_chamar_primitiva)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(chamadas) == 1
+    assert chamadas[0][0].name.startswith(".restore-staging-")
+    assert chamadas[0][1] == destino
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == []
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    st = destino.stat()
+    assert (st.st_dev, st.st_ino) == identidade_alheia[0]
+    assert list(destino.iterdir()) == []
+    staging = Path(erro["staging_recuperacao"])
+    assert _bytes_tres(staging) == _esperado_tres()
+    journal = Path(erro["journal_recuperacao"])
+    assert journal.is_dir()
+    shutil.rmtree(destino)
+    shutil.rmtree(staging)
+    shutil.rmtree(journal)
+
+
+def test_diretorio_vazio_alheio_no_reverso_nao_e_substituido(
+        tmp_path, monkeypatch, capsys):
+    """F4/Linux: staging vazio alheio criado na primitiva reversa fica.
+
+    A publicacao real e interrompida; no rollback, o caminho staging
+    vazio nasce dentro do wrapper imediatamente antes da primitiva
+    reversa. Ela precisa falhar sem substituir a identidade alheia,
+    preservando destino publicado, staging vazio e journal.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original = mod._rename_sem_substituir
+    reversos = []
+    identidade_alheia = []
+
+    def publicar_interromper_e_criar_vazio_no_reverso(src, dst):
+        src_p, dst_p = Path(src), Path(dst)
+        if dst_p == destino:
+            original(src, dst)
+            raise KeyboardInterrupt("interrupcao depois do rename")
+        if src_p == destino and dst_p.name.startswith(".restore-staging-"):
+            reversos.append((src_p, dst_p))
+            dst_p.mkdir()
+            st = dst_p.stat()
+            identidade_alheia.append((st.st_dev, st.st_ino))
+            return original(src, dst)
+        return original(src, dst)
+
+    monkeypatch.setattr(
+        mod, "_rename_sem_substituir",
+        publicar_interromper_e_criar_vazio_no_reverso)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(reversos) == 1
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == ["a.txt", "b.txt", "c.txt"]
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    assert _bytes_tres(destino) == _esperado_tres()
+    staging = Path(erro["staging_recuperacao"])
+    assert staging == reversos[0][1]
+    st = staging.stat()
+    assert (st.st_dev, st.st_ino) == identidade_alheia[0]
+    assert list(staging.iterdir()) == []
+    journal = Path(erro["journal_recuperacao"])
+    assert journal.is_dir()
+    shutil.rmtree(destino)
+    shutil.rmtree(staging)
+    shutil.rmtree(journal)
+
+
+def _instalar_fake_ctypes(monkeypatch, mod, *, platform="linux",
+                          symbol="renameat2", result=0, errno_value=0,
+                          cdll_error=None, symbol_present=True):
+    """Fake ctypes para exercitar Linux/macOS sem executar libc local."""
+    records = {"cdll": [], "calls": [], "set_errno": []}
+    state = {"errno": 0}
+
+    class FakeFunction:
+        def __init__(self):
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            records["calls"].append(args)
+            state["errno"] = errno_value
+            return result
+
+    function = FakeFunction()
+    library = types.SimpleNamespace()
+    if symbol_present:
+        setattr(library, symbol, function)
+    records["function"] = function
+
+    def fake_cdll(name, use_errno=False):
+        records["cdll"].append((name, use_errno))
+        if cdll_error is not None:
+            raise cdll_error
+        return library
+
+    def fake_set_errno(value):
+        records["set_errno"].append(value)
+        state["errno"] = value
+        return value
+
+    fake_ctypes = types.SimpleNamespace(
+        CDLL=fake_cdll,
+        c_int="c_int",
+        c_char_p="c_char_p",
+        c_uint="c_uint",
+        set_errno=fake_set_errno,
+        get_errno=lambda: state["errno"],
+    )
+    monkeypatch.setattr(mod.os, "name", "posix")
+    monkeypatch.setattr(mod.sys, "platform", platform)
+    monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+
+    def forbidden_os_rename(*args, **kwargs):
+        raise AssertionError("fallback os.rename POSIX proibido")
+
+    monkeypatch.setattr(mod.os, "rename", forbidden_os_rename)
+    return records
+
+
+def test_rename_sem_substituir_linux_usa_renameat2_noreplace(
+        tmp_path, monkeypatch):
+    mod = _carrega_script()
+    records = _instalar_fake_ctypes(monkeypatch, mod)
+    src = tmp_path / "staging"
+    dst = tmp_path / "destino"
+    mod._rename_sem_substituir(src, dst)
+    assert records["cdll"] == [("libc.so.6", True)]
+    assert records["set_errno"] == [0]
+    assert records["calls"] == [(
+        -100, mod.os.fsencode(src), -100, mod.os.fsencode(dst), 1)]
+    assert records["function"].argtypes == [
+        "c_int", "c_char_p", "c_int", "c_char_p", "c_uint"]
+    assert records["function"].restype == "c_int"
+
+
+def test_rename_sem_substituir_linux_errno_vira_oserror(
+        tmp_path, monkeypatch):
+    mod = _carrega_script()
+    records = _instalar_fake_ctypes(
+        monkeypatch, mod, result=-1, errno_value=errno.EEXIST)
+    with pytest.raises(OSError) as excinfo:
+        mod._rename_sem_substituir(tmp_path / "staging", tmp_path / "destino")
+    assert excinfo.value.errno == errno.EEXIST
+    assert records["calls"][0][0] == -100
+    assert records["calls"][0][2] == -100
+    assert records["calls"][0][4] == 1
+
+
+def test_rename_sem_substituir_linux_sem_primitiva_falha_fechado(
+        tmp_path, monkeypatch):
+    mod = _carrega_script()
+    for kwargs in (
+            {"symbol_present": False},
+            {"cdll_error": OSError(errno.ENOSYS, "sem libc")},
+            {"cdll_error": NotImplementedError("sem renameat2")}):
+        records = _instalar_fake_ctypes(monkeypatch, mod, **kwargs)
+        with pytest.raises(OSError) as excinfo:
+            mod._rename_sem_substituir(
+                tmp_path / "staging", tmp_path / "destino")
+        assert excinfo.value.errno in (errno.ENOSYS, errno.ENOTSUP)
+        assert records["calls"] == []
+        if "cdll_error" in kwargs:
+            assert records["cdll"] == [
+                ("libc.so.6", True), (None, True)]
+
+
+def test_rename_sem_substituir_darwin_usa_renamex_np_excl(
+        tmp_path, monkeypatch):
+    mod = _carrega_script()
+    records = _instalar_fake_ctypes(
+        monkeypatch, mod, platform="darwin", symbol="renamex_np")
+    src = tmp_path / "staging"
+    dst = tmp_path / "destino"
+    mod._rename_sem_substituir(src, dst)
+    assert records["cdll"] == [("libSystem.dylib", True)]
+    assert records["calls"] == [(
+        mod.os.fsencode(src), mod.os.fsencode(dst), 0x00000004)]
+    assert records["function"].argtypes == ["c_char_p", "c_char_p", "c_uint"]
+    assert records["function"].restype == "c_int"
+
+
+def test_rename_sem_substituir_posix_sem_primitiva_falha_fechado(
+        tmp_path, monkeypatch):
+    mod = _carrega_script()
+    _instalar_fake_ctypes(
+        monkeypatch, mod, platform="freebsd13", symbol_present=False)
+    with pytest.raises(OSError) as excinfo:
+        mod._rename_sem_substituir(tmp_path / "staging", tmp_path / "destino")
+    assert excinfo.value.errno == errno.ENOTSUP
+
+
+def test_interrupcao_inspecao_rollback_parcial_preserva_residuos(
+        tmp_path, monkeypatch, capsys):
+    """F4: segundo sinal na inspecao do rollback declara parcial.
+
+    Rename principal efetivado + KeyboardInterrupt; a inspecao inicial do
+    rollback e interrompida uma vez. Nada pode escapar sem JSON: estado
+    parcial, arquivos publicados reais, destino e journal preservados e
+    reportados, sem tentar o rename reverso depois da interrupcao.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original_rename = mod._rename_sem_substituir
+    real_lstat = mod.os.lstat
+    publicado = []
+    reversos = []
+
+    def publicar_e_interromper(src, dst):
+        if Path(dst) == destino:
+            original_rename(src, dst)
+            publicado.append(True)
+            raise KeyboardInterrupt("interrupcao depois do rename")
+        if Path(src) == destino:
+            reversos.append((Path(src), Path(dst)))
+        return original_rename(src, dst)
+
+    def lstat_interrompe_inspecao(path, *args, **kwargs):
+        if publicado and Path(path) == destino:
+            publicado.clear()
+            raise KeyboardInterrupt("interrupcao na inspecao do rollback")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "_rename_sem_substituir", publicar_e_interromper)
+    monkeypatch.setattr(mod.os, "lstat", lstat_interrompe_inspecao)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert reversos == []
+    assert erro["ok"] is False
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == ["a.txt", "b.txt", "c.txt"]
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    assert any("inspecao" in e and "KeyboardInterrupt" in e
+               for e in erro["erro_rollback"]), erro
+    assert erro["limpeza"] == "preservada_para_recuperacao"
+    assert _bytes_tres(destino) == _esperado_tres()
+    journal = Path(erro["journal_recuperacao"])
+    assert (journal / "publicacao-principal.json").is_file()
+    assert not list(tmp_path.glob(".restore-staging-*"))
+    shutil.rmtree(destino)
+    shutil.rmtree(journal)
+
+
+def test_interrupcao_verificacao_rollback_parcial_preserva_staging(
+        tmp_path, monkeypatch, capsys):
+    """F4: sinal na verificacao pos-reverso nao apaga staging/journal.
+
+    O rename reverso efetiva (destino ausente, staging com os bytes), mas
+    a verificacao e interrompida uma vez: declara parcial e preserva
+    staging e journal como recuperacao, em vez de limpar como revertido.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original_rename = mod._rename_sem_substituir
+    real_lstat = mod.os.lstat
+    staging_capturado = []
+    verificar = []
+
+    def publicar_interromper_e_reverter(src, dst):
+        src_p, dst_p = Path(src), Path(dst)
+        if dst_p == destino:
+            original_rename(src, dst)
+            raise KeyboardInterrupt("interrupcao depois do rename")
+        if src_p == destino:
+            staging_capturado.append(dst_p)
+            original_rename(src, dst)
+            verificar.append(True)
+            return
+        return original_rename(src, dst)
+
+    def lstat_interrompe_verificacao(path, *args, **kwargs):
+        if verificar and staging_capturado \
+                and Path(path) == staging_capturado[0]:
+            verificar.clear()
+            raise KeyboardInterrupt("interrupcao na verificacao")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        mod, "_rename_sem_substituir", publicar_interromper_e_reverter)
+    monkeypatch.setattr(mod.os, "lstat", lstat_interrompe_verificacao)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert erro["ok"] is False
+    assert erro["estado_publicacao"] == "parcial", erro
+    assert erro["arquivos_publicados"] == []
+    assert [Path(p) for p in erro["alvos_nao_revertidos"]] == [destino]
+    assert any("verificacao" in e and "KeyboardInterrupt" in e
+               for e in erro["erro_rollback"]), erro
+    assert not destino.exists()
+    staging = Path(erro["staging_recuperacao"])
+    assert staging == staging_capturado[0]
+    assert _bytes_tres(staging) == _esperado_tres()
+    journal = Path(erro["journal_recuperacao"])
+    assert (journal / "publicacao-principal.json").is_file()
+    shutil.rmtree(staging)
+    shutil.rmtree(journal)
+
+
+@pytest.mark.parametrize("com_sentinela", [True, False])
+def test_journal_substituido_na_intencao_nao_publica_nem_sobrescreve(
+        tmp_path, monkeypatch, capsys, com_sentinela):
+    """F4: journal trocado na escrita da intencao aborta sem publicar.
+
+    A troca acontece na fronteira da criacao de publicacao-principal.json:
+    com sentinela alheia, a criacao exclusiva falha sem sobrescrever; sem
+    sentinela, a validacao pos-escrita detecta a identidade trocada. Nos
+    dois casos o destino nao nasce, o journal alheio e o deslocado ficam
+    preservados e o erro de limpeza e reportado.
+    """
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "novo"
+    original_open = mod.os.open
+    trocado = []
+
+    def open_trocando_journal(path, flags, mode=0o777, *args, **kwargs):
+        if Path(path).name == "publicacao-principal.json" and not trocado:
+            journal = Path(path).parent
+            deslocado = journal.with_name(journal.name + "-deslocado")
+            journal.rename(deslocado)
+            journal.mkdir()
+            if com_sentinela:
+                (journal / "publicacao-principal.json").write_text(
+                    "sentinela-alheia", encoding="utf-8")
+            trocado.append((journal, deslocado))
+        return original_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(mod.os, "open", open_trocando_journal)
+    assert mod.cmd_restore(zpath, destino, False) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(trocado) == 1
+    journal, deslocado = trocado[0]
+    assert erro["ok"] is False
+    assert erro["estado_publicacao"] == "revertido", erro
+    assert erro["arquivos_publicados"] == []
+    assert erro["limpeza"] == "falhou"
+    assert erro["erro_limpeza"]
+    assert not destino.exists()
+    assert Path(erro["journal_recuperacao"]) == journal
+    assert deslocado.is_dir()
+    if com_sentinela:
+        assert (journal / "publicacao-principal.json").read_text(
+            encoding="utf-8") == "sentinela-alheia"
+    else:
+        assert "journal substituido" in erro["erro"]
+        assert (journal / "publicacao-principal.json").is_file()
+    assert not list(tmp_path.glob(".restore-staging-*"))
+    shutil.rmtree(journal)
+    shutil.rmtree(deslocado)
+
+
+def test_journal_trocado_antes_open_atualizacao_nao_trunca_alheio(
+        tmp_path, monkeypatch, capsys):
+    """A prova do descritor precede truncamento, mesmo com pai trocado."""
+    mod = _carrega_script()
+    zpath = _backup_tres_arquivos(tmp_path, mod, capsys, monkeypatch)
+    destino = tmp_path / "existente"
+    destino.mkdir()
+    anteriores = {nome: b"original-" + nome.encode()
+                  for nome in _esperado_tres()}
+    for nome, dados in anteriores.items():
+        (destino / nome).write_bytes(dados)
+    original_open = mod.os.open
+    trocado = []
+
+    def trocar_antes_open(path, flags, mode=0o777, *args, **kwargs):
+        if (Path(path).name == "recuperacao.json"
+                and not flags & mod.os.O_EXCL and not trocado):
+            journal = Path(path).parent
+            deslocado = journal.with_name(journal.name + "-deslocado")
+            journal.rename(deslocado)
+            journal.mkdir()
+            (journal / "recuperacao.json").write_bytes(b"sentinela-alheia")
+            trocado.append((journal, deslocado))
+        return original_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(mod.os, "open", trocar_antes_open)
+    assert mod.cmd_restore(zpath, destino, True) == 1
+    erro = _primeiro_json(capsys.readouterr().out)
+    assert len(trocado) == 1, "injecao deve atingir atualizacao do journal"
+    journal, deslocado = trocado[0]
+    assert erro["ok"] is False
+    assert erro["estado_publicacao"] == "revertido", erro
+    assert erro["arquivos_publicados"] == []
+    assert _bytes_tres(destino) == anteriores
+    assert (journal / "recuperacao.json").read_bytes() == b"sentinela-alheia"
+    assert Path(erro["journal_recuperacao"]) == journal
+    assert deslocado.is_dir()
+    assert erro["erro_limpeza"]

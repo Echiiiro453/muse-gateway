@@ -2092,3 +2092,25 @@ Pendencia operacional mantida: push/CI, conta real, carga 30/60/150 min,
 concorrencia real e consumidor real de `gateway_task` — fora desta
 execucao (proibidos pela tarefa).
 
+## Auditoria de a98a3a8 — F1–F4 (correção local)
+
+O relatório histórico acima e
+[AUDITORIA-INDEPENDENTE-b3852d77.md](AUDITORIA-INDEPENDENTE-b3852d77.md)
+permanecem preservados. As limitações de profundidade e interrupção
+após rename NÃO são consideradas inofensivas nesta rodada:
+
+- **F1 corrigido:** schema formata somente a raiz autorizada, inclusive
+  no resgate; nunca promove decisão de `evidence`, listas ou exemplos.
+- **F2 corrigido:** excesso de profundidade recusa a tentativa inteira,
+  sem limpar ancestralidade nem promover filhos.
+- **F3 corrigido:** duplicata decisória na raiz invalida a resposta inteira;
+  streaming publica somente a entrega canônica após a guarda final.
+- **F4 corrigido:** intenção/identidade precedem o rename principal;
+  interrupção inspeciona o estado real, reverte somente árvore conhecida
+  e preserva recuperação se houver falha ou identidade incerta.
+
+Evidências antes/depois, regressões permanentes, dupla revisão e
+resultados de validação: [RESULTADO-F1-F4.md](RESULTADO-F1-F4.md).
+Estado exclusivamente local: não houve push, publicação ou deploy.
+Testes com conta e carga real continuam em outra tarefa.
+
