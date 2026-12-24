@@ -2811,6 +2811,9 @@ class MuseClient:
                         else idle_timeout)
         retries = 0
         emitted = False  # qualquer yield ao consumidor, entre tentativas
+        # POST possivelmente aceito antes de reset/queda no _send: uma
+        # falha posterior de reconexao nao apaga essa ambiguidade.
+        ambiguous_post = False
         while retries < 3:
             await self._connect_restored()
             await self.subscribe(session_id)
@@ -2855,6 +2858,7 @@ class MuseClient:
                         # apos yield, e caminho com emissao nao volta
                         # pra ca) — reconnect+reenvio e seguro.
                         stream_id = None
+                        ambiguous_post = True
                         reconnect = True
                         # P04 (teste deterministico novo): sem outcome
                         # explicito o finally classificava tentativa como
@@ -2959,6 +2963,7 @@ class MuseClient:
                                         yield {"type": "event", "event": "delta.stream_truncated", "payload": {"session_id": session_id, "reason": "connection_lost"}}
                                         outcome = "done"
                                         break
+                                    ambiguous_post = True
                                     reconnect = True
                                     outcome = "reconnect"
                                 continue
@@ -3200,6 +3205,11 @@ class MuseClient:
                             got_text = True
                             emitted = True
                             yield _ev
+                        if outcome == "timeout":
+                            # Idle timeout apos parcial (ou sem nada) nao
+                            # e conclusao limpa: mesmo marcador do reset
+                            # pos-emissao, sem reenviar o turno.
+                            yield {"type": "event", "event": "delta.stream_truncated", "payload": {"session_id": session_id, "reason": "idle_timeout"}}
                         return
                 finally:
                     self._unregister(w)
@@ -3217,12 +3227,29 @@ class MuseClient:
                         self._active_finish(session_id, gen_token,
                                             cancel=False)
             # caiu aqui: reconnect ou envio falhou
-            await self._disconnect(gen=turn_gen)
-            await self.connect(force_new_token=True)
-            await self._after_reconnect()
+            try:
+                await self._disconnect(gen=turn_gen)
+                await self.connect(force_new_token=True)
+                await self._after_reconnect()
+            except Exception as exc:
+                if not ambiguous_post:
+                    raise
+                # Rejeicao explicita (status) nao entra aqui: so reset/
+                # queda no _send deixam o POST possivelmente commitado.
+                # So o tipo da excecao: mensagem/repr podem carregar
+                # token ou URL privada, e sanitize_exc so redige
+                # rodadas longas. from None tambem suprime a cadeia
+                # no traceback/log.
+                raise MuseError(
+                    "chat: resultado desconhecido; reconexao falhou "
+                    f"apos POST ambiguo ({type(exc).__name__})",
+                    kind="outcome_unknown") from None
             retries += 1
             continue
-        raise MuseError("chat: falhou apos reconexoes")
+        # O POST pode ter sido aceito antes do reset, embora nenhuma
+        # resposta tenha chegado: limite de retry nao prova nao-execucao.
+        raise MuseError("chat: resultado desconhecido apos reconexoes",
+                        kind="outcome_unknown")
 
     async def continue_turn(self, session_id: str, invoke_results: list,
                             pre_text: str = "", timeout: float | None = None,
@@ -3257,6 +3284,7 @@ class MuseClient:
             tail_full = False  # muse M2: upgrade grace->cheio so UMA vez
             last_ev_at = time.monotonic()
             saw_presentation = False  # muse ALTA 1: final pode vir sem texto
+            post_failures: list = []  # invoke_result sem confirmacao
             comm = _CommentaryGate(session_id)
             try:
                 # invokes orfaos da janela entre-turnos (chegaram SEM
@@ -3318,10 +3346,18 @@ class MuseClient:
                 del fresh, yielded_count
                 async def _one(inv_id, payload):
                     try:
-                        await self.invoke_result(inv_id, payload)
+                        res = await self.invoke_result(inv_id, payload)
                     except Exception as e:
+                        post_failures.append(inv_id)
                         print(f"[client.continue] invoke_result "
                               f"{str(inv_id)[:8]} falhou: {e!r}", flush=True)
+                    else:
+                        # invoke_result real devolve {status, body};
+                        # status != 200 nao confirma a entrega. Fakes
+                        # legados que devolvem None nao sao evidencia
+                        # de falha e seguem o comportamento anterior.
+                        if isinstance(res, dict) and res.get("status") != 200:
+                            post_failures.append(inv_id)
                 if invoke_results:
                     post = asyncio.ensure_future(
                         asyncio.gather(*[_one(i, p)
@@ -3615,7 +3651,7 @@ class MuseClient:
                     yield {"type": "event", "event": "delta.text_append",
                            "payload": {"session_id": session_id,
                                        "text": last_done_text}}
-                if outcome == "reconnect":
+                if outcome in ("reconnect", "timeout"):
                     # P04 (queda na CONTINUACAO, sem retomada): o turno
                     # termina aqui sem veredito final e SEM reenvio —
                     # re-postar invoke_results duplicaria efeito. Sem
@@ -3624,11 +3660,18 @@ class MuseClient:
                     # VISTORIA-01 onda 2 fechou no chat() apos texto).
                     # Mesma semantica: delta.stream_truncated ->
                     # termino incompleto nas tres APIs (chat_events
-                    # reconhece o nome e mapeia -> truncated).
+                    # reconhece o nome e mapeia -> truncated). Idle
+                    # timeout tem a mesma semantica; se o POST do
+                    # invoke_result nao foi confirmado, o motivo e a
+                    # entrega desconhecida (done final posterior ja
+                    # teria provado a entrega e nao chega aqui).
+                    reason = ("connection_lost" if outcome == "reconnect"
+                              else "invoke_result_unknown" if post_failures
+                              else "idle_timeout")
                     yield {"type": "event",
                            "event": "delta.stream_truncated",
                            "payload": {"session_id": session_id,
-                                       "reason": "connection_lost"}}
+                                       "reason": reason}}
             finally:
                 self._unregister(w)
                 if outcome not in ("done", "invoke"):

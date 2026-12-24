@@ -97,10 +97,18 @@ def _journal_append(event: dict, path: Path | None = None) -> None:
         return  # testes (conftest) e operador podem desligar
     try:
         target = path if path is not None else _journal_path()
-        line = json.dumps(event, ensure_ascii=False) + "\n"
+        line = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
         with _JOURNAL_LOCK:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with open(target, "a", encoding="utf-8") as f:
+            # Um crash pode deixar a ultima linha incompleta. Separar o
+            # proximo evento antes de append evita perder tambem o novo
+            # registro no parser JSONL (inclusive o end de outro turno).
+            with open(target, "a+b") as f:
+                f.seek(0, os.SEEK_END)
+                if f.tell():
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":
+                        f.write(b"\n")
                 f.write(line)
                 f.flush()
                 os.fsync(f.fileno())
@@ -136,8 +144,9 @@ def _journal_orphans(path: Path) -> list[dict]:
             continue
         if ev.get("ev") == "start":
             key = str(ev.get("id") or f"__sem_id_{len(order)}")
+            if key not in order:
+                order.append(key)
             starts[key] = ev
-            order.append(key)
         elif ev.get("ev") == "end":
             key = str(ev.get("id") or "")
             if key in starts:
@@ -1236,6 +1245,14 @@ def compute_conv_key(body: dict, protocol: str) -> str:
 SESSION_RESUME_TTL_S = 45 * 60
 
 
+def _timestamp_finito(valor) -> bool:
+    # bool e subclasse de int, mas True/False nao e timestamp. NaN/inf
+    # tambem nao provam frescor: quem chama expira fail-safe.
+    return (isinstance(valor, (int, float))
+            and not isinstance(valor, bool)
+            and math.isfinite(valor))
+
+
 def _expire_stale_conv(sessions_map: dict, conv_key: str) -> None:
     """Descarta a sessao cacheada de conv_key se ela expirou o TTL.
 
@@ -1249,10 +1266,18 @@ def _expire_stale_conv(sessions_map: dict, conv_key: str) -> None:
     sessao para expirar o que nao tem sessao era o bug. Sem ultimo_ts
     valido nao ha como provar frescor: descarta (fail-safe).
     """
+    pool = state.get("pool")
+    entry = (getattr(pool, "entries", {}) or {}).get(f"conv:{conv_key}")
+    if entry is not None and (entry.in_flight or entry.pending_invoke_ids):
+        # Um segundo request pode chegar enquanto o primeiro atravessa
+        # o TTL; nunca apagar a identidade/evidencia do turno ativo.
+        return
     ed = sessions_map.get(conv_key)
-    if ed and ed.get("sid") and \
-            time.time() - ed.get("last_used", 0) > SESSION_RESUME_TTL_S:
-        print(f"[sessions] sessao {ed['sid'][:8]} expirada "
+    last_used = ed.get("last_used", 0) if isinstance(ed, dict) else None
+    if isinstance(ed, dict) and ed.get("sid") and (
+            not _timestamp_finito(last_used)
+            or time.time() - last_used > SESSION_RESUME_TTL_S):
+        print(f"[sessions] sessao {str(ed['sid'])[:8]} expirada "
               f"(TTL {SESSION_RESUME_TTL_S // 60}min) para conv="
               f"{conv_key[:12]} — iniciando nova", flush=True)
         sessions_map.pop(conv_key, None)
@@ -1266,7 +1291,7 @@ def _expire_stale_conv(sessions_map: dict, conv_key: str) -> None:
     if reg is None or reg.get("sid") is not None:
         return
     ultimo_ts = reg.get("ultimo_ts")
-    if isinstance(ultimo_ts, (int, float)) and \
+    if _timestamp_finito(ultimo_ts) and \
             time.monotonic() - ultimo_ts <= SESSION_RESUME_TTL_S:
         return
     evs = state.get("evidencias")
@@ -1804,13 +1829,34 @@ class ConnPool:
             smap = state.get("sessions")
             if isinstance(smap, dict):
                 agora = time.time()
+                def sessao_em_uso(key):
+                    entry = self.entries.get(f"conv:{key}")
+                    return bool(entry and (entry.in_flight
+                                           or entry.pending_invoke_ids))
+
+                def sessao_morta(key, valor):
+                    if sessao_em_uso(key):
+                        return False
+                    last_used = (valor.get("last_used", 0)
+                                 if isinstance(valor, dict) else None)
+                    # Invalido/NaN/inf nao prova frescor e nao pode
+                    # derrubar a higiene inteira via except geral.
+                    return (not _timestamp_finito(last_used)
+                            or agora - last_used > SESSION_RESUME_TTL_S)
+
+                def chave_idade(item):
+                    valor = item[1]
+                    last_used = (valor.get("last_used", 0)
+                                 if isinstance(valor, dict) else None)
+                    return (last_used if _timestamp_finito(last_used)
+                            else float("-inf"))
+
                 mortas = [k for k, v in smap.items()
-                          if agora - v.get("last_used", 0)
-                          > SESSION_RESUME_TTL_S]
+                          if sessao_morta(k, v)]
                 if len(smap) > 500:
-                    exced = sorted(smap.items(),
-                                   key=lambda kv: kv[1].get("last_used", 0))
-                    mortas += [k for k, _ in exced[:len(smap) - 500]]
+                    exced = sorted(smap.items(), key=chave_idade)
+                    mortas += [k for k, _ in exced
+                               if not sessao_em_uso(k)][:len(smap) - 500]
                 mortas = [k for k in dict.fromkeys(mortas) if k in smap]
                 if mortas:
                     for k in mortas:
@@ -1826,10 +1872,14 @@ class ConnPool:
             for k in [k for k, lk in state.get("conv_locks", {}).items()
                       if k not in self.entries
                       and f"conv:{k}" not in self.entries
-                      and not lk.locked()]:
+                       and not lk.locked()
+                       # Futuro do waiter fica done() ao liberar o lock,
+                       # antes de a task acordar/remover-se da fila.
+                       and not getattr(lk, "_waiters", None)]:
                 state["conv_locks"].pop(k, None)
             for k in [k for k, lk in self._init_locks.items()
-                      if k not in self.entries and not lk.locked()]:
+                       if k not in self.entries and not lk.locked()
+                       and not getattr(lk, "_waiters", None)]:
                 self._init_locks.pop(k, None)
         except Exception:
             pass
@@ -1842,7 +1892,8 @@ class ConnPool:
                 if key.startswith(self.STANDBY_PREFIX):
                     continue  # standby de pre-warm: mantida ate ser adotada
                 if (e.in_flight == 0 and not e.pending_invoke_ids
-                        and now - e.last_used > ttl):
+                        and (not _timestamp_finito(e.last_used)
+                             or now - e.last_used > ttl)):
                     del self.entries[key]
                     if e.slot is not None and e.slot not in self._free_slots:
                         self._free_slots.append(e.slot)
@@ -5650,8 +5701,15 @@ def _media_cache_write(cache: Path, data: bytes) -> None:
     # tmp UNICO por chamada: chamadores concorrentes de shas distintos
     # nao disputam o mesmo nome (muse M2)
     tmp = cache.with_name(f"{cache.stem}.{secrets.token_hex(4)}.tmp")
-    tmp.write_bytes(data)
-    tmp.replace(cache)
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(cache)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 class _MediaAccessFilter(logging.Filter):
@@ -5984,6 +6042,11 @@ async def _run_compaction_round(request: Request, body: dict,
                             entry.client.forget_session(session_id)
                         except Exception:
                             pass
+    except BaseException:
+        # Texto ja entregue antes de uma falha/cancelamento nao constitui
+        # resumo confirmado; preserve a evidencia parcial e marque corte.
+        truncated = True
+        raise
     finally:
         result["text"] = full
         result["calls"] = None
@@ -6109,8 +6172,17 @@ def _task_guard(fn):
                         raise TaskStop("task_deadline_exceeded") from None
                     if not (json_task and item[0] == "text"):
                         yield item
+            except BaseException as exc:
+                if (extract_tool_results(body, protocol)
+                        or getattr(exc, 'kind', None) == 'outcome_unknown'):
+                    run.mark_uncertain()
+                raise
             finally:
                 await agen.aclose()
+            if result.get("truncated") and extract_tool_results(body, protocol):
+                run.mark_uncertain()
+            else:
+                run.confirm_continuation()
             if not result.get("calls") and run.pending_required:
                 # Text alone cannot prove a step the executor still marks
                 # pending. Preserve the delivery, but expose pending state.

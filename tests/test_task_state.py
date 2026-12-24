@@ -104,6 +104,31 @@ def test_pending_call_requires_tool_results_until_late_result(tmp_path):
     assert run2.metadata("x")["pending_tool_calls"] == 0
 
 
+def test_continuacao_write_ahead_exige_prova_apos_crash(tmp_path):
+    path = tmp_path / "tasks.json"
+    lg = TaskLedger(path)
+    run = lg.begin("scope", report(pending_step="escrever"), [])
+    run.record_calls(["inv-1"])
+    lg.begin("scope", report(pending_step="escrever"), ["inv-1"])
+    # O processo morre depois de autorizar o envio, antes de confirmar:
+    # a nova instancia deve confiar no arquivo, nunca reenviar o efeito.
+    restarted = TaskLedger(path)
+    with pytest.raises(TaskStop) as exc:
+        restarted.begin("scope", report(pending_step="escrever"), ["inv-1"])
+    assert exc.value.action == "verify_state"
+    assert exc.value.side_effect_unknown is True
+
+
+def test_continuacao_confirmada_remove_marcador_write_ahead(tmp_path):
+    lg = ledger(tmp_path)
+    run = lg.begin("scope", report(pending_step="escrever"), [])
+    run.record_calls(["inv-1"])
+    continuation = lg.begin("scope", report(pending_step="escrever"), ["inv-1"])
+    continuation.confirm_continuation()
+    assert lg.begin("scope", report(pending_step="escrever"), []).report.id == \
+        "task-1"
+
+
 # ---------------- budget ----------------
 
 def test_budget_persists_across_restart(tmp_path):

@@ -268,6 +268,21 @@ class TaskRun:
         if changed or not self._ledger._persisted:
             self._ledger._save()
 
+    def mark_uncertain(self) -> None:
+        """Uma continuação falhou após receber resultados de ferramentas.
+
+        O envio ao backend pode ter sido efetivado antes da falha. O mesmo
+        task id/step precisa exigir verificação explícita após restart.
+        """
+        self._rec["uncertain"] = True
+        self._ledger._save()
+
+    def confirm_continuation(self) -> None:
+        """Só libera o marcador write-ahead após a perna terminar."""
+        if self._rec.get("continuation_inflight"):
+            self._rec["continuation_inflight"] = False
+            self._ledger._save()
+
     def complete(self) -> bool:
         """Fecha a tarefa so com prova plena; texto do modelo nao basta."""
         rec = self._rec
@@ -444,13 +459,20 @@ class TaskLedger:
         if report.writing_uncertain:
             rec["uncertain"] = True
         pending = rec.get("pending_calls", [])
+        was_inflight = bool(rec.get("continuation_inflight"))
         covered = pending and not (set(pending) - ids)
+        if was_inflight and not receipt:
+            # O processo anterior pode ter morrido depois de enviar os
+            # resultados ao backend e antes de confirmar o desfecho.
+            rec["uncertain"] = True
         if (covered or receipt) and not report.writing_uncertain:
             # Recibo explicito resolve TUDO declarado; cobertura de tool
             # results resolve os invokes confirmados que voltaram.
             rec["pending_calls"] = (
                 [] if receipt else [item for item in pending if item not in ids])
-            rec["uncertain"] = False
+            if not was_inflight or receipt:
+                rec["uncertain"] = False
+            rec["continuation_inflight"] = bool(covered and not receipt)
 
         # Transicao de passo: exige recibo 'executed' (corrente ou sticky)
         # amarrado ao passo anterior e ausencia de pendencia/incerteza;
