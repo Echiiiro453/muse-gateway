@@ -5,7 +5,28 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.8.0] — 2026-12-25
+
+### Adicionado
+- Revisão de goals com veredito único validado, bloqueio de invokes do
+  revisor, controle de orçamento e evidências vinculadas à sessão.
+- Rota isolada de compactação, guia de continuidade e contrato opcional
+  `gateway_task` para acompanhamento de tarefas.
+- Backup/restore com manifesto, snapshots SQLite, staging e rollback de
+  publicação; readiness e diagnóstico de sessão expirada.
+- Assistente Windows e workflow manual de empacotamento portátil.
+- Laboratório de skills, contratos de mídia via ASGI/SDK e ensaios offline
+  de estabilidade, concorrência e retomada após reinício.
+
 ### Corrigido
+- Revisão JSON vinculada à raiz, com recusa de duplicatas decisórias,
+  profundidade excessiva, inteiros fora do limite do parser e constantes
+  não JSON; paridade entre respostas com e sem stream.
+- Preservação de sessões ativas, expiração e locks; journal de continuações
+  e tratamento de resultados incertos para evitar reenvio indevido.
+- Backup de bancos vivos e externos, consistência dos snapshots e rollback
+  após interrupção da publicação de arquivos restaurados.
+- Versão interna e diagnóstico alinhados à versão publicada.
 - **Expiração com timestamps gigantes**: `math.isfinite(10**400)` levanta
   `OverflowError`, que derrubava o loop de expiração de sessões; timestamp
   não finito agora é tratado como inválido (fail-safe, sessão expira).
@@ -26,6 +47,20 @@ versionamento SemVer.
   6 conversas × 100 ondas, aceites de bytes de mídia (PNG/vídeo
   determinísticos via `b64_json` + `GET /media`) e sonda de rajada de
   32 consumidores com pool de 6 (mesma conversa serializa, pico 1).
+- Base de funcionalidades validada em `1fa2523`: 2004 testes passaram,
+  4 skips no Windows; carga simulada de 1000 pedidos sem erros; CI 8/8.
+  Detalhes e limites em `docs/AUDITORIA-NOITE-PUBLICACAO.md`.
+
+## [0.7.0] — 2026-12-18
+
+### Adicionado
+- Rate limiting por chave API, com token bucket e resposta 429.
+- Consumo estimado em `/metrics`, com totais, buckets diários e sessões.
+- Publicação de imagem Docker no GHCR por tag SemVer e smoke por digest.
+
+### Corrigido
+- Concorrência na gravação/renovação de cookies e contrato de cancelamento
+  do probe de anexos.
 
 ## [0.6.0] — 2026-12-18
 

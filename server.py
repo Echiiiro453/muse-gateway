@@ -9832,7 +9832,7 @@ async def debug_tasks():
             frames = [f"  <erro ao caminhar: {e!r}>"]
         tasks_out.append({"task": name[:100], "stack": "\n".join(frames)})
     return {"entries": entries, "n_tasks": len(tasks_out),
-            "tasks": tasks_out[:40], "version": "0.5.0"}
+            "tasks": tasks_out[:40], "version": MUSE_GATEWAY_VERSION}
 
 
 def main() -> None:
