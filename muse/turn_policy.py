@@ -30,11 +30,17 @@ _SENT_BOUNDARY_RE = re.compile(
     r"|\n+"
 )
 
-# Past-tense forms of the promise verbs: a completed check is evidence,
-# not an announcement ("Conferi o arquivo." is a result, not a promise).
+# Past-tense (and conditional/hypothetical) forms of the promise verbs: a
+# completed or hypothetical check is evidence, not an announcement
+# ("Conferi o arquivo." is a result, not a promise). review noite (A#3):
+# plural do passado ("verificaram"/"conferiram"/"checaram") e condicional
+# ("conferiria(m)", "verificaríamos") saiam pelo \w* do infinitivo em
+# _PROMISE_START_RE e viravam promessa pendente falsa.
 _PAST_TENSE_RE = re.compile(
     r"^\s*(?:"
     r"conferi|conferimos|verifiquei|verificamos|checamos|checou|"
+    r"conferir(?:am|ia|iam|íamos)|verificar(?:am|ia|iam|íamos)|"
+    r"checar(?:am|ia|iam|íamos)|"
     r"testei|testamos|rodei|rodamos|executei|executamos|"
     r"apliquei|aplicamos|terminei|finalizei|corrigi|corrigimos|"
     r"revi|enviei|enviamos|criei|criamos|atualizei|atualizamos|"
@@ -44,10 +50,16 @@ _PAST_TENSE_RE = re.compile(
 )
 
 # Vocabulary inspired by _PREAMBLE_RE in server.py, applied to the LAST sentence.
+# ONLY verb forms of the check verbs (gerund/infinitive — futures like
+# "conferirei"/"verificaremos" casam pelo prefixo do infinitivo). Os
+# substantivos derivados ("Conferência", "Verificação", "Checagem",
+# "Conferida...") NÃO são anúncio de ação pendente: anunciam resultado.
 _PROMISE_START_RE = re.compile(
     r"^\s*(?:"
     r"vou\s+|vamos\s+|lendo\s+|lerei\s+|"
-    r"verific|confer|checand|checar|"
+    r"verificando\b|verificar\w*|"
+    r"conferindo\b|conferir\w*|"
+    r"checando\b|checar\w*|"
     r"let\s+me\s+|i['\u2019]ll\s+|i\s+will\s+|reading\s+|"
     r"primeiro(?:[,.:]|\s+)|first[,.:]?\s+|"
     r"iniciando\s+|come[c\u00e7]|agora\s+vou\s+|agora\s+vamos\s+|"
@@ -57,10 +69,14 @@ _PROMISE_START_RE = re.compile(
 )
 
 # Sentences that describe a completed outcome rather than a pending action.
+# Formas femininas e plurais ("Conferência concluída.", "Checagem
+# finalizada.", "2 imagens corrigidas.") provam entrega igual ao
+# masculino — o genero gramatical nao muda a semantica.
 _RESULT_RE = re.compile(
     r"\b(?:"
-    r"passaram|pronto|conclu[i\u00ed]do|finalizado|corrigido|"
-    r"aplicado\s+com\s+sucesso|erros?\s*:?\s*0"
+    r"passaram|pront[oa]s?|conclu[i\u00ed]d[oa]s?|finalizad[oa]s?|"
+    r"corrigid[oa]s?|"
+    r"aplicad[oa]s?\s+com\s+sucesso|erros?\s*:?\s*0"
     r")\b",
     re.IGNORECASE,
 )

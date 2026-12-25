@@ -57,7 +57,19 @@ def test_openai_file_fora_da_allowlist_e_file_id_viram_placeholder():
     assert "[file unavailable: doc.pdf]" in norm[0]["text"]
 
 
-def test_anthropic_document_base64_url_e_text():
+def test_anthropic_document_base64_url_e_text(monkeypatch):
+    import socket
+
+    # Simular somente a resolucao DNS. A validacao do IP segue na bridge.
+    chamadas = []
+
+    def resolver(host, port, *args, **kwargs):
+        chamadas.append((host, port))
+        assert (host, port) == ("example.com", 443)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                 "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolver)
     norm = anthropic_messages_to_norm(None, [{"role": "user", "content": [
         {"type": "document", "title": "contrato.pdf",
          "source": {"type": "base64", "media_type": "application/pdf",
@@ -74,6 +86,9 @@ def test_anthropic_document_base64_url_e_text():
     assert atts[1]["filename"] == "file_remote.pdf"
     assert atts[2]["mime_type"] == "text/plain"
     assert base64.b64decode(atts[2]["data_base64"]).decode() == "texto puro"
+    # review R8: o mock precisa morder — a bridge consultou o resolver
+    # exatamente uma vez, para o par esperado (nenhuma consulta publica).
+    assert chamadas == [("example.com", 443)]
 
 
 def test_responses_input_file_com_dados_vira_part_openai():

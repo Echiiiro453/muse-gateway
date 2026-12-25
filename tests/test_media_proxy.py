@@ -404,11 +404,22 @@ def _req():
     return R()
 
 
+def _cand_img(token: str) -> dict:
+    """Candidato estruturado (N06): replica o que o produtor real
+    (chat_events -> _presentation_markdown com rewriter) registra para
+    um anexo de imagem emitido pela presentation do turno."""
+    return {"kind": "image", "mime": "image/webp", "label": "img",
+            "url_vm": VM_URL,
+            "url_proxy": f"http://127.0.0.1:18081/media/{token}",
+            "source": "presentation"}
+
+
 def test_images_generations_retorno_url_e_b64(media_env, monkeypatch):
     token, m = _register(monkeypatch)
 
     async def fake_round(request, body, protocol, result):
         result["text"] = (f"![img](http://127.0.0.1:18081/media/{token})")
+        result["media_generated"] = [_cand_img(token)]
         return
         yield  # generator
 
@@ -807,6 +818,7 @@ def test_images_sucesso_parcial_nao_descarta_o_que_gerou(
         rounds["n"] += 1
         if rounds["n"] == 1:
             result["text"] = f"![img](http://127.0.0.1:18081/media/{token})"
+            result["media_generated"] = [_cand_img(token)]
         else:
             raise ME("backend caiu")
         return
@@ -1081,8 +1093,9 @@ def test_media_access_filter_decodifica_path():
 
 
 def test_images_n_nao_inteiro_400(media_env):
-    # muse B5 (r6): True/1.9/"2" nao sao inteiros
-    for bad in (True, 1.9, "2"):
+    # muse B5 (r6): True/1.9/1.5/"2" nao sao inteiros; -1 e inteiro
+    # fora da faixa (I-tabela N06: negativo tambem e 400).
+    for bad in (True, 1.9, 1.5, "2"):
         class R:
             async def is_disconnected(self):
                 return False
@@ -1090,6 +1103,14 @@ def test_images_n_nao_inteiro_400(media_env):
             async def json(self):
                 return {"model": "muse", "prompt": "um gato", "n": bad}
         assert asyncio.run(server.oa_images(R())).status_code == 400, bad
+    for fora in (-1, 11, 0):
+        class R:
+            async def is_disconnected(self):
+                return False
+
+            async def json(self):
+                return {"model": "muse", "prompt": "um gato", "n": fora}
+        assert asyncio.run(server.oa_images(R())).status_code == 400, fora
 
 
 def test_images_tool_call_com_parcial_entrega_parcial(
@@ -1102,6 +1123,7 @@ def test_images_tool_call_com_parcial_entrega_parcial(
         rounds["n"] += 1
         if rounds["n"] == 1:
             result["text"] = f"![img](http://127.0.0.1:18081/media/{token})"
+            result["media_generated"] = [_cand_img(token)]
         else:
             result["text"] = ""
             result["calls"] = [{"id": "inv-1"}]
@@ -1123,6 +1145,7 @@ def test_images_erro_depois_de_texto_com_media_aproveita(
 
     async def fake_round(request, body, protocol, result):
         result["text"] = f"![img](http://127.0.0.1:18081/media/{token})"
+        result["media_generated"] = [_cand_img(token)]
         raise MuseError("backend caiu no fim do turno")
         yield  # async generator (contrato de run_chat_round)
 
@@ -1185,12 +1208,15 @@ def test_images_ignora_url_externa_no_markdown(media_env, monkeypatch):
 
 def test_images_trunca_no_n_pedido(media_env, monkeypatch):
     # muse M4 (r7): round com 2 imagens e n=1 entrega 1
+    # review noite (B#1): 2 candidatos ESTRUTURADOS distintos — antes o
+    # teste tinha 2 URLs so no texto (que nao e mais origem).
     token, _ = _register(monkeypatch)
+    vm2 = VM_URL.replace("aaa-bbb-ccc", "ddd-eee-fff")
+    full2 = server._media_register(vm2, "image/webp", FakeReq())
+    token2 = full2.rsplit("/media/", 1)[1]
 
     async def fake_round(request, body, protocol, result):
-        result["text"] = (
-            f"![a](http://127.0.0.1:18081/media/{token})\n"
-            f"![b](http://127.0.0.1:18081/media/{token})")
+        result["media_generated"] = [_cand_img(token), _cand_img(token2)]
         return
         yield
 
@@ -1198,6 +1224,174 @@ def test_images_trunca_no_n_pedido(media_env, monkeypatch):
     resp = asyncio.run(server.oa_images(_req()))
     assert isinstance(resp, dict)
     assert len(resp["data"]) == 1
+    assert resp["data"][0]["url"] == f"http://127.0.0.1:18081/media/{token}"
+
+
+# ---------- N06: origem estruturada do anexo ----------
+
+def test_images_markdown_sem_evento_nao_e_prova_502(media_env, monkeypatch):
+    # I09/I10: texto citando /media/ (token legitimo JA registrado ou URL
+    # externa) sem evento estruturado nao e origem — nenhum download.
+    token, _ = _register(monkeypatch)
+    downloads = {"n": 0}
+
+    async def fake_load(info):
+        downloads["n"] += 1
+        return b"NAO-DEVERIA-BAIXAR"
+
+    monkeypatch.setattr(server, "_media_load", fake_load)
+
+    async def fake_round(request, body, protocol, result):
+        # texto com URL do proxy de um token ANTERIOR e URL externa com
+        # /media/ — nenhum evento presentation/resources nesta tentativa
+        result["text"] = (f"![antiga](http://127.0.0.1:18081/media/{token}) "
+                          f"![citacao](https://example.invalid/media/x.png)")
+        return
+        yield
+
+    monkeypatch.setattr(server, "run_chat_round", fake_round)
+    resp = asyncio.run(server.oa_images(_req()))
+    assert resp.status_code == 502
+    assert downloads["n"] == 0
+
+
+def test_images_video_estruturado_rejeitado_e_imagem_entregue(
+        media_env, monkeypatch):
+    # I07: candidato com kind=video (mesmo com url_proxy de video) e
+    # rejeitado antes de qualquer download; I08: imagem independente no
+    # mesmo turno e a unica elegivel (200 com 1 imagem).
+    token_img, _ = _register(monkeypatch)
+    downloads = {"n": 0}
+
+    async def fake_load(info):
+        downloads["n"] += 1
+        return b"IMG"
+
+    monkeypatch.setattr(server, "_media_load", fake_load)
+
+    async def fake_round(request, body, protocol, result):
+        result["media_generated"] = [
+            {"kind": "video", "mime": "video/mp4", "label": "clipe",
+             "url_vm": VM_URL.replace(".webp", ".mp4"),
+             "url_proxy": "http://127.0.0.1:18081/media/" + "b" * 24,
+             "source": "presentation"},
+            _cand_img(token_img),
+        ]
+        return
+        yield
+
+    monkeypatch.setattr(server, "run_chat_round", fake_round)
+    resp = asyncio.run(server.oa_images(_req()))
+    assert isinstance(resp, dict)
+    assert len(resp["data"]) == 1
+    assert resp["data"][0]["url"] == \
+        f"http://127.0.0.1:18081/media/{token_img}"
+    assert downloads["n"] == 0  # video nao disparou download
+
+
+def test_images_contradicao_kind_mime_video_rejeitada(media_env, monkeypatch):
+    # review R8 (I13): kind=image com MIME de video e contradicao —
+    # conservador: rejeita sem baixar nada, nao confia no rotulo.
+    # Antes da correcao o rotulo vencia e o candidato era entregavel.
+    token, _ = _register(monkeypatch)
+    downloads = {"n": 0}
+
+    async def fake_load(info):
+        downloads["n"] += 1
+        return b"NAO-DEVERIA-BAIXAR"
+
+    monkeypatch.setattr(server, "_media_load", fake_load)
+
+    async def fake_round(request, body, protocol, result):
+        result["media_generated"] = [{
+            "kind": "image", "mime": "video/mp4", "label": "mini",
+            "url_vm": VM_URL.replace(".webp", ".mp4"),
+            "url_proxy": f"http://127.0.0.1:18081/media/{token}",
+            "source": "presentation"}]
+        return
+        yield
+
+    monkeypatch.setattr(server, "run_chat_round", fake_round)
+    for fmt in (None, "b64_json"):
+        class R:
+            async def is_disconnected(self):
+                return False
+
+            async def json(self):
+                body = {"model": "muse", "prompt": "um gato"}
+                if fmt:
+                    body["response_format"] = fmt
+                return body
+        resp = asyncio.run(server.oa_images(R()))
+        assert getattr(resp, "status_code", None) == 502, fmt
+    assert downloads["n"] == 0
+
+
+def test_images_candidato_sem_kind_e_sem_mime_e_ambiguo(media_env, monkeypatch):
+    # review R8 (I13): sem kind e sem mime nao ha prova positiva de
+    # origem de imagem — candidato ambiguo, descartado (antes passava).
+    token, _ = _register(monkeypatch)
+    downloads = {"n": 0}
+
+    async def fake_load(info):
+        downloads["n"] += 1
+        return b"NAO-DEVERIA-BAIXAR"
+
+    monkeypatch.setattr(server, "_media_load", fake_load)
+
+    async def fake_round(request, body, protocol, result):
+        result["media_generated"] = [{
+            "kind": "", "mime": "", "label": "sem_tipo",
+            "url_vm": VM_URL,
+            "url_proxy": f"http://127.0.0.1:18081/media/{token}",
+            "source": "resources"}]
+        return
+        yield
+
+    monkeypatch.setattr(server, "run_chat_round", fake_round)
+    for fmt in (None, "b64_json"):
+        class R:
+            async def is_disconnected(self):
+                return False
+
+            async def json(self):
+                body = {"model": "muse", "prompt": "um gato"}
+                if fmt:
+                    body["response_format"] = fmt
+                return body
+        resp = asyncio.run(server.oa_images(R()))
+        assert getattr(resp, "status_code", None) == 502, fmt
+    assert downloads["n"] == 0
+
+
+def test_images_tres_imagens_um_round_trunca_no_n(media_env, monkeypatch):
+    # I06: 3 imagens no primeiro round, n=2 — duas saidas e UMA chamada.
+    # review noite (B#3): segunda imagem com token proprio registrado
+    # (reuso de token com "?v=2" nao e registro fiel no media_map).
+    token, _ = _register(monkeypatch)
+    vm2 = VM_URL.replace("aaa-bbb-ccc", "ddd-eee-fff")
+    full2 = server._media_register(vm2, "image/webp", FakeReq())
+    token2 = full2.rsplit("/media/", 1)[1]
+    rounds = {"n": 0}
+
+    async def fake_round(request, body, protocol, result):
+        rounds["n"] += 1
+        result["media_generated"] = [
+            _cand_img(token),
+            _cand_img(token),  # mesma URL: reemissao, dedup
+            {"kind": "image", "mime": "image/webp", "label": "b",
+             "url_vm": vm2,
+             "url_proxy": f"http://127.0.0.1:18081/media/{token2}",
+             "source": "presentation"},
+        ]
+        return
+        yield
+
+    monkeypatch.setattr(server, "run_chat_round", fake_round)
+    resp = asyncio.run(server.oa_images(_req_n2()))
+    assert isinstance(resp, dict)
+    assert len(resp["data"]) == 2
+    assert rounds["n"] == 1
 
 
 def test_guard_media_host_port_nao_numerica_403(monkeypatch):

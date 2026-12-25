@@ -564,9 +564,12 @@ isso e intencional.
 `POST /v1/images/generations` (Images API da OpenAI) encapsula um turno de
 chat inteiro: `prompt`, `n` (geracoes sequenciais, max 10),
 `response_format` `url` (default) ou `b64_json`. `size` e aceito e
-ignorado — o modelo escolhe a resolucao. Se o `delta.presentation` se
-perder, o `resources[]` do `message_done` final e usado como fonte
-fallback da mesma URL (dedup por URL — as duas fontes nunca duplicam).
+ignorado — o modelo escolhe a resolucao. A midia vem SOMENTE dos eventos
+estruturados do turno (`delta.presentation` e, como fallback, o
+`resources[]` do `message_done` final), nunca do texto Markdown — URL
+`/media/` que aparece apenas no texto do modelo (token ecoado, citacao
+externa) ou anexo `video` nao e tratado como imagem gerada. URLs sao
+deduplicadas entre fontes e rounds — as fontes nunca duplicam entrega.
 
 ## Observabilidade
 

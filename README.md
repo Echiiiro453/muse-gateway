@@ -561,9 +561,12 @@ content-unique per generation, so this is intentional.
 `POST /v1/images/generations` (OpenAI Images API) wraps a full chat turn:
 `prompt`, `n` (sequential generations, max 10), `response_format` `url`
 (default) or `b64_json`. `size` is accepted and ignored — the model picks
-the resolution. If the `delta.presentation` event is ever lost, the
-`resources[]` of the final `message_done` are used as a fallback source for
-the same URL (deduplicated by URL, so both sources never double-deliver).
+the resolution. Media is sourced from the turn's **structured events** only
+(`delta.presentation` and, as fallback, the `resources[]` of the final
+`message_done`), never from markdown text — a `/media/` URL that appears
+only in the model's reply text (echoed token, external citation) or a
+`video` attachment is not treated as a generated image. URLs are
+deduplicated across sources and rounds, so no double-delivery.
 
 ## Observability
 

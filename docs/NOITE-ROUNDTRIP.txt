@@ -1,0 +1,22 @@
+# NOITE-ROUNDTRIP.txt - prova de aplicabilidade do patch da missão (R11)
+# método: git -c core.autocrlf=false archive do HEAD 0bc37f2 (bytes crus, SEM
+# smudge - o -c precisa estar no archive TAMBÉM: sem ele o archive aplica
+# CRLF sob core.autocrlf=true desta máquina e o apply prescrito falha) +
+# extração em diretório temporário limpo + git -c core.autocrlf=false apply
+# do patch, seguida de conferência hash a hash contra a árvore de trabalho
+# e reexecução de fontes() da árvore reconstruída. Gerado em 2026-12-25
+# (rodada R11); diretório temporário descartado ao final.
+
+git -c core.autocrlf=false archive (HEAD=0bc37f2, bytes crus, sem smudge): OK
+git apply --check sobre árvore limpa: rc=0
+git apply: rc=0
+fontes() da árvore aplicada: a4c4a1586b4a994eb75a830bc1023f65e03ee2390bc73a8aecb1616ff3790624
+fingerprint esperado:            a4c4a1586b4a994eb75a830bc1023f65e03ee2390bc73a8aecb1616ff3790624
+FINGERPRINT_MATCH = True
+arquivos conferidos hash a hash (SHA-256 cru): 31 (10 rastreados modificados + 21 novos)
+divergentes: 0 []
+PATCH_ROUNDTRIP_OK = True
+
+PASSOU: o patch reconstrói a árvore da missão byte a byte sobre uma árvore limpa
+de 0bc37f2 (git -c core.autocrlf=false archive + git -c core.autocrlf=false apply),
+com o mesmo fingerprint fontes() da validação R11.

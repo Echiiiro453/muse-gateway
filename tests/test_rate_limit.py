@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import server  # noqa: E402
+from test_media_proxy import VM_URL  # noqa: E402
 from test_sdk_contract import (  # noqa: E402,F401
     TEST_API_KEY,
     TEST_BASE,
@@ -437,9 +438,18 @@ def test_get_nao_consome_bucket_e_segue_405(gateway_env, monkeypatch):
 def test_messages_e_images_limitados_count_tokens_e_models_nao(
         gateway_env, monkeypatch):
     _set_limit(monkeypatch, rpm=60, burst=1)
+    # review noite (A#1): resposta publica do Images so leva URL do proxy
+    # — liga o proxy para o rewriter registrar o anexo da VM em token.
+    monkeypatch.setitem(server.state, "media_proxy", True)
     gateway_env.chat_script.extend([
         _text_events("resposta"),
-        _text_events("![gato](http://127.0.0.1/media/token123)"),
+        # round de images: origem estruturada do anexo (N06) — texto
+        # markdown sozinho nao e prova de midia gerada
+        [{"type": "event", "event": "delta.presentation",
+          "payload": {"kind": "image", "data": {"images": [
+              {"label": "gato",
+               "variants": {"original": VM_URL}}]}}},
+         *_text_events()],
     ])
     msg_body = {"model": "muse", "max_tokens": 16,
                 "messages": [{"role": "user", "content": "oi"}]}

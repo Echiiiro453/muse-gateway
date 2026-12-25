@@ -3,6 +3,30 @@
 Formato: [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) (adaptado),
 versionamento SemVer.
 
+## [Não lançado]
+
+### Corrigido
+- **Expiração com timestamps gigantes**: `math.isfinite(10**400)` levanta
+  `OverflowError`, que derrubava o loop de expiração de sessões; timestamp
+  não finito agora é tratado como inválido (fail-safe, sessão expira).
+- **Journal de turnos reabertos**: a reabertura mantinha a posição antiga
+  na ordem de replay e um `end` sem ID fechava o turno errado; a fila de
+  replay usa `OrderedDict` e a reabertura entra no fim.
+- **Turn policy (promessas pendentes)**: substantivos como "Conferência
+  concluída." disparavam nudge/recover e uma segunda geração; o detector
+  agora só reconhece formas verbais (verificar/conferir/checar) e o
+  resultado aceita feminino/plural ("concluída", "corrigidas").
+- **`/v1/images/generations`**: mídia extraída dos eventos estruturados do
+  turno (`delta.presentation`/`resources[]`) em vez do texto Markdown —
+  vídeo, citação externa ou `/media/` ecoado no texto não é mais entregue
+  como imagem gerada; dedup entre fontes/rounds mantido.
+
+### Testes
+- Regressões de expiração/journal (anexo da validação), sonda ASGI de
+  6 conversas × 100 ondas, aceites de bytes de mídia (PNG/vídeo
+  determinísticos via `b64_json` + `GET /media`) e sonda de rajada de
+  32 consumidores com pool de 6 (mesma conversa serializa, pico 1).
+
 ## [0.6.0] — 2026-12-18
 
 ### Adicionado

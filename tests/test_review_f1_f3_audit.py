@@ -436,11 +436,16 @@ def test_f2_profundo_truncado_tambem_nao_chega_ao_juiz():
 
 
 def test_f2_guarda_trata_recursao_local_como_inconclusiva(monkeypatch):
-    def limite_local(_texto):
+    entradas = []
+
+    def limite_local(texto, **kwargs):
+        entradas.append(texto)
         raise RecursionError("limite sintetico do parser Python")
 
     monkeypatch.setattr(server.json, "loads", limite_local)
     assert server._review_juiz_aceitaria(DONE)
+    # Um TypeError de assinatura tambem daria True sem executar o mock.
+    assert entradas == [DONE]
 
 
 @pytest.mark.parametrize("listas,total,valido", [

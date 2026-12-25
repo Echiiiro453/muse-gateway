@@ -342,3 +342,47 @@ def test_attempt_immutability() -> None:
 
     kept = pick_best(a, Attempt(text="hi", status="interrupted"))
     assert kept is a
+
+
+def test_tabela_n03_casos_literais() -> None:
+    """N03 (review R8): travar a tabela de casos da missão, linha a linha,
+    sobre detect_promise/decide — sem depender de um único literal."""
+    # Resultados encerram: substantivos femininos, passado e plural não
+    # são anúncio de ação pendente.
+    for resultado in (
+        "Conferência concluída.",
+        "Conferência finalizada com 2 avisos.",
+        "Verificação concluída.",
+        "Verifiquei o arquivo e corrigi 2 erros.",
+        "Checagem finalizada.",
+        "12 testes passaram.",
+        "Vou te explicar o resultado: os 12 testes passaram.",
+    ):
+        assert detect_promise(resultado) is False, resultado
+
+    # Promessa pendente e ação em andamento continuam pendentes; a
+    # segunda sentença manda em texto de duas frases.
+    for pendente in (
+        "Vou conferir se os testes passaram.",
+        "Conferindo os arquivos agora.",
+        "Vou verificar.",
+        "Verificação concluída. Agora vou testar a instalação.",
+        "I'll check the file.",
+    ):
+        assert detect_promise(pendente) is True, pendente
+
+    # Pergunta não autoriza; fala citada não é intenção do assistente;
+    # passado em inglês é evidência, não promessa.
+    assert detect_promise("Quer que eu confira?") is False
+    assert detect_promise('O log disse "Vou conferir os arquivos."') is False
+    assert detect_promise("I checked the file.") is False
+
+    # Fluxo: entrega concluída após os dois pontos com tool result
+    # continua deliver — a frase de promessa não consome geração extra.
+    ok = Attempt(text="Vou te explicar o resultado: os 12 testes passaram.",
+                 saw_tool_result=True, tools_available=True)
+    assert _simulate(ok) == ["deliver"]
+    # Fluxo: resultado com avisos preservados entrega do mesmo jeito.
+    avisos = Attempt(text="Conferência finalizada com 2 avisos.",
+                     saw_tool_result=True, tools_available=True)
+    assert _simulate(avisos) == ["deliver"]

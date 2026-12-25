@@ -1,0 +1,39 @@
+# NOITE-HASHES.txt - manifesto de integridade dos artefatos da missão (R11)
+# formato: tamanho_bytes<TAB>sha256<TAB>caminho_relativo
+# gerado por ÚLTIMO na rodada R11 (2026-12-25); não está contido nos patches.
+# cabeçalho DINÂMICO: rodada e fingerprint lidos de fontes() no momento da geração.
+# fingerprint das fontes de código (fontes() de scripts/validar_noite.py):
+# a4c4a1586b4a994eb75a830bc1023f65e03ee2390bc73a8aecb1616ff3790624
+# fingerprint impresso pela validação final fresca (validacao.txt): NOITE_GATEWAY_OK a4c4a1586b4a994eb75a830bc1023f65e03ee2390bc73a8aecb1616ff3790624
+# carga cadenciada de 30 min refeita sobre esta árvore na R9
+# (docs/NOITE-PAREDE-FINAL.json: pace=real, tempo de parede 1813,156 s, ok=1000, errors=0)
+# HEAD da árvore de trabalho: 0bc37f2eb7bf9f01d1a1a4da304363e8bfc8e387 (nada commitado)
+# patches aplicáveis com: git -c core.autocrlf=false apply <patch>
+# receita do round-trip: git -c core.autocrlf=false archive 0bc37f2 --format=tar;
+# extrair; git -c core.autocrlf=false apply <patch>
+# entradas: 24 (deduplicadas e ordenadas)
+
+98771	48ccffc0fe01d9e32dfabd2df27d86268bddbe591b14e74ff86258a90320c85b	Autopilot-Muse-Gateway-Noite.md
+3902	d72e2166daed86d4fda7bf127c0fd5b018d2da3513b66508208981257a03cab1	docs/GUIA-SKILLS.md
+1254544	5fc4489556a5f64fe69400e58ac6d0417145bf7c9f71e1cc7f01b9fad92eb7a0	docs/NOITE-DIFF-COMPLETO.patch
+8991	1dd44e4f2a6e66d1e3ee02403350f06358f4fdd63d5f42c911d20fe1560069a7	docs/NOITE-EOL-NORMALIZACAO.json
+651880	e817eb706dc198d8defbf466b75f38508b745d6eeafc8663eff3b1b218b1cac3	docs/NOITE-GIT-DIFF-APLICAVEL.patch
+255066	6eaa95fbbd3ac3cba85e5130a75fab56047c916e0bc85178fc3178892d41e48c	docs/NOITE-JUNIT.xml
+21773	4349202f094636769a3b28e39c7f17fed1448a6fd17f899fc34277fb1f036a87	docs/NOITE-METRICAS.json
+35243	8be89b1f0593080ffc775faa83c7f929ffd951d9b7e8f292f3aa92e6bd72d754	docs/NOITE-PAREDE-FINAL.json
+35536	1fd1aeca210120d300a61c317ec9ff98079f57339e016cef145fcea0a444daa8	docs/NOITE-PROGRESSO.md
+1308	9a0bab03ac723ef008c130cc30494c3acadc929aaad5851593dbe0dc516fda8f	docs/NOITE-ROUNDTRIP.txt
+52394	ece41d6b3952deca8eb78bab8cbbe04c9d94359fe17c737028dd07826455295e	docs/RESULTADO-NOITE-MUSE.md
+1172	6a4f43b4acf34e48bd6ff88f144e624518ebe07d4dd61e49480ff2e49f53d2c9	docs/exemplos/skills/SKILL-clipe-muse.md
+988	6052421023a6cd094194192f86feb853c066f18cbbdd194d9917f3587082ecb8	docs/exemplos/skills/SKILL-prova-muse.md
+1155	05ca50ab1402d1cad6b9982e85153df7da665872035298da20153b474e2a4607	docs/exemplos/skills/SKILL-quadro-muse.md
+6196	dd31bc081de4387f3c640ec5c30194009dff5ed1397a1d6ffd05c737c1e98792	scripts/validar_noite.py
+3486	c370897e5c2346eb5c013837e032d0a52bf9cbda99ac34cb170d94cb643e8d42	tests/test_expiracao_journal_regressao.py
+18063	809b6327c6387afb9b5d88883f5a2705e52f7e1e9f443b7d26c4648668f3f8de	tests/test_images_asgi_sdk.py
+6329	e1194dc5ff42cae1de8a4bf88a0ce4ffea744b37fbe8ad47b42cfbbce4274c9c	tests/test_midia_bytes_noite.py
+4961	be29600e12f9d5d4c9efafbff0341ffc18e3b83244968b98131adf08fd933f3b	tests/test_rajada_32_noite.py
+6792	4927341c1c24dbde8b6ef7b803de51ddb9387aec4756412dbbbf51937ceb0450	tests/test_reinicio_persistencia_noite.py
+2396	34b79164a8fe0986470d4d7265a0e9cb7cdcb4a0adae43e07a1e1545f450fbd1	tests/test_seis_asgi.py
+27609	5092f4a278e0b701f46f1fb4fb6e2d6424e0d6faeeebd84597c0d2d3498ebe88	tests/test_skill_laboratorio.py
+6147	14e0f94973d791e8e124bffae0eea3b45e85251a52a425a670aad7727dad44b7	tests/test_skill_midia.py
+3326	cf1912a5f0c249d1a6f65a52d4f00cc5c851af2b8272cf9b44337fde0d7b3185	validacao.txt

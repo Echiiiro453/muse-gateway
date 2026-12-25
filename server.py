@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -125,8 +125,7 @@ def _journal_orphans(path: Path) -> list[dict]:
     orfaos das linhas boas. End sem id casa com o start mais antigo
     (formato minimo da spec); com id, casa exato (turnos paralelos).
     """
-    starts: dict[str, dict] = {}
-    order: list[str] = []
+    starts: OrderedDict[object, dict] = OrderedDict()
     try:
         lines = path.read_text(encoding="utf-8",
                                errors="replace").splitlines()
@@ -143,25 +142,25 @@ def _journal_orphans(path: Path) -> list[dict]:
         if not isinstance(ev, dict):
             continue
         if ev.get("ev") == "start":
-            key = str(ev.get("id") or f"__sem_id_{len(order)}")
-            if key not in order:
-                order.append(key)
+            # Replay de um start ativo conserva sua posicao. Depois
+            # de um end, reutilizar o ID inicia um novo turno no fim.
+            # Chaves anonimas nao colidem com IDs explicitos.
+            _id = ev.get("id")
+            # review noite (A#5): id=0 e falsy — so None/vazio e anonimo
+            key = str(_id) if _id not in (None, "") else object()
             starts[key] = ev
         elif ev.get("ev") == "end":
-            key = str(ev.get("id") or "")
-            if key in starts:
-                del starts[key]
-            elif not key and order:
+            _id = ev.get("id")
+            if _id not in (None, ""):
+                starts.pop(str(_id), None)
+            elif starts:
                 # end SEM id (formato minimo da spec): fecha o mais
-                # antigo. End COM id desconhecido (start dele virou
-                # linha cortada, ou end duplicado) NAO pode roubar o
-                # start de outro turno — o orfao verdadeiro continua
-                # visivel pro operador.
-                for old in order:
-                    if old in starts:
-                        del starts[old]
-                        break
-    return [starts[k] for k in order if k in starts]
+                # antigo ainda ativo. End COM id desconhecido (start
+                # dele virou linha cortada, ou end duplicado) NAO pode
+                # roubar o start de outro turno — o orfao verdadeiro
+                # continua visivel pro operador.
+                starts.popitem(last=False)
+    return list(starts.values())
 
 
 def _journal_check_boot(path: Path | None = None) -> list[dict]:
@@ -1248,9 +1247,13 @@ SESSION_RESUME_TTL_S = 45 * 60
 def _timestamp_finito(valor) -> bool:
     # bool e subclasse de int, mas True/False nao e timestamp. NaN/inf
     # tambem nao provam frescor: quem chama expira fail-safe.
-    return (isinstance(valor, (int, float))
-            and not isinstance(valor, bool)
-            and math.isfinite(valor))
+    if isinstance(valor, bool) or not isinstance(valor, (int, float)):
+        return False
+    try:
+        return math.isfinite(valor)
+    except OverflowError:
+        # Um inteiro JSON pode exceder o intervalo de float do relogio.
+        return False
 
 
 def _expire_stale_conv(sessions_map: dict, conv_key: str) -> None:
@@ -4764,6 +4767,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                       pre_text: str = "",
                       items: list | None = None,
                       media_seen: set | None = None,
+                      media_log: list | None = None,
                       turn_id: str | None = None,
                       task_tracking: bool = True,
                       ping_until_output: bool = False):
@@ -4773,6 +4777,10 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     o waiter já registrado no client) e escuta a resposta final. O protocolo
     de continuação não tem canal de anexo: items passados junto são
     descartados (com log) — anexo só vai em turno novo.
+    media_log (N06): lista opcional que recebe a origem estruturada de
+    cada anexo emitido neste turno (presentation + resources); o
+    endpoint Images usa essa prova por tentativa em vez de parsear
+    texto Markdown.
     items: anexos multimodais (imagens) — só no turno novo.
     Yields ("event", ev) | ("ping", None) | ("truncated", None).
 
@@ -4909,7 +4917,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # os protocolos (openai/anthropic/responses) e loops que
                 # usam extract_text() o recebam sem mudanca nenhuma
                 md = _presentation_markdown(ev, seen=media_seen,
-                                            url_rewrite=mrw)
+                                            url_rewrite=mrw,
+                                            collect=media_log)
                 if md:
                     print(f"[chat_ev] media attachment session="
                           f"{(session_id or '?')[:8]} "
@@ -5062,7 +5071,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     # no done final (presentation perdida) ainda e
                     # entregue; dedup pelo mesmo media_seen
                     md_res = _resources_markdown(ev, seen=media_seen,
-                                                 url_rewrite=mrw)
+                                                 url_rewrite=mrw,
+                                                 collect=media_log)
                     if md_res:
                         if prev_had_text and not prev_end_nl:
                             md_res = "\n\n" + md_res
@@ -5144,7 +5154,7 @@ def extract_text(ev: dict) -> str:
 
 
 def _presentation_markdown(ev: dict, seen: set | None = None,
-                            url_rewrite=None) -> str:
+                            url_rewrite=None, collect: list | None = None) -> str:
     """delta.presentation -> markdown com a URL da media.
 
     Payload (probe RAW 16/12): payload.data.images[]/videos[] com
@@ -5155,6 +5165,10 @@ def _presentation_markdown(ev: dict, seen: set | None = None,
     publication_id — presentation chega primeiro, e a fonte usada.
     seen (muse M4): set de URLs ja emitidas no turno — dedup de
     presentation reemitida; item repetido e pulado, nao duplicado.
+    collect (N06): lista opcional onde cada anexo EFETIVAMENTE emitido
+    neste turno e registrado como origem estruturada (kind/mime/URL da
+    VM/URL do proxy) — o endpoint Images consome essa prova em vez de
+    interpretar texto Markdown como banco de dados de anexos.
     """
     p = ev.get("payload")
     if not isinstance(p, dict):
@@ -5169,9 +5183,14 @@ def _presentation_markdown(ev: dict, seen: set | None = None,
     vids = data.get("videos")
     imgs = imgs if isinstance(imgs, list) else []
     vids = vids if isinstance(vids, list) else []
-    items = imgs + vids
+    # review noite (A#2): o kind do candidato vem do BUCKET (data.images /
+    # data.videos), nao do envelope — payload misto (kind=image no topo e
+    # item em videos) rotulava video como imagem e passava no filtro do
+    # Images; envelope generico ("media") descartaria imagem valida.
+    items = ([("image", it) for it in imgs]
+             + [("video", it) for it in vids])
     out = []
-    for it in items:
+    for bucket_kind, it in items:
         if not isinstance(it, dict):
             continue
         variants = it.get("variants")
@@ -5192,6 +5211,27 @@ def _presentation_markdown(ev: dict, seen: set | None = None,
                 url_out = url
         label = (it.get("label") or p.get("display_text")
                  or p.get("reply_to_text") or "media")
+        if collect is not None:
+            # N06: origem estruturada do anexo, no momento da emissao
+            # deste turno (a mesma URL reemitida nao chega aqui de novo
+            # — o dedup do `seen` roda antes). url_proxy so e prova de
+            # registro quando o rewriter trocou a URL da VM.
+            # review R8 (I13): sinal de video vence — item no bucket de
+            # videos ou com kind explicito de video nao pode ser rotulado
+            # imagem pelo proprio item (contradicao bucket x item).
+            kind_item = str(it.get("kind") or "").strip().lower()
+            kind_col = ("video" if (bucket_kind == "video"
+                                    or kind_item == "video")
+                        else (kind_item or bucket_kind))
+            collect.append({
+                "kind": kind_col,
+                "mime": _item_mime(it),
+                "label": str(label),
+                "url_vm": url,
+                "url_proxy": (url_out if (url_rewrite is not None
+                                          and url_out != url) else None),
+                "source": "presentation",
+            })
         # muse M4: URL com espaco/parentese quebra o markdown inline —
         # CommonMark aceita <url> para URL com espaços/parens.
         # gemini baixa 5 + muse B2: < > e newline quebram MESMO dentro do
@@ -5806,7 +5846,7 @@ def _media_cleanup(ttl_s: float) -> None:
 
 
 def _resources_markdown(ev: dict, seen: set | None = None,
-                         url_rewrite=None) -> str:
+                         url_rewrite=None, collect: list | None = None) -> str:
     """delta.message_done.resources[] -> markdown (fallback fase 2).
 
     Probe 16/12: o done final carrega resources[] com kind/label/mime e
@@ -5814,6 +5854,8 @@ def _resources_markdown(ev: dict, seen: set | None = None,
     presentation. Se a presentation se perdeu (nunca chegou / reemissao
     fora do stream), o done ainda entrega o anexo. Dedup pelo mesmo set
     `seen` da presentation: URL repetida e pulada.
+    collect (N06): igual a _presentation_markdown — registro estruturado
+    dos anexos emitidos neste turno (fonte: resources do done final).
     """
     p = ev.get("payload")
     if not isinstance(p, dict):
@@ -5844,13 +5886,22 @@ def _resources_markdown(ev: dict, seen: set | None = None,
         # muse (baixa, validacao fase 2): fallback e pra ANEXO de media —
         # resource de arquivo/codigo nao e imagem no chat e marcaria o
         # turno com media=True (suprimiria nudge sem entregavel)
-        kind = str(r.get("kind") or mv.get("kind") or "")
+        # review noite (A#4): normaliza ANTES da allowlist — "Image"
+        # com maiuscula nao e descartado silenciosamente
+        kind = str(r.get("kind") or mv.get("kind") or "").strip().lower()
         mime_hint = str(_item_mime(r, mv))
         if kind and kind not in ("image", "video"):
             continue
         if not kind and mime_hint \
                 and not (mime_hint.startswith("image/")
                          or mime_hint.startswith("video/")):
+            continue
+        # review R8 (I13): contradicao conservadora — declarar image com
+        # MIME de outro tipo nao e prova de imagem; o resource sai da
+        # coleta (sem anexo no chat e sem candidato no Images) em vez de
+        # confiar no rotulo.
+        if kind == "image" and mime_hint \
+                and not mime_hint.startswith("image/"):
             continue
         if seen is not None:
             if url in seen:
@@ -5865,6 +5916,19 @@ def _resources_markdown(ev: dict, seen: set | None = None,
                 url_out = url_rewrite(url, _res_item(r, mv))
             except Exception:
                 url_out = url
+        if collect is not None:
+            # N06: o kind explicito do resource vence; sem kind, o mime
+            # do item normalizado decide (a allowlist do proxy aplica
+            # depois — aqui o consumidor rejeita video com kind vindo).
+            collect.append({
+                "kind": kind,
+                "mime": mime_hint,
+                "label": str(r.get("label") or kind or "media"),
+                "url_vm": url,
+                "url_proxy": (url_out if (url_rewrite is not None
+                                          and url_out != url) else None),
+                "source": "resources",
+            })
         if any(ch in url_out for ch in " ()<>\n\r\t"):
             enc = (url_out.replace("<", "%3C").replace(">", "%3E")
                    .replace("\n", "%0A").replace("\r", "%0D")
@@ -6526,6 +6590,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             session_id=session_id,
                             invoke_results=to_send, pre_text=pre_text,
                             media_seen=round_media_seen,
+                            media_log=result.get("media_generated"),
                             turn_id=turn_id,
                             ping_until_output=hold_buf):
                         if kind == "ping":
@@ -6702,6 +6767,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                     request, entry.client, TURN_NUDGE,
                                     session_id=session_id,
                                     media_seen=round_media_seen,
+                                    media_log=result.get("media_generated"),
                                     turn_id=turn_id,
                                     ping_until_output=hold_buf):
                                 if kind == "ping":
@@ -7315,6 +7381,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                                   session_id=session_id,
                                                   items=items,
                                                   media_seen=round_media_seen,
+                                                  media_log=result.get("media_generated"),
                                                   turn_id=turn_id,
                                                   ping_until_output=hold_buf):
                     if kind == "ping":
@@ -7531,6 +7598,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             request, client, nudge_prompt,
                             session_id=session_id,
                             media_seen=round_media_seen,
+                            media_log=result.get("media_generated"),
                             turn_id=turn_id,
                             ping_until_output=hold_buf):
                         if kind == "ping":
@@ -8261,6 +8329,10 @@ async def oa_images(request: Request):
             # muse M5: cliente desistiu — nao queima geracao a toa
             break
         result: dict = {}
+        # N06: coletor de origem estruturada POR TENTATIVA — o produtor
+        # (chat_events) registra cada anexo emitido neste turno e o
+        # filtro abaixo consome a prova do evento, nao texto do modelo.
+        result["media_generated"] = []
         body_round = {"model": "muse", "stream": False, "messages": [
             {"role": "user", "content": round_prompt}]}
         # muse M5: user unico por geracao — mesma conversa/sessao Muse
@@ -8279,14 +8351,41 @@ async def oa_images(request: Request):
                 pass
         # muse M5 (r6): extrai a media do round MESMO em erro (o texto
         # pode ja ter chegado antes da excecao) e so depois decide parar
-        text = result.get("text") if isinstance(result, dict) else ""
-        for u in _MD_IMG_RE.findall(text or ""):
-            if u in seen_urls:
+        cands = result.get("media_generated")
+        if not isinstance(cands, list):
+            cands = []
+        for cand in cands:
+            if not isinstance(cand, dict):
                 continue
-            # muse M4 (r7): so URL do NOSSO proxy e entregue — URL
-            # externa ecoada/citada pelo modelo nao e media gerada
-            if "/media/" not in u:
+            kind = str(cand.get("kind") or "").strip().lower()
+            mime = str(cand.get("mime") or "").strip().lower()
+            # N06: so imagem com origem confirmada por evento. Um `kind`
+            # explicito de video vence qualquer aparencia de miniatura
+            # (thumbnail nao e o arquivo); URL em texto (citacao, token
+            # antigo) NAO e origem.
+            if kind and kind != "image":
                 continue
+            # review R8 (I13): MIME presente e nao-imagem contradiz
+            # qualquer rotulo (miniatura chamada de image) — conservador:
+            # fora. Subsume a regra antiga, que so consultava o mime
+            # quando o kind vinha vazio.
+            if mime and not mime.startswith("image/"):
+                continue
+            # review R8 (I13): sem kind e sem mime nao ha prova positiva
+            # de origem de imagem — candidato ambiguo, descartado.
+            if not kind and not mime:
+                continue
+            # review noite (A#1): SEM fallback para url_vm — a resposta
+            # publica so leva URL do proxy; url_proxy ausente (proxy
+            # desligado, registro falhou) = candidato nao entregavel.
+            url_proxy = cand.get("url_proxy")
+            u = url_proxy if isinstance(url_proxy, str) else ""
+            if not u or u in seen_urls:
+                continue  # muse M5: dedup entre rounds/reemissao/fontes
+            if len(data_out) >= n:
+                # muse M4 (r7) review noite: truncamento REAL dentro do
+                # round — antes so caia no dedup de URL repetida
+                break
             if fmt == "url":
                 seen_urls.add(u)
                 data_out.append({"url": u})
