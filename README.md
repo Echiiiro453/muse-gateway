@@ -620,7 +620,7 @@ are git-ignored. The **external** watchdog writes to
 Register the external watchdog on Windows (adjust paths to your install):
 
 ```powershell
-$action   = New-ScheduledTaskAction -Execute "<python>" `
+$action   = New-ScheduledTaskAction -Execute "<venv>\Scripts\pythonw.exe" `
                                       -Argument '"<repo>\scripts\watchdog.py"' `
                                       -WorkingDirectory "<repo>"
 $trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date) `

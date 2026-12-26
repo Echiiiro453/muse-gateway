@@ -625,7 +625,7 @@ Como registrar o watchdog externo no Windows (ajuste os caminhos para a sua
 instalacao):
 
 ```powershell
-$action   = New-ScheduledTaskAction -Execute "<python>" `
+$action   = New-ScheduledTaskAction -Execute "<venv>\Scripts\pythonw.exe" `
                                       -Argument '"<repo>\scripts\watchdog.py"' `
                                       -WorkingDirectory "<repo>"
 $trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date) `
