@@ -32,9 +32,22 @@ def instance(tmp_path, monkeypatch):
     parent = tmp_path / "Instância privada"
     parent.mkdir(mode=0o700)
     if os.name == "nt":
-        who = subprocess.check_output(["whoami"], text=True).strip()
-        subprocess.run(["icacls", str(parent), "/inheritance:r", "/grant:r",
-                        who + ":(OI)(CI)F"], capture_output=True, check=True)
+        # A pasta é exclusiva deste teste. Remover só a herança não elimina
+        # entradas explícitas que o runner possa ter colocado nela.
+        provision = """
+        $ErrorActionPreference = 'Stop'
+        $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetOwner($userSid)
+        $acl.SetAccessRuleProtection($true, $false)
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $userSid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+        [IO.Directory]::SetAccessControl($env:TEST_INSTANCE_DIR, $acl)
+        """
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
+                        "-Command", provision], check=True,
+                       env=dict(os.environ, TEST_INSTANCE_DIR=str(parent)))
     monkeypatch.setattr(ext, "ROOT", project)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     with socket.socket() as sock:
