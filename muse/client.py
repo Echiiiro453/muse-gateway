@@ -2773,6 +2773,10 @@ class MuseClient:
                 self._unregister(drain_w)
         raise MuseError("open_session: inalcancavel")
 
+    def chat_once(self, session_id: str, message: str, items=None):
+        """Resumo descartável: inclusive reset antes do primeiro delta é final."""
+        return self.chat(session_id, message, items=items, _retries=0)
+
     async def chat(self, session_id: str, message: str,
                    timeout: float | None = None,
                    idle_timeout: float | None = None, items: list | None = None,
@@ -3227,6 +3231,9 @@ class MuseClient:
                         self._active_finish(session_id, gen_token,
                                             cancel=False)
             # caiu aqui: reconnect ou envio falhou
+            if _retries == 0:
+                raise MuseError("chat: resultado desconhecido sem reenvio",
+                                kind="outcome_unknown")
             try:
                 await self._disconnect(gen=turn_gen)
                 await self.connect(force_new_token=True)

@@ -613,7 +613,9 @@ def test_compactacao_truncada_marca_e_proxima_recupera(round_env):
             {"type": "event", "event": "delta.message_done",
              "payload": {"status": "interrupted"}},
         ])
-        first, _ = await _run(_compaction_body())
+        first = {}
+        with pytest.raises(server.MuseError, match="interrupted"):
+            await _run(_compaction_body(), result=first)
         round_env.client.chat_script.append(
             _text_events("resumo completo e conferido"))
         second, _ = await asyncio.wait_for(_run(_compaction_body()), 5)
@@ -627,6 +629,8 @@ def test_compactacao_truncada_marca_e_proxima_recupera(round_env):
     assert len(round_env.client.recorded_chats) == 2
     assert len(round_env.client.forgotten) == 2
     starts = [ev for ev in _journal(round_env) if ev["ev"] == "start"]
+    assert [ev["ok"] for ev in _journal(round_env) if ev["ev"] == "end"] == [
+        False, True]
     assert all(str(ev["session"]).startswith("compact:")
                for ev in starts)
     assert server._journal_orphans(round_env.journal) == []

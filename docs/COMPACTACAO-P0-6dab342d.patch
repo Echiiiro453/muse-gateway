@@ -1,0 +1,649 @@
+diff --git a/docs/COMPACTION.md b/docs/COMPACTION.md
+--- a/docs/COMPACTION.md
++++ b/docs/COMPACTION.md
+@@ -43,13 +43,14 @@
+   `compact:<conv_key>` (ou `__fixed__` se nao houver conv_key), sem
+   misturar o resumo com o turno principal na observabilidade;
+ - usa o formato do cliente nos aliases, mesmo quando também vem
+-  `request_kind`. Só `request_kind` sem alias nem contrato JSON conserva `COMPACTAO_GUIA`
+-  com quatro itens. Ambos exigem progresso verificado e próxima ação
++  `request_kind`. Sem alias, `request_kind="compaction"` conserva `COMPACTAO_GUIA`
++  com quatro itens, inclusive se o pedido herdar opções JSON do chat.
++  Ambos exigem progresso verificado e próxima ação
+   pendente. O histórico é evidência, não uma ordem para executar tarefas;
+ - remove `tools` e `tool_choice` do encaminhamento e nao registra
+   device commands;
+ - não injeta disciplina de agente, lembrete de política de turno ou hint de
+-  tarefa. Só pede JSON quando o cliente declara esse formato;
++  tarefa. Só pede JSON no alias quando o cliente declara esse formato;
+ - desativa retry de resposta vazia, nudge/auto-continue, JSON rescue e
+   continuation;
+ - ignora um eventual `client.invoke` residual, sem transforma-lo em
+@@ -91,7 +92,10 @@
+ antes da conversao. Formatos de entrada/historico que a conversao Responses ja
+ rejeita continuam retornando o erro normal de validacao.
+ 
+-Para compactação, `response_format` (Chat), `text.format` (Responses) e
++No modo legado, a validação de entrada da API continua valendo, mas os campos de
++formato não alteram o prompt nem obrigam o resumo a ser JSON. Para solicitar essa
++validação de saída, use um alias de compactação. Com alias, mesmo se também
++vier `request_kind`, `response_format` (Chat), `text.format` (Responses) e
+ `output_config.format` (Messages) podem exigir `json_object` ou `json_schema`.
+ O prompt recebe a restrição de formato e, quando aplicável, o esquema como
+ dados. O Gateway valida a saída inteira com o subconjunto de JSON Schema
+@@ -121,6 +125,12 @@
+ 
+ Se já existe JSON ou JSONC, o assistente grava um fragmento separado
+ `muse-v2-*.exemplo.jsonc` ([exemplo completo](../opencode-v2.example.jsonc)).
++Na V2, o assistente verifica `agents.compaction.model` nos arquivos `opencode.json`,
++`opencode.jsonc`, `config.json` e `config.jsonc` da pasta selecionada. A janela e
++o fragmento exibem **CONFLITO DETECTADO** quando encontram uma seleção fora de
++`muse/`, sem mostrar seu valor. Se não houver conflito, o aviso é diferente.
++Arquivos ilegíveis ou acima de 2 MiB e configurações personalizadas exigem
++conferência manual. A verificação local não resolve sobreposições do projeto.
+ Guarde uma cópia do original. Se `providers.muse` já está funcionando,
+ mescle **só** as duas entradas abaixo, preservando comentários, limites do
+ modelo real, referências de chave e demais opções. Não duplique chaves.
+diff --git a/scripts/muse_facil.py b/scripts/muse_facil.py
+--- a/scripts/muse_facil.py
++++ b/scripts/muse_facil.py
+@@ -248,6 +248,107 @@
+     raise SetupError("Selecione a versão 1 ou 2 do OpenCode.")
+ 
+ 
++_CONFIG_NAMES = ("opencode.json", "opencode.jsonc", "config.json", "config.jsonc")
++_CONFIG_MAX_BYTES = 2 * 1024 * 1024
++
++
++def _custom_config_env():
++    return any(os.getenv(k) for k in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
++                                      "OPENCODE_CONFIG_CONTENT"))
++
++
++def _parse_jsonc(text):
++    """Remove comentários e vírgulas finais somente fora de strings."""
++    out = []
++    i = 0
++    comma = None
++    in_string = False
++    escaped = False
++    while i < len(text):
++        ch = text[i]
++        nxt = text[i + 1] if i + 1 < len(text) else ""
++        if in_string:
++            out.append(ch)
++            if escaped:
++                escaped = False
++            elif ch == "\\":
++                escaped = True
++            elif ch == '"':
++                in_string = False
++            i += 1
++            continue
++        if ch == '"':
++            comma = None
++            in_string = True
++            out.append(ch)
++            i += 1
++            continue
++        if ch == "/" and nxt == "/":
++            while i < len(text) and text[i] not in "\r\n":
++                i += 1
++            out.append(" ")
++            continue
++        if ch == "/" and nxt == "*":
++            end = text.find("*/", i + 2)
++            if end < 0:
++                raise ValueError("comentário JSONC não terminado")
++            out.append(" ")
++            i = end + 2
++            continue
++        if ch not in " \t\r\n":
++            if ch in "}]" and comma is not None:
++                out[comma] = " "
++            comma = len(out) if ch == "," else None
++        out.append(ch)
++        i += 1
++    return json.loads("".join(out))
++
++
++def _compaction_conflict(data):
++    if not isinstance(data, dict):
++        return False
++    agents = data.get("agents")
++    if not isinstance(agents, dict):
++        return False
++    compaction = agents.get("compaction")
++    if not isinstance(compaction, dict):
++        return False
++    model = compaction.get("model")
++    # Qualquer escolha existente fora de muse/ é preservada; o valor em si
++    # nunca sai daqui (só o booleano), para não expor dado da configuração.
++    return (isinstance(model, str) and bool(model.strip())
++            and not model.strip().startswith("muse/"))
++
++
++def compaction_conflict_status(folder, custom=False):
++    """'conflict', 'none' ou 'unknown', sem expor valores da configuração.
++
++    Lê (sem alterar) os arquivos conhecidos na pasta, em JSON ou JSONC.
++    Arquivo ilegível/inválido, grande demais ou configuração customizada
++    fora da pasta impedem confirmar a ausência de conflito: 'unknown',
++    nunca um 'none' chutado. Um conflito achado em qualquer arquivo vence.
++    """
++    unknown = bool(custom)
++    for name in _CONFIG_NAMES:
++        path = folder / name
++        try:
++            if not path.exists():
++                continue
++            if not path.is_file() or path.stat().st_size > _CONFIG_MAX_BYTES:
++                unknown = True
++                continue
++            data = _parse_jsonc(path.read_bytes().decode("utf-8-sig"))
++            if not isinstance(data, dict):
++                unknown = True
++                continue
++        except (OSError, ValueError, RecursionError):
++            unknown = True
++            continue
++        if _compaction_conflict(data):
++            return "conflict"
++    return "unknown" if unknown else "none"
++
++
+ _V2_FRAGMENT_HEADER = """\
+ // Muse Gateway — fragmento OpenCode V2. Este arquivo NÃO é carregado
+ // automaticamente e a sua configuração ativa não foi alterada.
+@@ -256,18 +357,43 @@
+ // 1. Faça backup da configuração ativa antes de editar.
+ // 2. Incorpore providers.muse em providers, sem apagar outros provedores,
+ //    modelos ou chaves e sem duplicar chaves já existentes.
+-// 3. Incorpore agents.compaction em agents, preservando os demais agentes.
++// 3. Só inclua agents.compaction se não houver outra escolha ativa.
+ //    É essa linha que faz o resumo usar muse/muse-compaction; o uso normal
+ //    continua em muse/muse (muse-compaction é somente resumo).
+ // 4. Confira vírgulas/chaves e selecione muse/muse no OpenCode.
+ // A chave fica só como referência {env:...} ou {file:...}; não cole o
+ // segredo na configuração.
+ //
+-// AVISO de conflito: se agents.compaction usa outro provedor, NÃO sobrescreva.
+-// Alterar o modelo troca quem faz o resumo e pode enviar conversas
+-// de outras sessões ao provedor escolhido. Se providers.muse já existe,
+-// confira o endereço e adicione apenas o alias ao Gateway correto.
++"""
++
++_V2_CONFLICT_NOTICE = """\
++// CONFLITO DETECTADO: agents.compaction.model já usa outro provedor
++// (ou um modelo fora do provedor muse). NÃO sobrescreva essa escolha.
++// Preserve o modelo atual; só troque quem faz o resumo se você decidir
++// isso, sabendo que alterar o modelo pode enviar conversas de outras
++// sessões ao provedor escolhido. Se providers.muse já existe, confira
++// o endereço e adicione apenas o alias ao Gateway correto.
+ //
++"""
++
++_V2_NO_CONFLICT_NOTICE = """\
++// Sem conflito detectado: nos arquivos examinados, agents.compaction.model
++// não aponta para outro provedor. Ainda assim, confira antes do merge e
++// não duplique chaves; se providers.muse já existe, confira o endereço e
++// adicione apenas o alias ao Gateway correto.
++//
++"""
++
++_V2_UNKNOWN_NOTICE = """\
++// AVISO de conflito: não consegui confirmar se agents.compaction.model
++// já usa outro provedor. Confira manualmente antes do merge: se usa,
++// NÃO sobrescreva. Alterar o modelo troca quem faz o resumo e pode enviar
++// conversas de outras sessões ao provedor escolhido. Se providers.muse
++// já existe, confira o endereço e adicione apenas o alias ao Gateway correto.
++//
++"""
++
++_V2_FRAGMENT_FOOTER = """\
+ // Reversão: restaure o backup; ou remova agents.compaction (ou volte o
+ // modelo anterior) e remova providers.muse.models["muse-compaction"]
+ // (remova providers.muse inteiro só se ele entrou apenas por este
+@@ -275,27 +401,65 @@
+ """
+ 
+ 
+-def fragment_for(version, content):
+-    """Texto do exemplo separado; só o V2 leva instruções de merge."""
++def fragment_for(version, content, status="unknown"):
++    """Texto do exemplo separado; só o V2 leva instruções de merge.
++
++    O aviso é condicional ao status de compaction_conflict_status:
++    conflito específico, ausência detectada ou não confirmado. Sem
++    status conhecido, o padrão é o aviso cauteloso, nunca o otimista.
++    """
+     if version == 2:
+-        return _V2_FRAGMENT_HEADER + content
++        notice = {"conflict": _V2_CONFLICT_NOTICE,
++                  "none": _V2_NO_CONFLICT_NOTICE}.get(status, _V2_UNKNOWN_NOTICE)
++        return _V2_FRAGMENT_HEADER + notice + _V2_FRAGMENT_FOOTER + content
+     return content
+ 
+ 
++def config_notice(version, created, status="unknown"):
++    """Texto da GUI após salvar; distingue conflito do caso normal."""
++    if created:
++        text = "Configuração criada. Selecione muse/muse no OpenCode."
++        if version == 2:
++            text += " O resumo usa muse/muse-compaction (somente resumo)."
++        return text
++    if version == 2:
++        if status == "conflict":
++            return ("CONFLITO DETECTADO: sua configuração foi preservada, sem alteração, "
++                    "e agents.compaction.model já usa outro provedor (ou um modelo fora "
++                    "do provedor muse). Não sobrescreva essa escolha ao incorporar o "
++                    "fragmento; só troque o modelo de resumo se você decidir isso. O "
++                    "aviso específico está no topo do arquivo.")
++        if status == "none":
++            return ("Sua configuração foi preservada, sem alteração. Sem conflito "
++                    "detectado em agents.compaction.model. Incorpore providers.muse e "
++                    "agents.compaction deste fragmento à configuração ativa, seguindo "
++                    "as instruções de merge e reversão no topo do arquivo.")
++        return ("Sua configuração foi preservada, sem alteração. Não consegui "
++                "confirmar se agents.compaction.model já usa outro provedor: confira "
++                "manualmente antes do merge e não sobrescreva outra escolha. As "
++                "instruções de merge, conflito e reversão estão no topo do arquivo.")
++    return ("Sua configuração foi preservada. Se o modelo já está disponível, você pode usá-lo. "
++            "Caso contrário, incorpore apenas a entrada muse deste exemplo à configuração ativa.")
++
++
+ def save_config(folder, version, state, port):
++    path, created, _ = _save_config(folder, version, state, port)
++    return path, created
++
++
++def _save_config(folder, version, state, port):
++    """Use a mesma verificação para o fragmento e a mensagem da janela."""
+     data = config_for(version, state, port)
+     content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+     folder.mkdir(parents=True, exist_ok=True)
+     target = folder / "opencode.json"
+-    custom = any(os.getenv(k) for k in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
+-                                      "OPENCODE_CONFIG_CONTENT"))
+-    existing = any((folder / name).exists() for name in
+-                   ("opencode.json", "opencode.jsonc", "config.json", "config.jsonc"))
++    custom = _custom_config_env()
++    existing = any((folder / name).exists() for name in _CONFIG_NAMES)
+     if not existing and not custom:
+         try:
+             with target.open("x", encoding="utf-8") as fh:
+                 fh.write(content)
+-            return target, True
++            return target, True, "none"
+         except FileExistsError:
+             pass
+     # A snippet is intentionally NOT auto-loaded. Existing JSON/JSONC stays
+@@ -303,7 +467,10 @@
+     # settings, existing credentials and custom files are never rewritten.
+     # The V2 fragment is .jsonc so its merge/reversal/conflict instructions
+     # can ride as comments above the JSON body; V1 keeps its plain .json.
+-    fragment = fragment_for(version, content)
++    # Só o V2 detecta: o V1 segue intacto, sem ler a configuração.
++    status = (compaction_conflict_status(folder, custom=custom)
++              if version == 2 else "unknown")
++    fragment = fragment_for(version, content, status)
+     tag = hashlib.sha256(fragment.encode()).hexdigest()[:10]
+     suffix = "exemplo.jsonc" if version == 2 else "exemplo.json"
+     snippet = folder / f"muse-v{version}-{tag}.{suffix}"
+@@ -313,7 +480,7 @@
+     except FileExistsError:
+         if snippet.read_text(encoding="utf-8") != fragment:
+             raise SetupError("Já há um exemplo diferente com este nome. Renomeie-o para continuar.")
+-    return snippet, False
++    return snippet, False, status
+ 
+ 
+ def ready_message(port):
+@@ -606,21 +773,11 @@
+     def write_config(version):
+         folder = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode"
+         try:
+-            path, created = save_config(folder, version, state, port)
++            path, created, status = _save_config(folder, version, state, port)
+         except (OSError, ValueError, SetupError):
+             messagebox.showerror("OpenCode", "Não consegui salvar a configuração. Confira a pasta e as permissões.", parent=win)
+             return
+-        if created:
+-            text = "Configuração criada. Selecione muse/muse no OpenCode."
+-            if version == 2:
+-                text += " O resumo usa muse/muse-compaction (somente resumo)."
+-        elif version == 2:
+-            text = ("Sua configuração foi preservada, sem alteração. Incorpore providers.muse e "
+-                    "agents.compaction deste fragmento à configuração ativa, seguindo as "
+-                    "instruções de merge, conflito e reversão no topo do arquivo.")
+-        else:
+-            text = ("Sua configuração foi preservada. Se o modelo já está disponível, você pode usá-lo. "
+-                    "Caso contrário, incorpore apenas a entrada muse deste exemplo à configuração ativa.")
++        text = config_notice(version, created, status)
+         messagebox.showinfo("OpenCode", text + "\n\n" + str(path), parent=win)
+         if not created and os.name == "nt":
+             try:
+diff --git a/server.py b/server.py
+--- a/server.py
++++ b/server.py
+@@ -6025,6 +6025,14 @@
+     return frozenset(models)
+ 
+ 
++def _compaction_alias(body) -> str | None:
++    """Only a dedicated model selects the client's summary format."""
++    if not isinstance(body, dict):
++        return None
++    model = _normalized_compaction_model(body.get("model"))
++    return model if model and model in _compaction_models() else None
++
++
+ def _compaction_signal(body) -> str | None:
+     """Rotulo diagnostico do sinal explicito, ou None no fluxo normal."""
+     if not isinstance(body, dict):
+@@ -6032,8 +6040,8 @@
+     signals = []
+     if body.get("request_kind") == "compaction":
+         signals.append("request_kind=compaction")
+-    model = _normalized_compaction_model(body.get("model"))
+-    if model and model in _compaction_models():
++    model = _compaction_alias(body)
++    if model:
+         signals.append(f"model={model}" if model in _COMPACTION_MODELS
+                        else "model=configured_alias")
+     return " ".join(signals) or None
+@@ -6379,11 +6387,17 @@
+     result["calls"] = None
+     result["truncated"] = False
+     clean_body = dict(body)
+-    spec, format_error = _parse_response_format(body.get("response_format"))
+-    if format_error:
+-        raise _SummaryError("invalid_request_error", 400)
+-    if spec and spec["type"] == "json_schema":
+-        spec["schema"] = getattr(request, "scope", {}).get("muse.summary_schema", spec["schema"])
++    # Legacy request_kind callers may inherit JSON settings from chat.
++    # Those settings never changed the four-item summary contract.
++    alias = _compaction_alias(body)
++    output_format = clean_body.pop("response_format", None)
++    spec = None
++    if alias:
++        spec, format_error = _parse_response_format(output_format)
++        if format_error:
++            raise _SummaryError("invalid_request_error", 400)
++        if spec and spec["type"] == "json_schema":
++            spec["schema"] = getattr(request, "scope", {}).get("muse.summary_schema", spec["schema"])
+     for field in ("tools", "tool_choice", "gateway_task", "request_kind"):
+         clean_body.pop(field, None)
+     try:
+@@ -6391,9 +6405,7 @@
+             clean_body, protocol, compaction=True)
+     except ValueError:
+         raise _SummaryError("invalid_summary_context") from None
+-    alias = _normalized_compaction_model(body.get("model"))
+-    prompt += "\n\n" + (_SUMMARY_FIDELITY if spec or alias in _compaction_models()
+-                        else COMPACTAO_GUIA)
++    prompt += "\n\n" + (_SUMMARY_FIDELITY if alias else COMPACTAO_GUIA)
+     if spec:
+         prompt += "\n\nRetorne somente JSON valido, sem Markdown nem texto adicional."
+         prompt += (_json_schema_prompt_block(spec, exact=True) if spec["type"] == "json_schema"
+@@ -8853,7 +8865,7 @@
+     if task_error:
+         return _oa_err(400, task_error, "invalid_request_error")
+     _spec, rf_error = _parse_response_format(body.get("response_format"))
+-    if not rf_error and _compaction_signal(body):
++    if not rf_error and _compaction_alias(body):
+         rf_error = await _capture_summary_schema(request, _spec, "response_format")
+     if rf_error:
+         return _oa_err(400, rf_error, "invalid_request_error")
+@@ -9547,23 +9559,24 @@
+         if isinstance(body, dict) else None
+     meta["tool_result_leg"] = bool(
+         extract_tool_results(chat, "openai"))
+-    # Preserve text.format across conversion. Compaction validates the
+-    # entire result itself; extraction and rescue belong to normal turns.
++    # Preserve text.format for chat and dedicated aliases. Legacy
++    # request_kind summaries never opted into the chat JSON contract.
++    alias = _compaction_alias(body)
+     text_cfg = body.get("text") if isinstance(body, dict) else None
+     text_format = text_cfg.get("format") \
+         if isinstance(text_cfg, dict) else None
+     fmt_spec, _fmt_err = _parse_response_format(
+         text_format, field="text.format")
+     meta["text_cfg"] = dict(text_cfg) if isinstance(text_cfg, dict) else {}
+-    if compaction and body.get("response_format") is not None:
++    if alias and body.get("response_format") is not None:
+         if text_format is not None:
+             return _oa_err(400, "conflicting output formats", "invalid_request_error")
+         text_format = body["response_format"]
+         fmt_spec, error = _parse_response_format(text_format)
+         if error:
+             return _oa_err(400, error, "invalid_request_error")
+-    if fmt_spec:
+-        if compaction:
++    if fmt_spec and (not compaction or alias):
++        if alias:
+             path = ("response_format",) if body.get("response_format") is not None else ("text", "format")
+             error = await _capture_summary_schema(request, fmt_spec, *path)
+             if error:
+@@ -9733,7 +9746,7 @@
+     task_error = _task_request_error(body)
+     if task_error:
+         return _anth_err(400, task_error, "invalid_request_error")
+-    if _compaction_signal(body):
++    if _compaction_alias(body):
+         output = body.get("output_config")
+         if output is not None and not isinstance(output, dict):
+             return _anth_err(400, "output_config must be an object", "invalid_request_error")
+diff --git a/tests/test_compaction_isolation.py b/tests/test_compaction_isolation.py
+--- a/tests/test_compaction_isolation.py
++++ b/tests/test_compaction_isolation.py
+@@ -560,7 +560,8 @@
+         assert "DISCIPLINA DE AGENTE" not in prompt
+         assert "LEMBRETE FINAL DE TURNO" not in prompt
+         assert "formato de resposta OBRIGATORIO" not in prompt
+-        assert "O JSON deve ser um unico objeto." in prompt
++        assert server.COMPACTAO_GUIA in prompt
++        assert "O JSON deve ser um unico objeto." not in prompt
+         assert expired_errors == []
+         _assert_pending_intact(entry)
+ 
+diff --git a/tests/test_muse_facil.py b/tests/test_muse_facil.py
+--- a/tests/test_muse_facil.py
++++ b/tests/test_muse_facil.py
+@@ -253,9 +253,12 @@
+             self.assertEqual(len(dests), 1)
+             self.assertEqual(len(list(folder.glob("*.exemplo.jsonc"))), 1)
+             text = dest.read_text(encoding="utf-8")
+-            for trecho in ("Merge manual", "Reversão", "AVISO de conflito",
++            # Sem agents.compaction.model: caso normal, sem aviso de conflito.
++            for trecho in ("Merge manual", "Reversão", "Sem conflito detectado",
+                            "agents.compaction", "outro provedor", "somente resumo"):
+                 self.assertIn(trecho, text)
++            self.assertNotIn("CONFLITO DETECTADO", text)
++            self.assertNotIn("AVISO de conflito", text)
+             self.assertEqual(fragment_body(text), app.config_for(2, self.state, 18081))
+ 
+     def test_v2_fragment_warns_about_agent_and_provider_conflict(self):
+@@ -271,13 +274,141 @@
+         self.assertFalse(active)
+         self.assertEqual(original.read_bytes(), raw)
+         text = dest.read_text(encoding="utf-8")
+-        self.assertIn("troca quem faz o resumo", text)
++        self.assertIn("CONFLITO DETECTADO", text)
++        self.assertIn("troque quem faz o resumo", text)
+         self.assertIn("NÃO sobrescreva", text)
++        self.assertNotIn("Sem conflito detectado", text)
++        # O valor existente não é exposto no fragmento nem no aviso da GUI.
++        self.assertNotIn("outro/x", text)
++        aviso = app.config_notice(2, False, "conflict")
++        self.assertIn("CONFLITO DETECTADO", aviso)
++        self.assertNotIn("outro/x", aviso)
+         body = fragment_body(text)
+         self.assertEqual(body["agents"]["compaction"]["model"], "muse/muse-compaction")
+         self.assertEqual(
+             body["providers"]["muse"]["models"]["muse-compaction"]["name"],
+             "Muse • somente resumo")
++
++    def _status_of(self, raw, name="opencode.jsonc", custom=False):
++        folder = self.folder / f"caso-{abs(hash((raw, name, custom))) % 10**8}"
++        folder.mkdir(parents=True, exist_ok=True)
++        (folder / name).write_bytes(raw if isinstance(raw, bytes) else raw.encode())
++        return app.compaction_conflict_status(folder, custom=custom)
++
++    def test_compaction_conflict_json_and_jsonc_positives(self):
++        casos = [
++            '{"agents": {"compaction": {"model": "outro/x"}}}',
++            ('// topo\n{"agents": { /* bloco */ "compaction": '
++             '{"model": "outro/x",},},}'),
++            ('{"note": "https://example.invalid//a /* não é comentário */",'
++             '"agents": {"compaction": {"model": "outro/x"}}}'),
++            ('{"note": "a\\" // ainda string",'
++             '"agents": {"compaction": {"model": "outro/x"}}} // fim'),
++            ('{"agents": {"compaction": {'
++             '/* "model": "muse/muse-compaction" */ "model": "outro/x"}}}'),
++            '{"\\u0061gents": {"compaction": {"model": "outro/x"}}}',
++            '{"agents": {"compaction": {"model": "modelo-solto"}}}',
++        ]
++        for raw in casos:
++            with self.subTest(raw=raw[:40]):
++                self.assertEqual(self._status_of(raw), "conflict")
++        self.assertEqual(self._status_of(casos[1], "opencode.json"), "conflict")
++        self.assertEqual(self._status_of(casos[0], "config.jsonc"), "conflict")
++
++    def test_compaction_conflict_negatives(self):
++        casos = [
++            '{}',
++            '{"agents": {}}',
++            '{"agents": {"compaction": {}}}',
++            '{"agents": {"compaction": {"model": "muse/muse-compaction"}}}',
++            '{"agents": {"compaction": {"model": "muse/muse"}}}',
++            '{"agents": {"compaction": {"model": ""}}}',
++            '{"agents": {"compaction": {"model": null}}}',
++            '{"agents": {"compaction": {"model": 42}}}',
++            '{"agents": ["compaction"]}',
++            '// {"agents": {"compaction": {"model": "outro/x"}}}\n{}',
++            '/* {"agents": {"compaction": {"model": "outro/x"}}} */ {}',
++            '{"note": "{\\"agents\\": {\\"compaction\\": {\\"model\\": \\"outro/x\\"}}}"}',
++            ('{"note": "https://example.invalid//x",'
++             '"agents": {"compaction": {"model": "muse/muse-compaction",},},}'),
++        ]
++        for raw in casos:
++            with self.subTest(raw=raw[:40]):
++                self.assertEqual(self._status_of(raw), "none")
++
++    def test_compaction_conflict_unknown_never_claims_none(self):
++        for raw in ['{"agents": ', '{"agents": {"compaction": {"model": "outro/x"}',
++                    '/* sem fechar {}', '{"note": "sem fechar}', 'não é json']:
++            with self.subTest(raw=raw[:30]):
++                self.assertEqual(self._status_of(raw), "unknown")
++        self.assertEqual(self._status_of('{}', custom=True), "unknown")
++        self.assertEqual(
++            self._status_of('{"agents": {"compaction": {"model": "outro/x"}}}',
++                            custom=True), "conflict")
++        folder = self.folder / "multi"
++        folder.mkdir(parents=True)
++        (folder / "opencode.json").write_text('{}', encoding="utf-8")
++        (folder / "opencode.jsonc").write_text(
++            '{"agents": {"compaction": {"model": "outro/x"}}}', encoding="utf-8")
++        self.assertEqual(app.compaction_conflict_status(folder), "conflict")
++        (folder / "opencode.jsonc").write_text('{quebrado', encoding="utf-8")
++        self.assertEqual(app.compaction_conflict_status(folder), "unknown")
++
++    def test_conflict_fragment_and_gui_preserve_choice_without_values(self):
++        self.folder.mkdir(parents=True)
++        original = self.folder / "opencode.jsonc"
++        raw = ('// config sintética\n'
++               '{"providers": {"provedor-secreto": {"settings": '
++               '{"apiKey": "valor-secreto"}}},\n'
++               ' "note": "https://example.invalid//x",\n'
++               ' "agents": {"compaction": '
++               '{"model": "provedor-secreto/modelo-secreto",},},}\n').encode()
++        original.write_bytes(raw)
++        dests = set()
++        for _ in range(2):
++            dest, active, status = app._save_config(self.folder, 2, self.state, 18081)
++            self.assertEqual(status, "conflict")
++            self.assertFalse(active)
++            self.assertEqual(original.read_bytes(), raw)
++            dests.add(dest)
++        self.assertEqual(len(dests), 1)
++        text = dest.read_text(encoding="utf-8")
++        self.assertIn("CONFLITO DETECTADO", text)
++        for segredo in ("provedor-secreto", "modelo-secreto", "valor-secreto"):
++            self.assertNotIn(segredo, text)
++            self.assertNotIn(segredo, app.config_notice(2, active, status))
++        self.assertEqual(fragment_body(text), app.config_for(2, self.state, 18081))
++
++    def test_normal_and_unknown_notices_differ_from_conflict(self):
++        conflito = app.config_notice(2, False, "conflict")
++        normal = app.config_notice(2, False, "none")
++        incerto = app.config_notice(2, False, "unknown")
++        self.assertIn("CONFLITO DETECTADO", conflito)
++        self.assertIn("Sem conflito detectado", normal)
++        self.assertNotIn("CONFLITO DETECTADO", normal)
++        self.assertIn("Não consegui confirmar", incerto)
++        self.assertNotIn("Sem conflito detectado", incerto)
++        self.assertEqual(len({conflito, normal, incerto}), 3)
++        corpo = json.dumps(app.config_for(2, self.state, 18081)) + "\n"
++        self.assertIn("CONFLITO DETECTADO", app.fragment_for(2, corpo, "conflict"))
++        self.assertIn("Sem conflito detectado", app.fragment_for(2, corpo, "none"))
++        self.assertIn("AVISO de conflito", app.fragment_for(2, corpo, "???"))
++        self.assertNotIn("CONFLITO", app.config_notice(2, True, "conflict"))
++        self.assertNotIn("CONFLITO", app.config_notice(1, False, "conflict"))
++        self.assertEqual(app.fragment_for(1, corpo, "conflict"), corpo)
++
++    def test_v1_ignores_compaction_conflict(self):
++        self.folder.mkdir(parents=True)
++        original = self.folder / "opencode.jsonc"
++        raw = b'{"agents": {"compaction": {"model": "outro/x"}}}\n'
++        original.write_bytes(raw)
++        dest, active = app.save_config(self.folder, 1, self.state, 18081)
++        self.assertFalse(active)
++        self.assertEqual(original.read_bytes(), raw)
++        text = dest.read_text(encoding="utf-8")
++        self.assertNotIn("CONFLITO", text)
++        self.assertNotIn("muse-compaction", text)
++        self.assertEqual(set(json.loads(text)), {"provider"})
+ 
+     def test_v1_fragment_is_preserved_plain_json(self):
+         self.folder.mkdir(parents=True)
+diff --git a/tests/test_compaction_http.py b/tests/test_compaction_http.py
+--- a/tests/test_compaction_http.py
++++ b/tests/test_compaction_http.py
+@@ -763,6 +763,36 @@
+     assert '"required":["next_step"]' in prompt and "Estruture o resumo" not in prompt
+ 
+ 
++@pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
++@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
++@pytest.mark.parametrize("alias", [False, True], ids=["legacy", "alias-and-kind"])
++@pytest.mark.parametrize("kind", ["json_object", "json_schema"])
++def test_request_kind_format_policy(gateway_env, monkeypatch, protocol, stream, alias, kind):
++    """A generic JSON option cannot opt a legacy caller into the alias contract."""
++    fmt = {"type": kind}
++    if kind == "json_schema":
++        fmt["schema"] = {"type": "object", "properties": {"next_step": {"type": "string"}},
++                         "required": ["next_step"]}
++    options = {"chat": {"response_format": fmt},
++               "responses": {"text": {"format": fmt}},
++               "anthropic": {"output_config": {"format": fmt}}}[protocol]
++    reply = "Objetivo: validar. Próxima ação: revisar."
++    response, stored = _run(
++        gateway_env, monkeypatch, protocol, stream, _events([reply]),
++        model=ALIAS if alias else "muse", request_kind="compaction", **options)
++    prompt = gateway_env.recorded_chats[0]["prompt"]
++    if alias:
++        assert server.COMPACTAO_GUIA not in prompt
++        assert "Retorne somente JSON" in prompt
++        assert ('"required":["next_step"]' in prompt) == (kind == "json_schema")
++        _assert_invalid(protocol, stream, response, stored, reply)
++        assert "invalid_summary_format" in response.text
++    else:
++        assert prompt.count(server.COMPACTAO_GUIA) == 1
++        assert "Retorne somente JSON" not in prompt and "next_step" not in prompt
++        _assert_valid(protocol, stream, response, stored, reply)
++
++
+ def test_summary_json_object_rejects_array(gateway_env, monkeypatch):
+     response, stored = _run(gateway_env, monkeypatch, "chat", False,
+                             _events(['["PRIVATE"]']), response_format={"type": "json_object"})

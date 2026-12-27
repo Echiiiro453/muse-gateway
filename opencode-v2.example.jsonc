@@ -1,0 +1,57 @@
+// Muse Gateway — fragmento OpenCode V2. Este arquivo NÃO é carregado
+// automaticamente e a sua configuração ativa não foi alterada.
+//
+// Merge manual (JSON ou JSONC):
+// 1. Faça backup da configuração ativa antes de editar.
+// 2. Incorpore providers.muse em providers, sem apagar outros provedores,
+//    modelos ou chaves e sem duplicar chaves já existentes.
+// 3. Incorpore agents.compaction em agents, preservando os demais agentes.
+//    É essa linha que faz o resumo usar muse/muse-compaction; o uso normal
+//    continua em muse/muse (muse-compaction é somente resumo).
+// 4. Confira vírgulas/chaves e selecione muse/muse no OpenCode.
+// A chave fica só como referência {env:...} ou {file:...}; não cole o
+// segredo na configuração. Sem MUSE_API_KEY no ambiente, o assistente
+// gera o fragmento com a referência {file:...} da chave local.
+//
+// AVISO de conflito: se agents.compaction usa outro provedor, NÃO sobrescreva.
+// Alterar o modelo troca quem faz o resumo e pode enviar conversas
+// de outras sessões ao provedor escolhido. Se providers.muse já existe,
+// confira o endereço e adicione apenas o alias ao Gateway correto.
+//
+// Reversão: restaure o backup; ou remova agents.compaction (ou volte o
+// modelo anterior) e remova providers.muse.models["muse-compaction"]
+// (remova providers.muse inteiro só se ele entrou apenas por este
+// fragmento).
+{
+  "providers": {
+    "muse": {
+      "name": "Muse Gateway",
+      "models": {
+        "muse": {
+          "name": "Muse",
+          "limit": {
+            "context": 200000,
+            "output": 32768
+          }
+        },
+        "muse-compaction": {
+          "name": "Muse • somente resumo",
+          "limit": {
+            "context": 200000,
+            "output": 32768
+          }
+        }
+      },
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:18081/v1",
+        "apiKey": "{env:MUSE_API_KEY}"
+      }
+    }
+  },
+  "agents": {
+    "compaction": {
+      "model": "muse/muse-compaction"
+    }
+  }
+}

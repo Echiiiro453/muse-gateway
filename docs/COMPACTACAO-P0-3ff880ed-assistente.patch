@@ -1,0 +1,726 @@
+diff --git a/docs/muse-facil.md b/docs/muse-facil.md
+index 8256fd06e8a3dcbd3ce7b34f318bdb0e7572bbe4..4ceaee9458b1821962dece96dddca7d89748bec5 100644
+--- a/docs/muse-facil.md
++++ b/docs/muse-facil.md
+@@ -26,12 +26,14 @@ Para abrir novamente, use o mesmo `Muse.cmd` e clique em **Iniciar**. Para encer
+ | Sessão | Respeita `MUSE_COOKIES` e `cookies-muse.txt`. Fora desses caminhos, lembra a seleção por instalação em `%LOCALAPPDATA%\muse-gateway\inicializador-*.json`. Salva apenas o caminho. O servidor pode renovar o próprio arquivo durante a sessão. |
+ | Estado | Código-fonte mantém a raiz do projeto como padrão. Portátil usa `%LOCALAPPDATA%\muse-gateway\state` e `portatil.json` na pasta acima. `MUSE_STATE_DIR` tem prioridade. |
+ | Chave | A chave nova é gerada pelo gateway. O assistente usa `gateway-api-key.txt` ou `MUSE_API_KEY` e não exibe seu valor. O arquivo de configuração aponta para a fonte da chave. |
+-| OpenCode | Ação opcional. Usa `~/.config/opencode` ou `XDG_CONFIG_HOME/opencode`. Cria `opencode.json` somente se não detectar configuração anterior. Se já existir JSON, JSONC ou caminho customizado, escreve `muse-v*-*.exemplo.json` à parte. |
++| OpenCode | Ação opcional. Usa `~/.config/opencode` ou `XDG_CONFIG_HOME/opencode`. Cria `opencode.json` somente se não detectar configuração anterior. Caso contrário, grava um exemplo separado: `.exemplo.json` na V1 e `.exemplo.jsonc` na V2. |
+ 
+ O arquivo de sessão e a chave dão acesso à sua conta e à API. Não os anexe a issues, commits ou pacotes. Confira também o [guia de segurança do repositório](https://github.com/Echiiiro453/muse-gateway/blob/main/SECURITY.md). A janela não coleta dados do navegador nem pede que a chave seja colada em um terminal.
+ 
+ ## Se já houver OpenCode configurado
+ 
++Na V2, confira também `agents.compaction.model`. Veja a [migração do alias de resumo e como desfazer](COMPACTION.md#opencode-v2). Se outro provedor já faz a compactação, mantenha a seleção existente.
++
+ No exemplo gerado, copie o bloco `"muse": { ... }` para dentro de `provider` na V1 ou `providers` na V2. Preserve os demais provedores e adicione a vírgula entre entradas quando necessário. Se já existir um `muse`, compare os campos antes de editar. A janela não troca seu modelo padrão.
+ 
+ Se a chave vier de `MUSE_API_KEY`, o processo do OpenCode precisa receber a mesma variável. Se vier de arquivo, mantenha o caminho da chave estável. Se mover a pasta do código-fonte, refaça o ambiente virtual e ajuste a referência no OpenCode. Consulte as configurações oficiais da [V1](https://opencode.ai/v1/docs/config/) e [V2](https://opencode.ai/docs/config/).
+diff --git a/scripts/muse_facil.py b/scripts/muse_facil.py
+index 000c7e11684b77ee516aaf97f2b95edce5cb342b..435d4a4a8bdc8554931fc46fbaa8b5ccd58350a5 100644
+--- a/scripts/muse_facil.py
++++ b/scripts/muse_facil.py
+@@ -230,7 +230,8 @@ def config_for(version, state, port):
+             raise SetupError("O caminho da chave contém caracteres incompatíveis com o OpenCode.")
+         ref = "{file:" + key_path + "}"
+     settings = {"baseURL": f"http://{HOST}:{port}/v1", "apiKey": ref}
+-    model = {"name": "Muse", "limit": {"context": 200000, "output": 32768}}
++    limit = {"context": 200000, "output": 32768}
++    model = {"name": "Muse", "limit": dict(limit)}
+     provider = {"name": "Muse Gateway", "models": {"muse": model}}
+     if version == 1:
+         provider.update(npm="@ai-sdk/openai-compatible", options=settings)
+@@ -238,37 +239,248 @@ def config_for(version, state, port):
+         return {"provider": {"muse": provider}}
+     if version == 2:
+         provider.update(package="@opencode/ai/providers/openai-compatible", settings=settings)
+-        return {"providers": {"muse": provider}}
++        # Alias só para o resumo/compactação, com os mesmos limites do muse.
++        # O uso normal continua em muse/muse; quem resume é o agente abaixo.
++        provider["models"]["muse-compaction"] = {
++            "name": "Muse • somente resumo", "limit": dict(limit)}
++        return {"providers": {"muse": provider},
++                "agents": {"compaction": {"model": "muse/muse-compaction"}}}
+     raise SetupError("Selecione a versão 1 ou 2 do OpenCode.")
+ 
+ 
++_CONFIG_NAMES = ("opencode.json", "opencode.jsonc", "config.json", "config.jsonc")
++_CONFIG_MAX_BYTES = 2 * 1024 * 1024
++
++
++def _custom_config_env():
++    return any(os.getenv(k) for k in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
++                                      "OPENCODE_CONFIG_CONTENT"))
++
++
++def _parse_jsonc(text):
++    """Remove comentários e vírgulas finais somente fora de strings."""
++    out = []
++    i = 0
++    comma = None
++    in_string = False
++    escaped = False
++    while i < len(text):
++        ch = text[i]
++        nxt = text[i + 1] if i + 1 < len(text) else ""
++        if in_string:
++            out.append(ch)
++            if escaped:
++                escaped = False
++            elif ch == "\\":
++                escaped = True
++            elif ch == '"':
++                in_string = False
++            i += 1
++            continue
++        if ch == '"':
++            comma = None
++            in_string = True
++            out.append(ch)
++            i += 1
++            continue
++        if ch == "/" and nxt == "/":
++            while i < len(text) and text[i] not in "\r\n":
++                i += 1
++            out.append(" ")
++            continue
++        if ch == "/" and nxt == "*":
++            end = text.find("*/", i + 2)
++            if end < 0:
++                raise ValueError("comentário JSONC não terminado")
++            out.append(" ")
++            i = end + 2
++            continue
++        if ch not in " \t\r\n":
++            if ch in "}]" and comma is not None:
++                out[comma] = " "
++            comma = len(out) if ch == "," else None
++        out.append(ch)
++        i += 1
++    return json.loads("".join(out))
++
++
++def _compaction_conflict(data):
++    if not isinstance(data, dict):
++        return False
++    agents = data.get("agents")
++    if not isinstance(agents, dict):
++        return False
++    compaction = agents.get("compaction")
++    if not isinstance(compaction, dict):
++        return False
++    model = compaction.get("model")
++    # Qualquer escolha existente fora de muse/ é preservada; o valor em si
++    # nunca sai daqui (só o booleano), para não expor dado da configuração.
++    return (isinstance(model, str) and bool(model.strip())
++            and not model.strip().startswith("muse/"))
++
++
++def compaction_conflict_status(folder, custom=False):
++    """'conflict', 'none' ou 'unknown', sem expor valores da configuração.
++
++    Lê (sem alterar) os arquivos conhecidos na pasta, em JSON ou JSONC.
++    Arquivo ilegível/inválido, grande demais ou configuração customizada
++    fora da pasta impedem confirmar a ausência de conflito: 'unknown',
++    nunca um 'none' chutado. Um conflito achado em qualquer arquivo vence.
++    """
++    unknown = bool(custom)
++    for name in _CONFIG_NAMES:
++        path = folder / name
++        try:
++            if not path.exists():
++                continue
++            if not path.is_file() or path.stat().st_size > _CONFIG_MAX_BYTES:
++                unknown = True
++                continue
++            data = _parse_jsonc(path.read_bytes().decode("utf-8-sig"))
++            if not isinstance(data, dict):
++                unknown = True
++                continue
++        except (OSError, ValueError, RecursionError):
++            unknown = True
++            continue
++        if _compaction_conflict(data):
++            return "conflict"
++    return "unknown" if unknown else "none"
++
++
++_V2_FRAGMENT_HEADER = """\
++// Muse Gateway — fragmento OpenCode V2. Este arquivo NÃO é carregado
++// automaticamente e a sua configuração ativa não foi alterada.
++//
++// Merge manual (JSON ou JSONC):
++// 1. Faça backup da configuração ativa antes de editar.
++// 2. Incorpore providers.muse em providers, sem apagar outros provedores,
++//    modelos ou chaves e sem duplicar chaves já existentes.
++// 3. Só inclua agents.compaction se não houver outra escolha ativa.
++//    É essa linha que faz o resumo usar muse/muse-compaction; o uso normal
++//    continua em muse/muse (muse-compaction é somente resumo).
++// 4. Confira vírgulas/chaves e selecione muse/muse no OpenCode.
++// A chave fica só como referência {env:...} ou {file:...}; não cole o
++// segredo na configuração.
++//
++"""
++
++_V2_CONFLICT_NOTICE = """\
++// CONFLITO DETECTADO: agents.compaction.model já usa outro provedor
++// (ou um modelo fora do provedor muse). NÃO sobrescreva essa escolha.
++// Preserve o modelo atual; só troque quem faz o resumo se você decidir
++// isso, sabendo que alterar o modelo pode enviar conversas de outras
++// sessões ao provedor escolhido. Se providers.muse já existe, confira
++// o endereço e adicione apenas o alias ao Gateway correto.
++//
++"""
++
++_V2_NO_CONFLICT_NOTICE = """\
++// Sem conflito detectado: nos arquivos examinados, agents.compaction.model
++// não aponta para outro provedor. Ainda assim, confira antes do merge e
++// não duplique chaves; se providers.muse já existe, confira o endereço e
++// adicione apenas o alias ao Gateway correto.
++//
++"""
++
++_V2_UNKNOWN_NOTICE = """\
++// AVISO de conflito: não consegui confirmar se agents.compaction.model
++// já usa outro provedor. Confira manualmente antes do merge: se usa,
++// NÃO sobrescreva. Alterar o modelo troca quem faz o resumo e pode enviar
++// conversas de outras sessões ao provedor escolhido. Se providers.muse
++// já existe, confira o endereço e adicione apenas o alias ao Gateway correto.
++//
++"""
++
++_V2_FRAGMENT_FOOTER = """\
++// Reversão: restaure o backup; ou remova agents.compaction (ou volte o
++// modelo anterior) e remova providers.muse.models["muse-compaction"]
++// (remova providers.muse inteiro só se ele entrou apenas por este
++// fragmento).
++"""
++
++
++def fragment_for(version, content, status="unknown"):
++    """Texto do exemplo separado; só o V2 leva instruções de merge.
++
++    O aviso é condicional ao status de compaction_conflict_status:
++    conflito específico, ausência detectada ou não confirmado. Sem
++    status conhecido, o padrão é o aviso cauteloso, nunca o otimista.
++    """
++    if version == 2:
++        notice = {"conflict": _V2_CONFLICT_NOTICE,
++                  "none": _V2_NO_CONFLICT_NOTICE}.get(status, _V2_UNKNOWN_NOTICE)
++        return _V2_FRAGMENT_HEADER + notice + _V2_FRAGMENT_FOOTER + content
++    return content
++
++
++def config_notice(version, created, status="unknown"):
++    """Texto da GUI após salvar; distingue conflito do caso normal."""
++    if created:
++        text = "Configuração criada. Selecione muse/muse no OpenCode."
++        if version == 2:
++            text += " O resumo usa muse/muse-compaction (somente resumo)."
++        return text
++    if version == 2:
++        if status == "conflict":
++            return ("CONFLITO DETECTADO: sua configuração foi preservada, sem alteração, "
++                    "e agents.compaction.model já usa outro provedor (ou um modelo fora "
++                    "do provedor muse). Não sobrescreva essa escolha ao incorporar o "
++                    "fragmento; só troque o modelo de resumo se você decidir isso. O "
++                    "aviso específico está no topo do arquivo.")
++        if status == "none":
++            return ("Sua configuração foi preservada, sem alteração. Sem conflito "
++                    "detectado em agents.compaction.model. Incorpore providers.muse e "
++                    "agents.compaction deste fragmento à configuração ativa, seguindo "
++                    "as instruções de merge e reversão no topo do arquivo.")
++        return ("Sua configuração foi preservada, sem alteração. Não consegui "
++                "confirmar se agents.compaction.model já usa outro provedor: confira "
++                "manualmente antes do merge e não sobrescreva outra escolha. As "
++                "instruções de merge, conflito e reversão estão no topo do arquivo.")
++    return ("Sua configuração foi preservada. Se o modelo já está disponível, você pode usá-lo. "
++            "Caso contrário, incorpore apenas a entrada muse deste exemplo à configuração ativa.")
++
++
+ def save_config(folder, version, state, port):
++    path, created, _ = _save_config(folder, version, state, port)
++    return path, created
++
++
++def _save_config(folder, version, state, port):
++    """Use a mesma verificação para o fragmento e a mensagem da janela."""
+     data = config_for(version, state, port)
+     content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+     folder.mkdir(parents=True, exist_ok=True)
+     target = folder / "opencode.json"
+-    custom = any(os.getenv(k) for k in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
+-                                      "OPENCODE_CONFIG_CONTENT"))
+-    existing = any((folder / name).exists() for name in
+-                   ("opencode.json", "opencode.jsonc", "config.json", "config.jsonc"))
++    custom = _custom_config_env()
++    existing = any((folder / name).exists() for name in _CONFIG_NAMES)
+     if not existing and not custom:
+         try:
+             with target.open("x", encoding="utf-8") as fh:
+                 fh.write(content)
+-            return target, True
++            return target, True, "none"
+         except FileExistsError:
+             pass
+-    # A snippet is intentionally NOT auto-loaded. JSONC comments, other models,
+-    # settings, existing credentials and custom files remain untouched.
+-    tag = hashlib.sha256(content.encode()).hexdigest()[:10]
+-    snippet = folder / f"muse-v{version}-{tag}.exemplo.json"
++    # A snippet is intentionally NOT auto-loaded. Existing JSON/JSONC stays
++    # byte for byte untouched: comments, other providers/agents/models,
++    # settings, existing credentials and custom files are never rewritten.
++    # The V2 fragment is .jsonc so its merge/reversal/conflict instructions
++    # can ride as comments above the JSON body; V1 keeps its plain .json.
++    # Só o V2 detecta: o V1 segue intacto, sem ler a configuração.
++    status = (compaction_conflict_status(folder, custom=custom)
++              if version == 2 else "unknown")
++    fragment = fragment_for(version, content, status)
++    tag = hashlib.sha256(fragment.encode()).hexdigest()[:10]
++    suffix = "exemplo.jsonc" if version == 2 else "exemplo.json"
++    snippet = folder / f"muse-v{version}-{tag}.{suffix}"
+     try:
+-        with snippet.open("x", encoding="utf-8") as fh:
+-            fh.write(content)
++        with snippet.open("x", encoding="utf-8", newline="\n") as fh:
++            fh.write(fragment)
+     except FileExistsError:
+-        if snippet.read_bytes() != content.encode() and snippet.read_text(encoding="utf-8") != content:
++        if snippet.read_text(encoding="utf-8") != fragment:
+             raise SetupError("Já há um exemplo diferente com este nome. Renomeie-o para continuar.")
+-    return snippet, False
++    return snippet, False, status
+ 
+ 
+ def ready_message(port):
+@@ -347,6 +559,8 @@ class Running:
+                    PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+         cmd = [str(exe)]
+         if not FROZEN:
++            if env.get("MUSE_EXTERNAL_INSTANCE"):
++                cmd.append("-B")
+             cmd += ["-I", "-X", "utf8", str(Path(__file__).resolve())]
+         cmd += ["--muse-worker", "--host", HOST, "--port", str(port)]
+         self.child = subprocess.Popen(cmd, cwd=root, env=env, creationflags=FLAGS,
+@@ -532,7 +746,7 @@ def open_window():
+                         text="Verificar novamente" if on else "Iniciar")
+         stop.configure(state="normal" if on and not busy else "disabled")
+         config.configure(state="normal" if on and not busy else "disabled")
+-        browse_btn.configure(state="disabled" if on or busy else "normal")
++        browse_btn.configure(state="disabled" if on or busy or os.getenv("MUSE_EXTERNAL_INSTANCE") else "normal")
+ 
+     def configure_client():
+         dialog = tk.Toplevel(win)
+@@ -559,15 +773,11 @@ def open_window():
+     def write_config(version):
+         folder = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode"
+         try:
+-            path, created = save_config(folder, version, state, port)
++            path, created, status = _save_config(folder, version, state, port)
+         except (OSError, ValueError, SetupError):
+             messagebox.showerror("OpenCode", "Não consegui salvar a configuração. Confira a pasta e as permissões.", parent=win)
+             return
+-        if created:
+-            text = "Configuração criada. Reabra o OpenCode e selecione muse/muse."
+-        else:
+-            text = ("Sua configuração foi preservada. Se o modelo já está disponível, você pode usá-lo. "
+-                    "Caso contrário, incorpore apenas a entrada muse deste exemplo à configuração ativa.")
++        text = config_notice(version, created, status)
+         messagebox.showinfo("OpenCode", text + "\n\n" + str(path), parent=win)
+         if not created and os.name == "nt":
+             try:
+diff --git a/tests/test_muse_facil.py b/tests/test_muse_facil.py
+index c438b5e2ddaaeeb11f37a0f83bfeae05f57a2f9f..94d7fad38e9ee8ec4844047047caf8c45b67edaa 100644
+--- a/tests/test_muse_facil.py
++++ b/tests/test_muse_facil.py
+@@ -4,6 +4,7 @@ import json
+ import os
+ from pathlib import Path
+ import socket
++import subprocess
+ import sys
+ import tempfile
+ import threading
+@@ -24,6 +25,12 @@ def free_port():
+         return sock.getsockname()[1]
+ 
+ 
++def fragment_body(text):
++    # Corpo JSON de um fragmento .jsonc: descarta só as linhas de comentário.
++    return json.loads("\n".join(
++        line for line in text.splitlines() if not line.lstrip().startswith("//")))
++
++
+ class SetupTests(unittest.TestCase):
+     def setUp(self):
+         tmp = tempfile.TemporaryDirectory(prefix="Muse teste á & ")
+@@ -196,34 +203,262 @@ class SetupTests(unittest.TestCase):
+             folder = self.folder / str(version)
+             dest, new = app.save_config(folder, version, self.state, 18082)
+             self.assertTrue(new)
+-            provider = json.loads(dest.read_text(encoding="utf-8"))[group]["muse"]
++            self.assertEqual(dest.name, "opencode.json")
++            data = json.loads(dest.read_text(encoding="utf-8"))
++            provider = data[group]["muse"]
+             ref = provider[field]["apiKey"]
+             self.assertEqual(ref, "{file:" + (self.state / "gateway-api-key.txt").as_posix() + "}")
+             self.assertEqual(provider[field]["baseURL"], "http://127.0.0.1:18082/v1")
+             self.assertIn("muse", provider["models"])
++            if version == 1:
++                # V1 preservado: sem alias de resumo e sem bloco de agentes.
++                self.assertEqual(set(data), {"provider"})
++                self.assertEqual(set(provider["models"]), {"muse"})
++                self.assertEqual(provider["npm"], "@ai-sdk/openai-compatible")
++                self.assertIs(provider["models"]["muse"]["tool_call"], True)
++            else:
++                self.assertEqual(provider["package"],
++                                 "@opencode/ai/providers/openai-compatible")
++                self.assertEqual(set(provider["models"]), {"muse", "muse-compaction"})
++                resumo = provider["models"]["muse-compaction"]
++                self.assertEqual(resumo["name"], "Muse • somente resumo")
++                self.assertEqual(resumo["limit"], provider["models"]["muse"]["limit"])
++                self.assertEqual(resumo["limit"], {"context": 200000, "output": 32768})
++                self.assertEqual(data["agents"],
++                                 {"compaction": {"model": "muse/muse-compaction"}})
++
++    def test_v2_compaction_limits_are_independent_copies(self):
++        data = app.config_for(2, self.state, 18081)
++        models = data["providers"]["muse"]["models"]
++        models["muse"]["limit"]["context"] = 1
++        self.assertEqual(models["muse-compaction"]["limit"]["context"], 200000)
++        with self.assertRaises(app.SetupError):
++            app.config_for(3, self.state, 18081)
+ 
+     def test_never_overwrite(self):
+-        for name in ("opencode.jsonc", "opencode.json", "config.json"):
++        for name in ("opencode.jsonc", "opencode.json", "config.json", "config.jsonc"):
+             folder = self.folder / name
+             folder.mkdir(parents=True)
+             original = folder / name
+-            raw = b'// do not reformat\n{"custom": 1,}\n'
++            raw = (b'// do not reformat\r\n{"custom": 1,}\r\n'
++                   if name.endswith(".jsonc") else
++                   b'{ "providers": {"other": {"models": {}}}, "custom": 1 }\r\n')
+             original.write_bytes(raw)
++            dests = set()
+             for _ in range(2):
+                 dest, active = app.save_config(folder, 2, self.state, 18081)
+                 self.assertFalse(active)
+                 self.assertNotEqual(original, dest)
++                # Existente preservado byte a byte, nas duas chamadas.
+                 self.assertEqual(original.read_bytes(), raw)
+-            self.assertEqual(len(list(folder.glob("*.exemplo.json"))), 1)
++                dests.add(dest)
++            self.assertEqual(len(dests), 1)
++            self.assertEqual(len(list(folder.glob("*.exemplo.jsonc"))), 1)
++            text = dest.read_text(encoding="utf-8")
++            # Sem agents.compaction.model: caso normal, sem aviso de conflito.
++            for trecho in ("Merge manual", "Reversão", "Sem conflito detectado",
++                           "agents.compaction", "outro provedor", "somente resumo"):
++                self.assertIn(trecho, text)
++            self.assertNotIn("CONFLITO DETECTADO", text)
++            self.assertNotIn("AVISO de conflito", text)
++            self.assertEqual(fragment_body(text), app.config_for(2, self.state, 18081))
++
++    def test_v2_fragment_warns_about_agent_and_provider_conflict(self):
++        # Config sintética já com outro provedor e outro agente de resumo:
++        # nada é sobrescrito; o fragmento separado avisa do conflito.
++        self.folder.mkdir(parents=True)
++        original = self.folder / "opencode.jsonc"
++        raw = ('// minha config\n'
++               '{"providers": {"outro": {"models": {"x": {}}}},\n'
++               ' "agents": {"compaction": {"model": "outro/x"}},}\n').encode()
++        original.write_bytes(raw)
++        dest, active = app.save_config(self.folder, 2, self.state, 18081)
++        self.assertFalse(active)
++        self.assertEqual(original.read_bytes(), raw)
++        text = dest.read_text(encoding="utf-8")
++        self.assertIn("CONFLITO DETECTADO", text)
++        self.assertIn("troque quem faz o resumo", text)
++        self.assertIn("NÃO sobrescreva", text)
++        self.assertNotIn("Sem conflito detectado", text)
++        # O valor existente não é exposto no fragmento nem no aviso da GUI.
++        self.assertNotIn("outro/x", text)
++        aviso = app.config_notice(2, False, "conflict")
++        self.assertIn("CONFLITO DETECTADO", aviso)
++        self.assertNotIn("outro/x", aviso)
++        body = fragment_body(text)
++        self.assertEqual(body["agents"]["compaction"]["model"], "muse/muse-compaction")
++        self.assertEqual(
++            body["providers"]["muse"]["models"]["muse-compaction"]["name"],
++            "Muse • somente resumo")
++
++    def _status_of(self, raw, name="opencode.jsonc", custom=False):
++        folder = self.folder / f"caso-{abs(hash((raw, name, custom))) % 10**8}"
++        folder.mkdir(parents=True, exist_ok=True)
++        (folder / name).write_bytes(raw if isinstance(raw, bytes) else raw.encode())
++        return app.compaction_conflict_status(folder, custom=custom)
++
++    def test_compaction_conflict_json_and_jsonc_positives(self):
++        casos = [
++            '{"agents": {"compaction": {"model": "outro/x"}}}',
++            ('// topo\n{"agents": { /* bloco */ "compaction": '
++             '{"model": "outro/x",},},}'),
++            ('{"note": "https://example.invalid//a /* não é comentário */",'
++             '"agents": {"compaction": {"model": "outro/x"}}}'),
++            ('{"note": "a\\" // ainda string",'
++             '"agents": {"compaction": {"model": "outro/x"}}} // fim'),
++            ('{"agents": {"compaction": {'
++             '/* "model": "muse/muse-compaction" */ "model": "outro/x"}}}'),
++            '{"\\u0061gents": {"compaction": {"model": "outro/x"}}}',
++            '{"agents": {"compaction": {"model": "modelo-solto"}}}',
++        ]
++        for raw in casos:
++            with self.subTest(raw=raw[:40]):
++                self.assertEqual(self._status_of(raw), "conflict")
++        self.assertEqual(self._status_of(casos[1], "opencode.json"), "conflict")
++        self.assertEqual(self._status_of(casos[0], "config.jsonc"), "conflict")
++
++    def test_compaction_conflict_negatives(self):
++        casos = [
++            '{}',
++            '{"agents": {}}',
++            '{"agents": {"compaction": {}}}',
++            '{"agents": {"compaction": {"model": "muse/muse-compaction"}}}',
++            '{"agents": {"compaction": {"model": "muse/muse"}}}',
++            '{"agents": {"compaction": {"model": ""}}}',
++            '{"agents": {"compaction": {"model": null}}}',
++            '{"agents": {"compaction": {"model": 42}}}',
++            '{"agents": ["compaction"]}',
++            '// {"agents": {"compaction": {"model": "outro/x"}}}\n{}',
++            '/* {"agents": {"compaction": {"model": "outro/x"}}} */ {}',
++            '{"note": "{\\"agents\\": {\\"compaction\\": {\\"model\\": \\"outro/x\\"}}}"}',
++            ('{"note": "https://example.invalid//x",'
++             '"agents": {"compaction": {"model": "muse/muse-compaction",},},}'),
++        ]
++        for raw in casos:
++            with self.subTest(raw=raw[:40]):
++                self.assertEqual(self._status_of(raw), "none")
++
++    def test_compaction_conflict_unknown_never_claims_none(self):
++        for raw in ['{"agents": ', '{"agents": {"compaction": {"model": "outro/x"}',
++                    '/* sem fechar {}', '{"note": "sem fechar}', 'não é json']:
++            with self.subTest(raw=raw[:30]):
++                self.assertEqual(self._status_of(raw), "unknown")
++        self.assertEqual(self._status_of('{}', custom=True), "unknown")
++        self.assertEqual(
++            self._status_of('{"agents": {"compaction": {"model": "outro/x"}}}',
++                            custom=True), "conflict")
++        folder = self.folder / "multi"
++        folder.mkdir(parents=True)
++        (folder / "opencode.json").write_text('{}', encoding="utf-8")
++        (folder / "opencode.jsonc").write_text(
++            '{"agents": {"compaction": {"model": "outro/x"}}}', encoding="utf-8")
++        self.assertEqual(app.compaction_conflict_status(folder), "conflict")
++        (folder / "opencode.jsonc").write_text('{quebrado', encoding="utf-8")
++        self.assertEqual(app.compaction_conflict_status(folder), "unknown")
++
++    def test_conflict_fragment_and_gui_preserve_choice_without_values(self):
++        self.folder.mkdir(parents=True)
++        original = self.folder / "opencode.jsonc"
++        raw = ('// config sintética\n'
++               '{"providers": {"provedor-secreto": {"settings": '
++               '{"apiKey": "valor-secreto"}}},\n'
++               ' "note": "https://example.invalid//x",\n'
++               ' "agents": {"compaction": '
++               '{"model": "provedor-secreto/modelo-secreto",},},}\n').encode()
++        original.write_bytes(raw)
++        dests = set()
++        for _ in range(2):
++            dest, active, status = app._save_config(self.folder, 2, self.state, 18081)
++            self.assertEqual(status, "conflict")
++            self.assertFalse(active)
++            self.assertEqual(original.read_bytes(), raw)
++            dests.add(dest)
++        self.assertEqual(len(dests), 1)
++        text = dest.read_text(encoding="utf-8")
++        self.assertIn("CONFLITO DETECTADO", text)
++        for segredo in ("provedor-secreto", "modelo-secreto", "valor-secreto"):
++            self.assertNotIn(segredo, text)
++            self.assertNotIn(segredo, app.config_notice(2, active, status))
++        self.assertEqual(fragment_body(text), app.config_for(2, self.state, 18081))
++
++    def test_normal_and_unknown_notices_differ_from_conflict(self):
++        conflito = app.config_notice(2, False, "conflict")
++        normal = app.config_notice(2, False, "none")
++        incerto = app.config_notice(2, False, "unknown")
++        self.assertIn("CONFLITO DETECTADO", conflito)
++        self.assertIn("Sem conflito detectado", normal)
++        self.assertNotIn("CONFLITO DETECTADO", normal)
++        self.assertIn("Não consegui confirmar", incerto)
++        self.assertNotIn("Sem conflito detectado", incerto)
++        self.assertEqual(len({conflito, normal, incerto}), 3)
++        corpo = json.dumps(app.config_for(2, self.state, 18081)) + "\n"
++        self.assertIn("CONFLITO DETECTADO", app.fragment_for(2, corpo, "conflict"))
++        self.assertIn("Sem conflito detectado", app.fragment_for(2, corpo, "none"))
++        self.assertIn("AVISO de conflito", app.fragment_for(2, corpo, "???"))
++        self.assertNotIn("CONFLITO", app.config_notice(2, True, "conflict"))
++        self.assertNotIn("CONFLITO", app.config_notice(1, False, "conflict"))
++        self.assertEqual(app.fragment_for(1, corpo, "conflict"), corpo)
++
++    def test_v1_ignores_compaction_conflict(self):
++        self.folder.mkdir(parents=True)
++        original = self.folder / "opencode.jsonc"
++        raw = b'{"agents": {"compaction": {"model": "outro/x"}}}\n'
++        original.write_bytes(raw)
++        dest, active = app.save_config(self.folder, 1, self.state, 18081)
++        self.assertFalse(active)
++        self.assertEqual(original.read_bytes(), raw)
++        text = dest.read_text(encoding="utf-8")
++        self.assertNotIn("CONFLITO", text)
++        self.assertNotIn("muse-compaction", text)
++        self.assertEqual(set(json.loads(text)), {"provider"})
++
++    def test_v1_fragment_is_preserved_plain_json(self):
++        self.folder.mkdir(parents=True)
++        original = self.folder / "opencode.jsonc"
++        raw = b'// keep me\n{"custom": true,}\n'
++        original.write_bytes(raw)
++        dest, active = app.save_config(self.folder, 1, self.state, 18081)
++        self.assertFalse(active)
++        self.assertEqual(original.read_bytes(), raw)
++        self.assertTrue(dest.name.endswith(".exemplo.json"))
++        data = json.loads(dest.read_text(encoding="utf-8"))
++        self.assertEqual(set(data), {"provider"})
++        self.assertEqual(set(data["provider"]["muse"]["models"]), {"muse"})
++        self.assertNotIn("muse-compaction", dest.read_text(encoding="utf-8"))
+ 
+     def test_env_secret_never_in_config(self):
+         os.environ["MUSE_API_KEY"] = "do-not-write-this"
+         os.environ["OPENCODE_CONFIG"] = "custom.json"
+         dest, active = app.save_config(self.folder, 2, self.state, 18081)
+         self.assertFalse(active)
++        self.assertTrue(dest.name.endswith(".exemplo.jsonc"))
+         text = dest.read_text(encoding="utf-8")
+         self.assertNotIn("do-not-write-this", text)
+         self.assertIn("{env:MUSE_API_KEY}", text)
++        body = fragment_body(text)
++        self.assertEqual(body["providers"]["muse"]["settings"]["apiKey"],
++                         "{env:MUSE_API_KEY}")
++        self.assertEqual(body["agents"]["compaction"]["model"],
++                         "muse/muse-compaction")
++
++    def test_v2_example_file_is_synthetic_and_complete(self):
++        exemplo = ENTRY.parents[1] / "opencode-v2.example.jsonc"
++        text = exemplo.read_text(encoding="utf-8")
++        for trecho in ("Merge manual", "Reversão", "AVISO de conflito",
++                       "outro provedor"):
++            self.assertIn(trecho, text)
++        body = fragment_body(text)
++        models = body["providers"]["muse"]["models"]
++        self.assertEqual(models["muse-compaction"]["name"], "Muse • somente resumo")
++        self.assertEqual(models["muse-compaction"]["limit"], models["muse"]["limit"])
++        self.assertEqual(body["agents"],
++                         {"compaction": {"model": "muse/muse-compaction"}})
++        self.assertEqual(body["providers"]["muse"]["settings"]["apiKey"],
++                         "{env:MUSE_API_KEY}")
++        # Exemplo do repo e fragmento gerado (com a mesma referência de
++        # chave) têm o mesmo corpo; só o cabeçalho pode diferir.
++        os.environ["MUSE_API_KEY"] = "synthetic-only"
++        self.assertEqual(body, app.config_for(2, self.state, 18081))
+ 
+     def test_preferences_store_path_only(self):
+         app.remember(self.root, self.file)
+@@ -265,6 +500,37 @@ class SetupTests(unittest.TestCase):
+                 thread.join(2)
+         self.assertEqual(seen, [("/healthz", "Bearer ephemeral-dummy")] * 8)
+ 
++    def test_workers_preserve_metrics_state_without_stdout(self):
++        for frozen in (False, True):
++            with self.subTest(frozen=frozen), patch.object(app, "FROZEN", frozen), \
++                    patch.object(app.subprocess, "Popen") as popen, \
++                    patch.object(app.threading, "Thread"):
++                app.Running(self.root, Path(sys.executable), self.state, self.file, 18091)
++                cmd = popen.call_args.args[0]
++                opts = popen.call_args.kwargs
++                self.assertIn("--muse-worker", cmd)
++                self.assertEqual("-I" in cmd, not frozen)
++                self.assertEqual(opts["env"]["MUSE_STATE_DIR"], str(self.state))
++                self.assertEqual(opts["stdout"], subprocess.DEVNULL)
++
++    @unittest.skipUnless(os.name == "nt", "Windows Task Scheduler launcher")
++    def test_scheduled_launcher_preserves_state(self):
++        scripts = self.root / "scripts"
++        scripts.mkdir()
++        launcher = scripts / "start_gateway.cmd"
++        launcher.write_bytes((ENTRY.parent / launcher.name).read_bytes())
++        self.state.mkdir()
++        (self.root / "server.py").write_text(
++            'import os, pathlib, sys\n'
++            'assert sys.argv[1:] == ["--port", "18091"]\n'
++            '(pathlib.Path(os.environ["MUSE_STATE_DIR"]) / "probe").touch()\n',
++            encoding="utf-8")
++        env = dict(os.environ, MUSE_GW_PYTHON=sys.executable, PORT="18091",
++                   MUSE_STATE_DIR=str(self.state), LOCALAPPDATA=str(self.root))
++        subprocess.run(["cmd.exe", "/d", "/c", "scripts\\start_gateway.cmd"],
++                       env=env, cwd=self.root, check=True, timeout=10)
++        self.assertTrue((self.state / "probe").exists())
++
+     def test_worker_lifecycle(self):
+         # Real local HTTP server, with a substitute backend that has no upstream.
+         (self.root / "server.py").write_text(FAKE, encoding="utf-8")
+diff --git a/opencode-v2.example.jsonc b/opencode-v2.example.jsonc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fd26ca6eac311e09006a7a9547eb56317922dd0
+--- /dev/null
++++ b/opencode-v2.example.jsonc
+@@ -0,0 +1,57 @@
++// Muse Gateway — fragmento OpenCode V2. Este arquivo NÃO é carregado
++// automaticamente e a sua configuração ativa não foi alterada.
++//
++// Merge manual (JSON ou JSONC):
++// 1. Faça backup da configuração ativa antes de editar.
++// 2. Incorpore providers.muse em providers, sem apagar outros provedores,
++//    modelos ou chaves e sem duplicar chaves já existentes.
++// 3. Incorpore agents.compaction em agents, preservando os demais agentes.
++//    É essa linha que faz o resumo usar muse/muse-compaction; o uso normal
++//    continua em muse/muse (muse-compaction é somente resumo).
++// 4. Confira vírgulas/chaves e selecione muse/muse no OpenCode.
++// A chave fica só como referência {env:...} ou {file:...}; não cole o
++// segredo na configuração. Sem MUSE_API_KEY no ambiente, o assistente
++// gera o fragmento com a referência {file:...} da chave local.
++//
++// AVISO de conflito: se agents.compaction usa outro provedor, NÃO sobrescreva.
++// Alterar o modelo troca quem faz o resumo e pode enviar conversas
++// de outras sessões ao provedor escolhido. Se providers.muse já existe,
++// confira o endereço e adicione apenas o alias ao Gateway correto.
++//
++// Reversão: restaure o backup; ou remova agents.compaction (ou volte o
++// modelo anterior) e remova providers.muse.models["muse-compaction"]
++// (remova providers.muse inteiro só se ele entrou apenas por este
++// fragmento).
++{
++  "providers": {
++    "muse": {
++      "name": "Muse Gateway",
++      "models": {
++        "muse": {
++          "name": "Muse",
++          "limit": {
++            "context": 200000,
++            "output": 32768
++          }
++        },
++        "muse-compaction": {
++          "name": "Muse • somente resumo",
++          "limit": {
++            "context": 200000,
++            "output": 32768
++          }
++        }
++      },
++      "package": "@opencode/ai/providers/openai-compatible",
++      "settings": {
++        "baseURL": "http://127.0.0.1:18081/v1",
++        "apiKey": "{env:MUSE_API_KEY}"
++      }
++    }
++  },
++  "agents": {
++    "compaction": {
++      "model": "muse/muse-compaction"
++    }
++  }
++}

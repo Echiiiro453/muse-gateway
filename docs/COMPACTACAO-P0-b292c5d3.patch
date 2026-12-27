@@ -1,0 +1,176 @@
+diff --git a/docs/COMPACTION.md b/docs/COMPACTION.md
+--- a/docs/COMPACTION.md
++++ b/docs/COMPACTION.md
+@@ -215,6 +215,11 @@
+   524288 caracteres por resumo, mantendo os pings. Exige `delta.message_done`
+   com `completed`; descarta saídas vazias, cortadas, acima do teto ou iguais
+   à mensagem de falha conhecida. O parcial fica apenas no resultado interno.
++  Antes de publicar, o Gateway verifica se o texto completo pode ser codificado
++  em UTF-8 sem substituições (`invalid_summary_encoding`). Em resumos JSON,
++  chaves e valores com substitutos isolados após decodificar escapes são
++  rejeitados como `invalid_summary_format`. Em Responses sem streaming, a
++  serialização do resumo precede seu armazenamento para `previous_response_id`.
+   Falhas de validação retornam 502 ou erro SSE após abertura (em Responses,
+   `response.failed`, sem salvar para reúso). O custo estimado continua contado.
+   O Gateway não inventa nem valida títulos de um contrato desconhecido.
+diff --git a/server.py b/server.py
+--- a/server.py
++++ b/server.py
+@@ -6298,6 +6298,19 @@
+     try:
+         value = json.loads(text, object_pairs_hook=unique_object, parse_float=Decimal,
+                            parse_constant=_review_rejeita_constante)
++        # JSON escapes can decode into lone surrogates even in an ASCII
++        # document. Validate decoded strings without rewriting the wire text.
++        if "\\u" in text:
++            pending = [value]
++            while pending:
++                item = pending.pop()
++                if isinstance(item, str):
++                    item.encode("utf-8")
++                elif isinstance(item, dict):
++                    pending.extend(item.keys())
++                    pending.extend(item.values())
++                elif isinstance(item, list):
++                    pending.extend(item)
+         if spec["type"] == "json_object":
+             return isinstance(value, dict)
+         return not _schema_min_errors(value, spec["schema"])
+@@ -6317,6 +6330,12 @@
+         return "missing_terminal"
+     if status != "completed":
+         return "invalid_terminal"
++    # The SSE transport encodes after yield. Reject an undeliverable
++    # aggregate here, before any protocol publishes text or records success.
++    try:
++        text.encode("utf-8")
++    except UnicodeEncodeError:
++        return "invalid_summary_encoding"
+     if not text.strip():
+         return "empty_summary"
+     if _failure_text(text):
+@@ -9630,9 +9649,6 @@
+         _responses_warn(violation)
+         await _discard_responses_invokes(calls, violation)
+         return _oa_err(400, violation, "invalid_request_error")
+-    responses_bridge.remember_response(
+-        meta["response_id"],
+-        responses_bridge.messages_for_store(chat["messages"], text, calls))
+     response = responses_bridge.norm_output_to_response(
+         text, calls, meta, estimator=estimate_tokens)
+     _finalize_responses_usage(response, result)
+@@ -9640,7 +9656,12 @@
+     _mark_responses_truncated(response, result)
+     _apply_responses_text_format(response, meta, result)
+     response.update(_gateway_turn_fields(result))
+-    return response
++    # Render a summary before making its previous_response_id reusable.
++    rendered = JSONResponse(response) if compaction else response
++    responses_bridge.remember_response(
++        meta["response_id"],
++        responses_bridge.messages_for_store(chat["messages"], text, calls))
++    return rendered
+ 
+ 
+ async def _resp_stream(request: Request, chat: dict, meta: dict):
+diff --git a/tests/test_compaction_http.py b/tests/test_compaction_http.py
+--- a/tests/test_compaction_http.py
++++ b/tests/test_compaction_http.py
+@@ -294,6 +294,97 @@
+                             _events([MSG]))
+     assert response.status_code == 200
+     _assert_invalid(protocol, True, response, stored, MSG)
++
++
++@pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
++@pytest.mark.parametrize("mode", ["http", "sse", "sse-after-ping"])
++@pytest.mark.parametrize("legacy", [False, True], ids=["alias", "legacy"])
++@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"], ids=["high", "low"])
++def test_summary_invalid_utf8(gateway_env, monkeypatch, protocol, mode, legacy, surrogate):
++    hist = server.state["metrics_history"] = []
++    journal = []
++    monkeypatch.setattr(server, "_journal_append", journal.append)
++    if mode == "sse-after-ping":
++        original = server.chat_events
++
++        async def ping(*args, **kwargs):
++            yield "ping", None
++            async for item in original(*args, **kwargs):
++                yield item
++
++        monkeypatch.setattr(server, "chat_events", ping)
++
++    stream = mode != "http"
++    options = {"model": "muse", "request_kind": "compaction"} if legacy else {}
++    response, stored = _run(gateway_env, monkeypatch, protocol, stream,
++                            _events(["PRIVATE_PREFIX", surrogate, "PRIVATE_SUFFIX"]), **options)
++    _assert_invalid(protocol, stream, response, stored, "PRIVATE")
++    committed = mode == "sse-after-ping" or (stream and protocol == "responses")
++    assert response.status_code == (200 if committed else 502)
++    assert "[DONE]" not in response.text
++    if committed:
++        payload = _sse_frames(response.text)[-1][1]
++        if protocol == "responses":
++            payload = payload["response"]
++            assert payload["output"] == [] and not payload.get("output_text")
++    else:
++        payload = response.json()
++        assert not {"choices", "output", "output_text", "content"} & payload.keys()
++    error = payload["error"]
++    reason = "invalid_summary_encoding"
++    if protocol == "anthropic":
++        assert error["message"] == f"Falha de compactacao: {reason}"
++    else:
++        assert error["code"] == reason
++    for record in (hist[-1], journal[-1]):
++        assert record["terminal"] == "completed"
++        assert record["reason"] == reason and record["outcome"] == "failure"
++        assert record["ok"] is False and "PRIVATE" not in str(record)
++
++
++@pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
++@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
++@pytest.mark.parametrize("reply,valid", [
++    pytest.param(r'{"PRIVATE":["\ud800"]}', False, id="escaped-value"),
++    pytest.param(r'{"PRIVATE":{"\udfff":1}}', False, id="escaped-key"),
++    pytest.param(r'{"ok":"\ud83d\ude80"}', True, id="escaped-pair"),
++    pytest.param(r'{"ok":"\\ud800"}', True, id="literal-backslash"),
++])
++def test_summary_json_unicode_escapes(gateway_env, monkeypatch, protocol, stream, reply, valid):
++    response, stored = _run(gateway_env, monkeypatch, protocol, stream,
++                            _events([reply[:10], reply[10:]]),
++                            **_schema_options(protocol, {"type": "object"}))
++    if valid:
++        _assert_valid(protocol, stream, response, stored, reply)
++    else:
++        _assert_invalid(protocol, stream, response, stored, "PRIVATE")
++        assert "invalid_summary_format" in response.text
++
++
++def test_summary_responses_serialized_before_store(gateway_env, monkeypatch):
++    order = []
++    render = server.JSONResponse.render
++
++    def observe_render(self, content):
++        data = render(self, content)
++        if content.get("object") == "response":
++            order.append(("render", json.loads(data)["output_text"]))
++        return data
++
++    monkeypatch.setattr(server.JSONResponse, "render", observe_render)
++    monkeypatch.setattr(server.responses_bridge, "remember_response",
++                        lambda _, messages: order.append(("store", messages[-1]["content"])))
++    reply = "Próxima ação 🚀"
++    gateway_env.chat_script.append(_events([reply]))
++
++    async def scenario():
++        path, body = _request("responses", False)
++        async with _http_client() as http:
++            return await http.post(path, json=body)
++
++    response = asyncio.run(scenario())
++    assert response.status_code == 200 and response.json()["output_text"] == reply
++    assert order == [("render", reply), ("store", reply)]
+ 
+ 
+ @pytest.mark.parametrize("status", [401, 429, 503])

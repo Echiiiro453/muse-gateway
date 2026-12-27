@@ -26,11 +26,13 @@ Para abrir novamente, use o mesmo `Muse.cmd` e clique em **Iniciar**. Para encer
 | Sessão | Respeita `MUSE_COOKIES` e `cookies-muse.txt`. Fora desses caminhos, lembra a seleção por instalação em `%LOCALAPPDATA%\muse-gateway\inicializador-*.json`. Salva apenas o caminho. O servidor pode renovar o próprio arquivo durante a sessão. |
 | Estado | Código-fonte mantém a raiz do projeto como padrão. Portátil usa `%LOCALAPPDATA%\muse-gateway\state` e `portatil.json` na pasta acima. `MUSE_STATE_DIR` tem prioridade. |
 | Chave | A chave nova é gerada pelo gateway. O assistente usa `gateway-api-key.txt` ou `MUSE_API_KEY` e não exibe seu valor. O arquivo de configuração aponta para a fonte da chave. |
-| OpenCode | Ação opcional. Usa `~/.config/opencode` ou `XDG_CONFIG_HOME/opencode`. Cria `opencode.json` somente se não detectar configuração anterior. Se já existir JSON, JSONC ou caminho customizado, escreve `muse-v*-*.exemplo.json` à parte. |
+| OpenCode | Ação opcional. Usa `~/.config/opencode` ou `XDG_CONFIG_HOME/opencode`. Cria `opencode.json` somente se não detectar configuração anterior. Caso contrário, grava um exemplo separado: `.exemplo.json` na V1 e `.exemplo.jsonc` na V2. |
 
 O arquivo de sessão e a chave dão acesso à sua conta e à API. Não os anexe a issues, commits ou pacotes. Confira também o [guia de segurança do repositório](https://github.com/Echiiiro453/muse-gateway/blob/main/SECURITY.md). A janela não coleta dados do navegador nem pede que a chave seja colada em um terminal.
 
 ## Se já houver OpenCode configurado
+
+Na V2, confira também `agents.compaction.model`. Veja a [migração do alias de resumo e como desfazer](COMPACTION.md#opencode-v2). Se outro provedor já faz a compactação, mantenha a seleção existente.
 
 No exemplo gerado, copie o bloco `"muse": { ... }` para dentro de `provider` na V1 ou `providers` na V2. Preserve os demais provedores e adicione a vírgula entre entradas quando necessário. Se já existir um `muse`, compare os campos antes de editar. A janela não troca seu modelo padrão.
 

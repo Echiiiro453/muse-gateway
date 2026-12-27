@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import anyio
 import base64
 import hashlib
 import hmac
 import json
 import logging
 import math
+from decimal import Decimal, InvalidOperation
 import os
 import re
 import secrets
@@ -33,9 +35,10 @@ import statistics
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from collections import OrderedDict, deque
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -508,6 +511,8 @@ class GatewayGuard:
         # correlaciona log do cliente com log do gateway sem expor nada
         # (nao substitui o x-request-id interno do client para o Muse).
         rid = uuid.uuid4().hex[:16]
+        # Per-request ASGI metadata, never the caller's x-request-id header.
+        scope["muse.request_id"] = rid
         anthropic = path_scope.startswith("/v1/messages")
 
         async def send_com_rid(msg):
@@ -1163,6 +1168,13 @@ SESSIONS_FILE = _state_file("sessions.json")
 
 def _load_sessions() -> dict:
     """conv_key -> {sid, created_at, last_used} (persistido no disco)."""
+    if os.getenv("MUSE_EXTERNAL_INSTANCE"):
+        # O perfil migra um histórico existente: não recriar um vazio se o
+        # arquivo desaparecer entre a pré-verificação e o boot do worker.
+        data = json.loads(SESSIONS_FILE.read_bytes())
+        if not isinstance(data, dict):
+            raise ValueError("Mapa de sessões externo inválido")
+        return data
     if SESSIONS_FILE.exists():
         try:
             data = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
@@ -3329,7 +3341,7 @@ _JSON_STRIP_KEYS = frozenset({"description", "title", "examples", "default"})
 _JSON_NAME_RE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 
 
-def _scan_json_schema(schema) -> str | None:
+def _scan_json_schema(schema, *, compaction=False) -> str | None:
     """Erro ASCII se o schema estoura tetos/keywords/shape, senao None.
 
     Scan iterativo e schema-aware: so desce em posicoes de schema
@@ -3353,9 +3365,14 @@ def _scan_json_schema(schema) -> str | None:
                     f"({_JSON_SCHEMA_MAX_DEPTH})")
         if not isinstance(node, dict):
             return "json_schema.schema must contain only schema objects"
-        for key in node:
+        for key, value in node.items():
             if not isinstance(key, str):
                 return "json_schema.schema keys must be strings"
+            # Chat historically treats null constraints as omitted. Summaries
+            # reject them before generation; const may contain any JSON value.
+            if (compaction and value is None and key in _JSON_SUPPORTED_KEYWORDS
+                    and key != "const"):
+                return f"json_schema.schema {key} must not be null"
             if key not in _JSON_SUPPORTED_KEYWORDS and \
                     key not in _JSON_ANNOTATION_KEYWORDS and \
                     not key.startswith("x-"):
@@ -3418,7 +3435,7 @@ def _scan_json_schema(schema) -> str | None:
     return None
 
 
-def _parse_response_format(raw, field: str = "response_format"):
+def _parse_response_format(raw, field: str = "response_format", *, compaction=False):
     """Normaliza response_format/text.format -> (spec|None, erro|None).
 
     spec None = sem restricao (ausente ou type=text). Erro e ASCII e
@@ -3452,7 +3469,7 @@ def _parse_response_format(raw, field: str = "response_format"):
     strict = inner.get("strict")
     if strict is not None and not isinstance(strict, bool):
         return None, f"{field}: json_schema.strict must be a boolean"
-    scan_error = _scan_json_schema(schema)
+    scan_error = _scan_json_schema(schema, compaction=compaction)
     if scan_error:
         return None, f"{field}: {scan_error}"
     return {"type": "json_schema", "name": name or "",
@@ -3506,13 +3523,29 @@ def _strip_json_schema(schema, depth: int = 0):
     return out
 
 
-def _json_schema_prompt_block(spec: dict) -> str:
+def _summary_schema_json(value):
+    """Compact JSON with exact decimal literals, including nested const/enum."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("non-finite schema number")
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" +
+                              _summary_schema_json(v) for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(_summary_schema_json, value)) + "]"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _json_schema_prompt_block(spec: dict, *, exact=False) -> str:
     """Schema (stripado) delimitado como DADOS, nao instrucoes."""
     try:
-        compact = json.dumps(_strip_json_schema(spec.get("schema") or {}),
-                             ensure_ascii=False, default=str,
-                             separators=(",", ":"))
+        schema = _strip_json_schema(spec.get("schema") or {})
+        compact = (_summary_schema_json(schema) if exact else
+                   json.dumps(schema, ensure_ascii=False, default=str, separators=(",", ":")))
     except (RecursionError, ValueError, TypeError):
+        if exact:
+            raise
         compact = "{}"
     compact = compact.replace("</json_schema_dados>",
                               "<\\/json_schema_dados>")
@@ -3641,8 +3674,9 @@ _JSON_TYPES = {
     "string": lambda v: isinstance(v, str),
     "boolean": lambda v: isinstance(v, bool),
     "null": lambda v: v is None,
-    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
-    "number": lambda v: isinstance(v, (int, float))
+    "integer": lambda v: (isinstance(v, int) and not isinstance(v, bool))
+    or (isinstance(v, Decimal) and v == v.to_integral_value()),
+    "number": lambda v: isinstance(v, (int, float, Decimal))
     and not isinstance(v, bool),
 }
 
@@ -3651,7 +3685,11 @@ def _json_equal(a, b) -> bool:
     """Igualdade JSON sem confusao bool/int (True != 1, False != 0)."""
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+    if isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)):
+        if isinstance(a, Decimal) or isinstance(b, Decimal):
+            # In-process callers may supply a float rather than raw JSON.
+            return (Decimal(str(a)) if isinstance(a, float) else a) == (
+                Decimal(str(b)) if isinstance(b, float) else b)
         return a == b
     if type(a) is not type(b):
         return False
@@ -4238,7 +4276,7 @@ async def build_prompt(body: dict, protocol: str,
     # registro de capabilities) e REMOVE-lo empobreceria a leitura das
     # evidencias do executor pelo juiz. Revisao usa o mesmo mapa.
     prompt = bridge.flatten(norm, bridge.build_tool_map(norm),
-                            stats=ctx_stats)
+                            stats=ctx_stats, summary=compaction)
     if items or dropped:
         # reconciliacao pos-resolve: placeholder do parse e neutro;
         # so aqui o prompt afirma o que foi entregue / o que nao foi
@@ -4768,9 +4806,11 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                       items: list | None = None,
                       media_seen: set | None = None,
                       media_log: list | None = None,
-                      turn_id: str | None = None,
-                      task_tracking: bool = True,
-                      ping_until_output: bool = False):
+                       turn_id: str | None = None,
+                       task_tracking: bool = True,
+                       single_generation: bool = False,
+                       render_media: bool = True,
+                       ping_until_output: bool = False):
     """Itera client.chat()/continue_turn() com ping enquanto a Muse 'pensa'.
 
     listen_only=True: continuação pós-invoke — envia os invoke-results (com
@@ -4781,6 +4821,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     cada anexo emitido neste turno (presentation + resources); o
     endpoint Images usa essa prova por tentativa em vez de parsear
     texto Markdown.
+    render_media=False: preserva os eventos brutos para a compactação,
+    sem Markdown de anexos nem separadores entre fragmentos do provedor.
     items: anexos multimodais (imagens) — só no turno novo.
     Yields ("event", ev) | ("ping", None) | ("truncated", None).
 
@@ -4803,7 +4845,9 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
             prompt += "\n" + run.hint()
         print(f"[round] send prompt={len(prompt)} chars session={session_id[:8]}"
               + (f" + {len(items)} anexo(s)" if items else ""), flush=True)
-        agen = client.chat(session_id, prompt, items=items)
+        send = (getattr(client, "chat_once", client.chat)
+                if single_generation else client.chat)
+        agen = send(session_id, prompt, items=items)
     run = _TASK_RUN.get() if task_tracking else None
     if run is not None:
         agen = _task_model_events(agen, run)
@@ -4859,7 +4903,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
     # dedup de URLs de anexos; muse B3: o round passa UM set por request
     # fase 2: reescrita de URL (VM -> gateway) ligada no main() via
     # state["media_proxy"] (MUSE_MEDIA_PROXY=0 desliga; default ligado)
-    mrw = _make_media_rewriter(request) if state.get("media_proxy") else None
+    mrw = _make_media_rewriter(request) if render_media and state.get("media_proxy") else None
     try:
         while True:
             # G04: heartbeat bufferizado — conferido em TODA iteracao
@@ -4875,6 +4919,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
             if not nxt.done() and await request.is_disconnected():
                 disconnected = True
                 rec["phase"] = "client gone"
+                if single_generation:
+                    yield ("disconnected", None)
                 return
             # asyncio.wait NAO cancela a task no timeout (wait_for cancelaria
             # o __anext__ e mataria o generator no meio do subscribe/envio)
@@ -4910,8 +4956,14 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # dashboard) — derrubava o generator e o finally cancelava
                 # a geracao
                 ev = {**ev, "payload": {}}
-            if ev.get("type") == "event" and \
-                    ev.get("event") == "delta.presentation":
+            if single_generation:
+                # Reject failed summary deltas before dashboard accounting or
+                # buffering. A provider error is not a client disconnect.
+                failure = _summary_event_error(ev)
+                if failure:
+                    raise failure
+            if (render_media and ev.get("type") == "event"
+                    and ev.get("event") == "delta.presentation"):
                 # anexo de media gerada (imagem/video — probe RAW 16/12):
                 # vira synthetic text_append com markdown, de modo que TODOS
                 # os protocolos (openai/anthropic/responses) e loops que
@@ -4954,8 +5006,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # (ver comentario no topo do loop)
                 media_tail = True
                 last_client_out = time.monotonic()
-            if ev.get("type") == "event" and \
-                    ev.get("event") == "delta.text_append":
+            if (render_media and ev.get("type") == "event"
+                    and ev.get("event") == "delta.text_append"):
                 # turno de media: o preambulo (msg 1) e o texto final (msg 2)
                 # streamam em sequencia sem separador ("...azul.Pronto,
                 # gerei...") — injeta \n\n na troca de message_id
@@ -5014,8 +5066,9 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     # que parsear o evento cru; emitido apos o
                     # pass-through generico abaixo.
                     truncated_ev = True
-                if name in ("client.invoke", "delta.message_done",
-                            "delta.tool_start", "delta.tool_done"):
+                if not single_generation and name in (
+                        "client.invoke", "delta.message_done",
+                        "delta.tool_start", "delta.tool_done"):
                     extra = (f"text_len={rec['chars']}"
                              if name == "delta.message_done" else "")
                     print(f"[chat_ev] {name} session={session_id[:8]} "
@@ -5037,7 +5090,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # encerra sozinho (StopAsyncIteration -> completed acima).
                 # Fechar no 1o invoke descartava o 2o (review 15/12)
                 # ---- dashboard /live ----
-                if name == "delta.text_append":
+                if name == "delta.text_append" and (render_media or not ev["payload"].get("media")):
                     if (ev.get("payload") or {}).get("text"):
                         # ping_until_output (GOAL-REVIEW): turno
                         # bufferizado (review/json) nao entrega nada ao
@@ -5053,7 +5106,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     if not isinstance(txt, str):
                         txt = ""  # muse B2: texto nao-string no dashboard
                     rec["chars"] += len(txt)
-                    rec["text"] = (rec["text"] + txt)[-600:]
+                    if not single_generation:
+                        rec["text"] = (rec["text"] + txt)[-600:]
                 elif name == "client.invoke":
                     if not ping_until_output:
                         got_output = True
@@ -5066,7 +5120,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                     rec["other_events"][name] = \
                         rec["other_events"].get(name, 0) + 1
                 # ---- fim dashboard ----
-                if name == "delta.message_done":
+                if render_media and name == "delta.message_done":
                     # fase 2: fallback resources[] — o anexo que so veio
                     # no done final (presentation perdida) ainda e
                     # entregue; dedup pelo mesmo media_seen
@@ -5100,7 +5154,8 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                             rec["phase"] = "streaming"
                         rec["chunks"] += 1
                         rec["chars"] += len(md_res)
-                        rec["text"] = (rec["text"] + md_res)[-600:]
+                        if not single_generation:
+                            rec["text"] = (rec["text"] + md_res)[-600:]
                         print(f"[chat_ev] media via resources session="
                               f"{(session_id or '?')[:8]} "
                               f"{len(md_res)} chars markdown", flush=True)
@@ -5108,7 +5163,7 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
             yield ("event", ev)
             if truncated_ev:
                 yield ("truncated", None)
-            if completed:
+            if completed and not single_generation:
                 rec["finished"] = time.time()
                 return
             nxt = asyncio.ensure_future(agen.__anext__())
@@ -5975,6 +6030,14 @@ def _compaction_models() -> frozenset:
     return frozenset(models)
 
 
+def _compaction_alias(body) -> str | None:
+    """Only a dedicated model selects the client's summary format."""
+    if not isinstance(body, dict):
+        return None
+    model = _normalized_compaction_model(body.get("model"))
+    return model if model and model in _compaction_models() else None
+
+
 def _compaction_signal(body) -> str | None:
     """Rotulo diagnostico do sinal explicito, ou None no fluxo normal."""
     if not isinstance(body, dict):
@@ -5982,9 +6045,10 @@ def _compaction_signal(body) -> str | None:
     signals = []
     if body.get("request_kind") == "compaction":
         signals.append("request_kind=compaction")
-    model = _normalized_compaction_model(body.get("model"))
-    if model and model in _compaction_models():
-        signals.append(f"model={model}")
+    model = _compaction_alias(body)
+    if model:
+        signals.append(f"model={model}" if model in _COMPACTION_MODELS
+                       else "model=configured_alias")
     return " ".join(signals) or None
 
 
@@ -6019,7 +6083,312 @@ COMPACTAO_GUIA = (
 )
 
 
-async def _run_compaction_round(request: Request, body: dict,
+_SUMMARY_MAX_CHARS = 512 * 1024
+_PROVIDER_FAILURE = "Encontrei um problema ao responder. Tente novamente."
+
+
+def _failure_text(text: str) -> bool:
+    return isinstance(text, str) and (
+        unicodedata.normalize("NFC", text.strip()) == _PROVIDER_FAILURE)
+
+
+# HTTP status -> (type for Chat/Messages, fallback code if no cause is known).
+# Never copy provider messages, arbitrary codes or request details to the wire.
+_SUMMARY_ERRORS = {
+    400: ("invalid_request_error", "invalid_request_error"),
+    401: ("authentication_error", "authentication_error"),
+    402: ("billing_error", "insufficient_quota"),
+    403: ("permission_error", "permission_error"),
+    404: ("not_found_error", "not_found_error"),
+    408: ("timeout_error", "request_timeout"),
+    413: ("request_too_large", "request_too_large"),
+    429: ("rate_limit_error", "rate_limit_exceeded"),
+    500: ("api_error", "server_error"),
+    503: ("overloaded_error", "service_unavailable"),
+    504: ("timeout_error", "timeout"),
+    529: ("overloaded_error", "overloaded_error"),
+}
+_SUMMARY_STATUS = {code: status for status, (_, code) in _SUMMARY_ERRORS.items()}
+_SUMMARY_STATUS.update(auth=401, unauthorized=401, forbidden=403,
+                       quota=402, quota_exceeded=402, billing_error=402,
+                       rate_limit=429, rate_limit_error=429,
+                       pool_busy=429, unavailable=503, timeout_error=504,
+                       overloaded=529)
+
+
+def _summary_http_status(value):
+    """Explicit HTTP errors are independent of the provider category table."""
+    if isinstance(value, str):
+        value = value.strip()
+        if value.isascii() and value.isdigit() and len(value) == 3:
+            value = int(value)
+    if isinstance(value, int) and 400 <= value <= 599:
+        return value
+
+
+def _summary_status(value):
+    """Infer a status only from known categories or their numeric codes."""
+    status = _summary_http_status(value)
+    if status in _SUMMARY_ERRORS:
+        return status
+    if isinstance(value, str):
+        return _SUMMARY_STATUS.get(value.strip().lower())
+
+
+class _SummaryError(MuseError):
+    """Only controlled categories reach HTTP, SSE or diagnostics."""
+
+    def __init__(self, reason, status=502):
+        super().__init__(f"Falha de compactacao: {reason}", status=status,
+                         kind=reason)
+        self.error_type = _SUMMARY_ERRORS.get(status, ("api_error", reason))[0]
+        self.responses_code = reason
+
+
+def _summary_structured_error(status, envelopes, *, stop_reason=None):
+    """Transport selects the HTTP status/type; a known cause selects the code."""
+    causes = []
+    # Keep scanning after a stop: a specific provider cause can still win.
+    explicit_stop = None
+    for key in ("code", "kind", "type", "status_code", "status"):
+        for obj in envelopes:
+            value = obj.get(key)
+            if key in ("code", "kind", "type") and not explicit_stop:
+                explicit_stop = _summary_stop_reason(value)
+            if key in ("status_code", "status") and _summary_http_status(value):
+                continue
+            resolved = _summary_status(value)
+            if resolved:
+                cause = _SUMMARY_ERRORS[resolved][1]
+                if isinstance(value, str) and value.strip().lower() == "pool_busy":
+                    cause = "pool_busy"
+                causes.append(cause)
+    if not causes:
+        # A stop has no intrinsic HTTP status.
+        stop_reason = explicit_stop or stop_reason
+        if stop_reason:
+            return _SummaryError(stop_reason, status or 502)
+        if status:
+            return _SummaryError(_SUMMARY_ERRORS.get(status, (None, "provider_error"))[1],
+                                 status)
+        return None
+
+    # A quota code refines generic throttling even across nested envelopes.
+    reason = causes[0]
+    if "insufficient_quota" in causes:
+        reason = "insufficient_quota"
+        if status is None and "rate_limit_exceeded" in causes:
+            status = 429
+    elif "pool_busy" in causes and (status == 429 or reason == "rate_limit_exceeded"):
+        reason = "pool_busy"
+    return _SummaryError(reason, status or _SUMMARY_STATUS[reason])
+
+
+def _summary_exception(exc):
+    if isinstance(exc, _SummaryError):
+        return exc
+    fields = {key: getattr(exc, key, None)
+              for key in ("status_code", "status", "code", "kind", "type")}
+    status = (_summary_http_status(fields["status_code"]) or
+              _summary_http_status(fields["status"]))
+    failure = _summary_structured_error(status, [fields])
+    if failure:
+        return failure
+    kind = fields["kind"]
+    if isinstance(kind, str):
+        kind = kind.strip().lower()
+    if kind in ("disconnected", "outcome_unknown", "chat_stream",
+                "open_session", "subscribe", "api"):
+        return _SummaryError(kind)
+    if isinstance(exc, TimeoutError):
+        return _SummaryError("timeout", 504)
+    return _SummaryError("provider_error")
+
+
+def _summary_stop_reason(status):
+    if isinstance(status, str):
+        status = status.strip().lower()
+    if status in ("canceled", "cancelled"):
+        return "cancelled"
+    if status == "interrupted":
+        return "interrupted"
+
+
+def _summary_event_error(ev):
+    """Only inspect structured envelopes, never JSON quoted in a text delta."""
+    payload = ev.get("payload")
+    if not isinstance(payload, dict):
+        payload = {}
+    name = ev.get("event")
+    error = payload.get("error") or ev.get("error")
+    explicit_error = ev.get("type") == "error" or name in ("error", "delta.error")
+    stop_reason = None
+    if name == "task.status":
+        stop_reason = (_summary_stop_reason(payload.get("status"))
+                       or _summary_stop_reason(ev.get("status")))
+        explicit_error = explicit_error or any(
+            obj.get("status") in ("failed", "error") for obj in (payload, ev))
+    # Resolve transport and cause separately. An outer code can refine an
+    # inner rate_limit_error (or vice versa); neither error envelope shadows
+    # the other. Numeric status is authoritative, including HTTP 429.
+    errors = [obj for obj in (payload.get("error"), ev.get("error"))
+              if isinstance(obj, dict)]
+    envelopes = [*errors, payload, ev]
+    status = next((s for obj in envelopes for key in ("status_code", "status")
+                   if (s := _summary_http_status(obj.get(key)))), None)
+    # Even a text delta can carry an HTTP failure. Ignore ordinary data
+    # metadata only after checking the transport, before buffering any text.
+    if (name and name not in ("task.status", "delta.message_done")
+            and not (status or explicit_error or error)):
+        return None
+    # _summary_reason sees only payload.status. Never defer a failure on
+    # the outer envelope to it, even if the payload claims completion.
+    if name == "delta.message_done":
+        outer = ev.get("status")
+        stop_reason = _summary_stop_reason(outer)
+        # Refine generic failures before falling back to their default
+        # reason. A plain payload-only stop still goes to _summary_reason.
+        if status or outer in ("failed", "error") or explicit_error or error:
+            stop_reason = _summary_stop_reason(payload.get("status")) or stop_reason
+        if not stop_reason and outer in ("failed", "error"):
+            stop_reason = "failed" if outer == "failed" else "provider_error"
+    # Nested errors carry their own status, independent of message completion.
+    # Use the same payload.error-first order as for the HTTP transport.
+    for obj in errors:
+        nested_stop = _summary_stop_reason(obj.get("status"))
+        if nested_stop:
+            stop_reason = nested_stop
+            break
+    failure = _summary_structured_error(status, envelopes, stop_reason=stop_reason)
+    if failure:
+        return failure
+    if not explicit_error and not error:
+        return None  # Ordinary metadata or a terminal handled by _summary_reason.
+    return MuseError(kind=payload.get("kind"))
+
+
+async def _capture_summary_schema(request, spec, *path):
+    """Read only the format from the cached body with exact numeric parsing.
+
+    Keep Decimals out of the public Responses metadata and ordinary turns.
+    """
+    if not spec or spec["type"] != "json_schema" or not isinstance(request, Request):
+        return None
+    try:
+        fmt = json.loads(await request.body(), parse_float=Decimal,
+                         parse_constant=_review_rejeita_constante)
+        for key in path:
+            fmt = fmt[key]
+        schema = fmt.get("json_schema", fmt)["schema"]
+        if len(_summary_schema_json(schema).encode("utf-8")) > _JSON_SCHEMA_MAX_BYTES:
+            return "json_schema.schema exceeds size limit"
+        request.scope["muse.summary_schema"] = schema
+    except (ValueError, InvalidOperation, RecursionError, OverflowError):
+        return "invalid summary schema"
+
+
+def _summary_json_valid(text, spec):
+    """Validate exactly what will be delivered, without extraction or repair."""
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
+    try:
+        value = json.loads(text, object_pairs_hook=unique_object, parse_float=Decimal,
+                           parse_constant=_review_rejeita_constante)
+        # JSON escapes can decode into lone surrogates even in an ASCII
+        # document. Validate decoded strings without rewriting the wire text.
+        if "\\u" in text:
+            pending = [value]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, str):
+                    item.encode("utf-8")
+                elif isinstance(item, dict):
+                    pending.extend(item.keys())
+                    pending.extend(item.values())
+                elif isinstance(item, list):
+                    pending.extend(item)
+        if spec["type"] == "json_object":
+            return isinstance(value, dict)
+        return not _schema_min_errors(value, spec["schema"])
+    except (ValueError, InvalidOperation, RecursionError, OverflowError):
+        return False
+
+
+def _summary_reason(status, truncated, text, spec=None):
+    stop_reason = _summary_stop_reason(status)
+    if stop_reason:
+        return stop_reason
+    if status == "failed":
+        return status
+    if truncated:
+        return "truncated"
+    if status is None:
+        return "missing_terminal"
+    if status != "completed":
+        return "invalid_terminal"
+    # The SSE transport encodes after yield. Reject an undeliverable
+    # aggregate here, before any protocol publishes text or records success.
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return "invalid_summary_encoding"
+    if not text.strip():
+        return "empty_summary"
+    if _failure_text(text):
+        return "provider_failure_text"
+    if spec and not _summary_json_valid(text, spec):
+        return "invalid_summary_format"
+    return "ok"
+
+
+_SUMMARY_FIDELITY = (
+    "[instrucao do gateway sobre o resumo]\n"
+    "Siga somente o formato solicitado pelo cliente, inclusive titulos sem "
+    "traducao, idioma, ordem e delimitadores. Dentro desse formato preserve "
+    "objetivo, decisoes, restricoes, evidencias, Estado REAL verificado, "
+    "resultados confirmados, ferramentas pendentes e PROXIMO PASSO NAO "
+    "CONCLUIDO. Nunca declare concluida uma acao apenas anunciada."
+)
+
+
+async def _run_compaction_round(request, body, protocol, result, turn_id=None):
+    """Keep SSE alive even while waiting for the lock, pool or session."""
+    isolated = _generate_summary(request, body, protocol, result, turn_id)
+    idle = _env_seconds("MUSE_SSE_KEEPALIVE_S", 15.0)
+    pending = None
+    try:
+        while True:
+            pending = asyncio.create_task(anext(isolated, None))
+            deadline = time.monotonic() + idle
+            while not pending.done() and not result.get("summary_started"):
+                wait = min(1.0, max(.01, deadline - time.monotonic())) if idle > 0 else 1.0
+                await asyncio.wait({pending}, timeout=wait)
+                if pending.done() or result.get("summary_started"):
+                    break  # chat_events owns disconnect checks and pings now.
+                if await _client_gone(request):
+                    raise _SummaryError("cancelled")
+                if idle > 0 and time.monotonic() >= deadline:
+                    yield ("ping", None)
+                    deadline = time.monotonic() + idle
+            item = await asyncio.shield(pending)
+            if item is None:
+                return
+            yield item
+    finally:
+        # Starlette may cancel the entire streaming scope. Drain the one
+        # outstanding read before closing the generator and releasing its pool.
+        with anyio.CancelScope(shield=True):
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            await isolated.aclose()
+
+
+async def _generate_summary(request: Request, body: dict,
                                 protocol: str, result: dict,
                                 turn_id: str | None = None):
     """Uma passada isolada de resumo, sem tocar o turno principal.
@@ -6034,8 +6403,7 @@ async def _run_compaction_round(request: Request, body: dict,
     signal = _compaction_signal(body) or "compaction"
     conv_key = compute_conv_key(body, protocol)
     pool_key = f"compact:{conv_key}"
-    print(f"[{_now()}] [compaction] resumo isolado via {signal} "
-          f"pool={pool_key[:20]}", flush=True)
+    print(f"[{_now()}] [compaction] resumo isolado via {signal}", flush=True)
     result["input_tokens"] = 0
     result["saw_commentary"] = False
     result["json_unsatisfied"] = False
@@ -6043,17 +6411,36 @@ async def _run_compaction_round(request: Request, body: dict,
     result["calls"] = None
     result["truncated"] = False
     clean_body = dict(body)
-    for field in ("tools", "tool_choice", "response_format",
-                  "gateway_task", "request_kind"):
+    # Legacy request_kind callers may inherit JSON settings from chat.
+    # Those settings never changed the four-item summary contract.
+    alias = _compaction_alias(body)
+    output_format = clean_body.pop("response_format", None)
+    spec = None
+    if alias:
+        spec, format_error = _parse_response_format(output_format, compaction=True)
+        if format_error:
+            raise _SummaryError("invalid_request_error", 400)
+        if spec and spec["type"] == "json_schema":
+            spec["schema"] = getattr(request, "scope", {}).get("muse.summary_schema", spec["schema"])
+    for field in ("tools", "tool_choice", "gateway_task", "request_kind"):
         clean_body.pop(field, None)
-    prompt, _tools, items = await build_prompt(
-        clean_body, protocol, compaction=True)
-    prompt += "\n\n" + COMPACTAO_GUIA
+    try:
+        prompt, _tools, items = await build_prompt(
+            clean_body, protocol, compaction=True)
+    except ValueError:
+        raise _SummaryError("invalid_summary_context") from None
+    prompt += "\n\n" + (_SUMMARY_FIDELITY if alias else COMPACTAO_GUIA)
+    if spec:
+        prompt += "\n\nRetorne somente JSON valido, sem Markdown nem texto adicional."
+        prompt += (_json_schema_prompt_block(spec, exact=True) if spec["type"] == "json_schema"
+                   else " O JSON deve ser um unico objeto.")
     result["input_tokens"] = _input_usage_estimate(prompt, [], items)
     pool: ConnPool = state["pool"]
     lock = state.setdefault("conv_locks", {}).setdefault(
         pool_key, asyncio.Lock())
-    full = ""
+    parts = []
+    chars = 0
+    status = None
     truncated = False
     try:
         async with lock:
@@ -6062,11 +6449,15 @@ async def _run_compaction_round(request: Request, body: dict,
                 session_id = None
                 try:
                     session_id = await entry.client.open_session()
+                    if await _client_gone(request):
+                        raise _SummaryError("cancelled")
+                    result["summary_started"] = True
                     events = chat_events(
                         request, entry.client, prompt,
                         session_id=session_id, items=items,
                         media_seen=set(), turn_id=turn_id,
-                        task_tracking=False)
+                        task_tracking=False, single_generation=True,
+                        render_media=False, ping_until_output=True)
                     try:
                         async for kind, ev in events:
                             if kind == "ping":
@@ -6075,25 +6466,39 @@ async def _run_compaction_round(request: Request, body: dict,
                             if kind == "truncated":
                                 truncated = True
                                 continue
+                            if kind == "disconnected":
+                                raise _SummaryError("cancelled")
                             if not isinstance(ev, dict):
                                 continue
                             if ev.get("type") == "event":
+                                if status is not None and ev.get("event") in (
+                                        "delta.message_done", "delta.text_append"):
+                                    raise _SummaryError("invalid_summary_terminal")
+                                # An adapter may already have rendered an attachment.
+                                # Inspect its error first, but never buffer its Markdown.
+                                if (ev.get("event") == "delta.text_append"
+                                        and ev["payload"].get("media")):
+                                    continue
                                 if ev.get("event") == "media.commentary":
                                     result["saw_commentary"] = True
                                 elif ev.get("event") == "delta.message_done":
                                     status = ((ev.get("payload") or {})
                                               .get("status") or "")
-                                    if status and status != "completed":
-                                        truncated = True
+                                    if status != "completed":
+                                        break  # Preserve the first failure's cause.
                                 elif ev.get("event") == "client.invoke":
                                     # Sem tools registradas nesta rota: um
                                     # invoke residual nunca vira pendencia
                                     # nem chamada para o cliente.
                                     continue
                             text = extract_text(ev)
+                            if not isinstance(text, str):
+                                raise _SummaryError("invalid_summary_format")
                             if text:
-                                full += text
-                                yield ("text", text)
+                                chars += len(text)
+                                if chars > _SUMMARY_MAX_CHARS:
+                                    raise _SummaryError("summary_too_large")
+                                parts.append(text)
                     finally:
                         await events.aclose()
                 finally:
@@ -6107,14 +6512,18 @@ async def _run_compaction_round(request: Request, body: dict,
                         except Exception:
                             pass
     except BaseException:
-        # Texto ja entregue antes de uma falha/cancelamento nao constitui
-        # resumo confirmado; preserve a evidencia parcial e marque corte.
+        # Parcial interno apenas: nenhum delta foi publicado.
         truncated = True
         raise
     finally:
-        result["text"] = full
+        full = result["text"] = "".join(parts)
         result["calls"] = None
-        result["truncated"] = truncated
+        result["truncated"] = truncated or status != "completed"
+        result["summary_terminal"] = status == "completed"
+    result["summary_reason"] = _summary_reason(status, truncated, full, spec)
+    if result["summary_reason"] == "ok":
+        # Publish once, after release of pool, lock and disposable session.
+        yield ("text", full)
 
 
 def _task_request_error(body: dict) -> str | None:
@@ -6170,9 +6579,10 @@ def _task_guard(fn):
                 raise ValueError(compaction_error)
             # Rota isolada: sem lock de escopo, ledger, begin,
             # before_request, record_calls ou task_state_required.
-            async for item in fn(request, body, protocol, result,
-                                 *args, **kwargs):
-                yield item
+            async with aclosing(fn(request, body, protocol, result,
+                                   *args, **kwargs)) as isolated:
+                async for item in isolated:
+                    yield item
             return
         report = parse_report(body.get("gateway_task"))
         identity = _task_identity(body)
@@ -6336,9 +6746,10 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     continuacao volta SEMPRE pra conexao que recebeu o invoke.
     """
     if _compaction_signal(body) is not None:
-        async for item in _run_compaction_round(
-                request, body, protocol, result, turn_id=turn_id):
-            yield item
+        async with aclosing(_run_compaction_round(
+                request, body, protocol, result, turn_id=turn_id)) as isolated:
+            async for item in isolated:
+                yield item
         return
     pool: ConnPool = state["pool"]
     cfg: str = state.get("session", "auto")
@@ -7999,7 +8410,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
 
 
 def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
-                  session, pck) -> None:
+                  session, pck, *, diagnostics=None) -> None:
     """Registro de fim de turno no historico de metricas (fase 3).
 
     muse M1 (r-obs): um turno com tool/nudge gera VARIOS recs do /live
@@ -8032,6 +8443,8 @@ def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
                     if isinstance(r.get("chars"), (int, float)))
         phase = next((r.get("phase") for r in recs if r.get("phase")),
                      None)
+        if diagnostics and diagnostics["route"] == "compaction":
+            phase = diagnostics["terminal"]
         hist.append({
             "ev": "turn", "ts": time.time(),
             "dur_ms": round((time.monotonic() - t0) * 1000),
@@ -8046,6 +8459,7 @@ def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
             "turn_id": turn_id,
             "ttft_ms": ttft, "chunks": chunks or None,
             "chars": chars or None, "phase": phase,
+            **(diagnostics or {}),
         })
     except Exception as e:
         print(f"[metrics] falha no registro de turno: {e!r}", flush=True)
@@ -8058,21 +8472,25 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
     Wrapper em volta do impl pra o finally cobrir TODAS as saidas
     (sucesso, erro, cancelamento, aclose do consumidor) sem tocar nos
     ~600 linhas do motor. O id pareia start/end entre turnos paralelos;
-    pck/session sao o minimo pra o operador identificar a conversa
-    morta no log do boot seguinte.
+    a sessao interna permite localizar um turno interrompido no boot.
     """
     turn_id = uuid.uuid4().hex[:16]
-    meta = body.get("metadata") if isinstance(body, dict) else None
+    # Keep legacy field shapes without recording caller-supplied identities.
     pck = None
-    if isinstance(body, dict):
-        pck = (body.get("prompt_cache_key") or body.get("user")
-               or (meta.get("user_id") if isinstance(meta, dict)
-                   else None))
+    scope = getattr(request, "scope", {})
+    path = scope.get("path", "")
+    api = "responses" if path.endswith("/responses") else protocol
     # Compactacao e atribuida a compact:<conv_key> em journal,
     # metricas e consumo, sem misturar o resumo com o turno principal
     # da mesma conversa (a rota isolada usa essa mesma chave de pool,
     # inclusive no modo de sessao fixa).
-    compaction = _compaction_signal(body) is not None
+    signal = _compaction_signal(body)
+    compaction = signal is not None
+    diagnostics = {"route": "compaction" if compaction else "normal",
+                   "signal": signal, "stream": bool(body.get("stream")),
+                   "api": api, "client_acceptance": "unknown"}
+    if compaction and "muse.request_id" in scope:
+        diagnostics["request_id"] = scope["muse.request_id"]
     try:
         if compaction:
             conv_key = compute_conv_key(body, protocol)
@@ -8085,7 +8503,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
         session = "__fixed__" if compaction else None
     _journal_append({"ev": "start", "id": turn_id, "ts": time.time(),
                      "pck": pck, "session": session,
-                     "protocol": protocol})
+                     "protocol": protocol, **diagnostics})
     agen = _run_chat_round_impl(request, body, protocol, result,
                                 turn_id=turn_id)
     _t_start = time.monotonic()
@@ -8093,7 +8511,18 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
     try:
         async for item in agen:
             yield item
+        if compaction and result.get("summary_reason") != "ok":
+            raise _SummaryError(result.get("summary_reason", "missing_terminal"))
         ok = True
+    except (GeneratorExit, asyncio.CancelledError):
+        result["turn_reason"] = "cancelled"
+        raise
+    except Exception as exc:
+        if not compaction:
+            raise
+        failure = _summary_exception(exc)
+        result["turn_reason"] = failure.kind
+        raise failure from None
     finally:
         try:
             await agen.aclose()
@@ -8103,13 +8532,20 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             # finally interno: CancelledError herda de BaseException (nao
             # de Exception) e atravessaria o except acima, pulando o end
             # e virando falso orfao no boot seguinte.
+            reason = result.get("turn_reason") or ("ok" if ok else "error")
+            if not compaction and ok and _failure_text(result.get("text") or ""):
+                reason = "suspect_failure_text"
+            outcome = ("success" if ok else "cancelled" if reason == "cancelled"
+                       else "failure")
+            terminal = "finished" if ok else "aborted"
+            if compaction:
+                terminal = "completed" if result.get("summary_terminal") else "incomplete"
+            diagnostics.update(reason=reason, outcome=outcome, terminal=terminal)
             _journal_append({"ev": "end", "id": turn_id, "ts": time.time(),
-                             "ok": ok})
-            _metrics_turn(turn_id, _t_start, ok, protocol, session, pck)
-            # consumo agregado (/metrics): 1x por rodada CONCLUIDA com
-            # entregavel (text ou calls). Rodada com erro/cancelamento
-            # ou turno vazio (502, mesmo com input_tokens estimado antes
-            # da chamada) nao soma tokens/requests.
+                             "ok": ok, **diagnostics})
+            _metrics_turn(turn_id, _t_start, ok, protocol, session, pck,
+                          diagnostics=diagnostics)
+            # Resumo iniciado tem custo mesmo se descartado pelo validador.
             if (_drop_commentary_enabled()
                     and result.get("saw_commentary")
                     and result.get("text")):
@@ -8118,7 +8554,8 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                 # strip retroativo seguro, so registro p/ auditoria.
                 print("[round] commentary visto; texto final "
                       f"len={len(result['text'])}", flush=True)
-            if ok and (result.get("text") or result.get("calls")):
+            if result.get("summary_started") or (
+                    ok and (result.get("text") or result.get("calls"))):
                 _record_consumption(
                     _result_input_tokens(result),
                     _output_usage_estimate(result.get("text"),
@@ -8212,10 +8649,20 @@ def _gateway_turn_fields(result: dict) -> dict:
     return {"gateway_turn": {**incomplete, "status": "incomplete"}}
 
 
-def _oa_err(status: int, message: str, etype: str):
+def _generation_error(exc, formatter):
+    if isinstance(exc, _SummaryError):
+        if formatter is _oa_err:
+            return formatter(exc.status, str(exc), exc.error_type, code=exc.kind)
+        return formatter(exc.status, str(exc), exc.error_type)
+    if isinstance(exc, PoolBusyError):
+        return formatter(429, str(exc), "rate_limit_error")
+    return formatter(502, str(exc), "api_error")
+
+
+def _oa_err(status: int, message: str, etype: str, *, code=None):
     return JSONResponse(
         {"error": {"message": message, "type": etype, "param": None,
-                   "code": None}}, status_code=status)
+                   "code": code}}, status_code=status)
 
 
 # ---------------- proxy de media (fase 2 do backlog #6) ----------------
@@ -8441,7 +8888,11 @@ async def oa_chat(request: Request):
     task_error = _task_request_error(body)
     if task_error:
         return _oa_err(400, task_error, "invalid_request_error")
-    _spec, rf_error = _parse_response_format(body.get("response_format"))
+    compaction = _compaction_signal(body) is not None
+    _spec, rf_error = _parse_response_format(
+        body.get("response_format"), compaction=compaction)
+    if not rf_error and compaction:
+        rf_error = await _capture_summary_schema(request, _spec, "response_format")
     if rf_error:
         return _oa_err(400, rf_error, "invalid_request_error")
     model = body.get("model") or "muse"
@@ -8462,9 +8913,7 @@ async def oa_chat(request: Request):
             return _oa_err(502, "resposta vazia do Muse", "api_error")
         except MuseError as e:
             await gen.aclose()
-            if isinstance(e, PoolBusyError):
-                return _oa_err(429, str(e), "rate_limit_error")
-            return _oa_err(502, str(e), "api_error")
+            return _generation_error(e, _oa_err)
         except Exception:
             await gen.aclose()
             raise
@@ -8488,9 +8937,7 @@ async def oa_chat(request: Request):
         async for _ in agen:
             pass
     except MuseError as e:
-        if isinstance(e, PoolBusyError):
-            return _oa_err(429, str(e), "rate_limit_error")
-        return _oa_err(502, str(e), "api_error")
+        return _generation_error(e, _oa_err)
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
@@ -8534,6 +8981,7 @@ async def oa_chat(request: Request):
 async def _oa_stream(request: Request, body: dict, model: str, include_usage: bool):
     cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     first = True
+    committed = False
     emitted_text = ""
     result: dict = {}
     agen = run_chat_round(request, body, "openai", result)
@@ -8548,6 +8996,7 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
                 # comentario SSE (B): valido OpenAI/Anthropic, nao e token
                 print(f"[sse] keepalive ao cliente t={time.time():.0f}",
                       flush=True)
+                committed = True
                 yield ": keepalive\n\n"
                 continue
             if first:
@@ -8556,6 +9005,12 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
             if kind == "text":
                 emitted_text += val
                 yield _sse(_oa_chunk(cid, model, {"content": val}))
+    except _SummaryError as exc:
+        if first and not committed:
+            raise
+        yield _sse({"error": {"message": str(exc), "type": exc.error_type,
+                              "code": exc.kind}})
+        return
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
@@ -8697,7 +9152,8 @@ def _validate_responses_tool_options(body) -> str | None:
         return "text must be an object"
     if isinstance(text_cfg, dict):
         _spec, fmt_error = _parse_response_format(
-            text_cfg.get("format"), field="text.format")
+            text_cfg.get("format"), field="text.format",
+            compaction=_compaction_signal(body) is not None)
         if fmt_error:
             return fmt_error
         extra_text = [k for k in text_cfg if k != "format"]
@@ -9130,16 +9586,26 @@ async def responses_api(request: Request):
         if isinstance(body, dict) else None
     meta["tool_result_leg"] = bool(
         extract_tool_results(chat, "openai"))
-    # text.format -> response_format do body convertido: o MESMO motor
-    # (instrucao, extracao, rescate, contadores) trata os dois shapes;
-    # formato invalido ja virou 400 em _validate_responses_tool_options
+    # Responses natively validates text.format. Only the dedicated alias
+    # recognizes the Chat extension, including conflicts with text.format.
+    summary_alias = _compaction_alias(body)
     text_cfg = body.get("text") if isinstance(body, dict) else None
     text_format = text_cfg.get("format") \
         if isinstance(text_cfg, dict) else None
-    fmt_spec, _fmt_err = _parse_response_format(
-        text_format, field="text.format")
     meta["text_cfg"] = dict(text_cfg) if isinstance(text_cfg, dict) else {}
-    if fmt_spec and not compaction:
+    format_path = ("text", "format")
+    if summary_alias and body.get("response_format") is not None:
+        if text_format is not None:
+            return _oa_err(400, "conflicting output formats", "invalid_request_error")
+        text_format = body["response_format"]
+        format_path = ("response_format",)
+    fmt_spec, error = _parse_response_format(
+        text_format, field=".".join(format_path), compaction=compaction)
+    if not error and compaction:
+        error = await _capture_summary_schema(request, fmt_spec, *format_path)
+    if error:
+        return _oa_err(400, error, "invalid_request_error")
+    if fmt_spec and (not compaction or summary_alias):
         chat["response_format"] = text_format
         meta["text_format"] = text_format
     if not compaction:
@@ -9170,9 +9636,7 @@ async def responses_api(request: Request):
         async for _ in agen:
             pass
     except MuseError as e:
-        if isinstance(e, PoolBusyError):
-            return _oa_err(429, str(e), "rate_limit_error")
-        return _oa_err(502, str(e), "api_error")
+        return _generation_error(e, _oa_err)
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
@@ -9186,9 +9650,6 @@ async def responses_api(request: Request):
         _responses_warn(violation)
         await _discard_responses_invokes(calls, violation)
         return _oa_err(400, violation, "invalid_request_error")
-    responses_bridge.remember_response(
-        meta["response_id"],
-        responses_bridge.messages_for_store(chat["messages"], text, calls))
     response = responses_bridge.norm_output_to_response(
         text, calls, meta, estimator=estimate_tokens)
     _finalize_responses_usage(response, result)
@@ -9196,7 +9657,12 @@ async def responses_api(request: Request):
     _mark_responses_truncated(response, result)
     _apply_responses_text_format(response, meta, result)
     response.update(_gateway_turn_fields(result))
-    return response
+    # Render a summary before making its previous_response_id reusable.
+    rendered = JSONResponse(response) if compaction else response
+    responses_bridge.remember_response(
+        meta["response_id"],
+        responses_bridge.messages_for_store(chat["messages"], text, calls))
+    return rendered
 
 
 async def _resp_stream(request: Request, chat: dict, meta: dict):
@@ -9307,6 +9773,26 @@ async def anthropic_messages(request: Request):
     task_error = _task_request_error(body)
     if task_error:
         return _anth_err(400, task_error, "invalid_request_error")
+    if _compaction_signal(body):
+        output = body.get("output_config")
+        if output is not None and not isinstance(output, dict):
+            return _anth_err(400, "output_config must be an object", "invalid_request_error")
+        formats = [f for f in ((output or {}).get("format"), body.get("output_format"),
+                               body.get("response_format")) if f is not None]
+        if len(formats) > 1:
+            return _anth_err(400, "conflicting output formats", "invalid_request_error")
+        if formats:
+            spec, error = _parse_response_format(
+                formats[0], field="output format", compaction=True)
+            if not error:
+                path = (("output_config", "format") if (output or {}).get("format") is not None
+                        else ("output_format",) if body.get("output_format") is not None
+                        else ("response_format",))
+                error = await _capture_summary_schema(request, spec, *path)
+            if error:
+                return _anth_err(400, error, "invalid_request_error")
+            if _compaction_alias(body):
+                body["response_format"] = formats[0]
     model = body.get("model") or "muse"
     stream = bool(body.get("stream"))
     mid = f"msg_{uuid.uuid4().hex[:24]}"
@@ -9320,9 +9806,7 @@ async def anthropic_messages(request: Request):
             return _anth_err(502, "resposta vazia do Muse")
         except MuseError as e:
             await gen.aclose()
-            if isinstance(e, PoolBusyError):
-                return _anth_err(429, str(e), "rate_limit_error")
-            return _anth_err(502, str(e))
+            return _generation_error(e, _anth_err)
         except Exception:
             await gen.aclose()
             raise
@@ -9345,9 +9829,7 @@ async def anthropic_messages(request: Request):
         async for _ in agen:
             pass
     except MuseError as e:
-        if isinstance(e, PoolBusyError):
-            return _anth_err(429, str(e), "rate_limit_error")
-        return _anth_err(502, str(e))
+        return _generation_error(e, _anth_err)
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
@@ -9392,6 +9874,7 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
 
     started = False
     block_open = False
+    committed = False
     emitted_text = ""
     result: dict = {}
     agen = run_chat_round(request, body, "anthropic", result)
@@ -9403,6 +9886,7 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
                 break
             kind, val = item
             if kind == "ping":
+                committed = True
                 yield ": keepalive\n\n"
                 continue
             if not started:
@@ -9418,6 +9902,12 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
                 yield ev("content_block_delta", {
                     "type": "content_block_delta", "index": 0,
                     "delta": {"type": "text_delta", "text": val}})
+    except _SummaryError as exc:
+        if not started and not committed:
+            raise
+        yield ev("error", {"type": "error", "error": {
+            "type": exc.error_type, "message": str(exc)}})
+        return
     finally:
         await agen.aclose()
     text, calls = result.get("text", ""), result.get("calls")
@@ -9895,6 +10385,8 @@ def main() -> None:
         except Exception:
             api_key = ""
     if not api_key:
+        if os.getenv("MUSE_EXTERNAL_INSTANCE"):
+            raise RuntimeError("Chave da instância externa indisponível")
         api_key = secrets.token_urlsafe(24)
         api_key_fresh = True
         try:

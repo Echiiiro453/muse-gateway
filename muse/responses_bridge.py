@@ -541,12 +541,9 @@ def responses_request_to_openai(body) -> dict:
     elif isinstance(_raw, str):
         _input_desc = "str:%d" % len(_raw)
     else:
-        _input_desc = repr(_raw)
-    _log("[diag] stream=%r model=%r user=%r pck=%r meta=%s input=%s instr=%d"
-         % (body.get("stream"), model,
-            body.get("user"), body.get("prompt_cache_key"),
-            _diag(body.get("client_metadata")),
-            _input_desc,
+        _input_desc = type(_raw).__name__
+    _log("[diag] stream=%r input=%s instr=%d"
+         % (bool(body.get("stream")), _input_desc,
             len(instructions) if isinstance(instructions, str) else 0))
 
     messages = []
@@ -772,7 +769,8 @@ def failed_sse(meta: dict, exc: BaseException) -> str:
     seq = meta.get("_seq", 0)
     meta["_seq"] = seq + 1
     meta["failed"] = True
-    error = {"code": "server_error", "message": str(exc) or repr(exc)}
+    error = {"code": getattr(exc, "responses_code", "server_error"),
+             "message": str(exc) or repr(exc)}
     return _sse_event("response.failed", {
         "sequence_number": seq,
         "response": build_response(meta, [], "failed", error=error)})

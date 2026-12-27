@@ -233,7 +233,11 @@ messages = [{
 }]
 ```
 
-OpenCode (`~/.config/opencode/opencode.json`):
+**OpenCode V2:** [configuração com modelo de resumo](opencode-v2.example.jsonc)
+e [migração, diagnóstico e reversão](docs/COMPACTION.md#opencode-v2).
+Use `muse/muse` no chat e `muse/muse-compaction` só para compactação.
+
+OpenCode V1 (`~/.config/opencode/opencode.json`):
 
 ```json
 {
@@ -242,7 +246,7 @@ OpenCode (`~/.config/opencode/opencode.json`):
       "npm": "@ai-sdk/openai-compatible",
       "name": "Muse Gateway",
       "options": {"baseURL": "http://127.0.0.1:18081/v1",
-                  "apiKey": "<conteudo de gateway-api-key.txt>"},
+                  "apiKey": "{env:MUSE_API_KEY}"},
       "models": {
         "muse": {"name": "Muse", "tool_call": true,
                  "limit": {"context": 200000, "output": 32768}}

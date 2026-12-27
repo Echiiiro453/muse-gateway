@@ -1,0 +1,233 @@
+diff --git a/docs/COMPACTION.md b/docs/COMPACTION.md
+--- a/docs/COMPACTION.md
++++ b/docs/COMPACTION.md
+@@ -105,8 +105,10 @@
+ O prompt recebe a restrição de formato e, quando aplicável, o esquema como
+ dados. O Gateway valida a saída inteira com o subconjunto de JSON Schema
+ suportado localmente. Esquema não suportado retorna 400 antes da geração.
+-Uma restrição ausente é opcional, mas `properties: null` ou `required: null`
+-é inválido mesmo em um subesquema. Para representar um valor nulo, use
++Somente na compactação, `properties: null` ou `required: null` é inválido mesmo
++em um subesquema. Sem sinal de compactação, Chat Completions e Responses mantêm
++o comportamento anterior: tratam essas restrições nulas como ausentes.
++Para representar um valor nulo, use
+ `"type": "null"`, `"const": null` ou `"enum": [null]`.
+ Prosa ao redor do JSON, chaves duplicadas e violações do esquema causam
+ `invalid_summary_format` (502 ou erro SSE após ping). Não há extração de
+diff --git a/server.py b/server.py
+--- a/server.py
++++ b/server.py
+@@ -3341,7 +3341,7 @@
+ _JSON_NAME_RE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+ 
+ 
+-def _scan_json_schema(schema) -> str | None:
++def _scan_json_schema(schema, *, compaction=False) -> str | None:
+     """Erro ASCII se o schema estoura tetos/keywords/shape, senao None.
+ 
+     Scan iterativo e schema-aware: so desce em posicoes de schema
+@@ -3365,52 +3365,54 @@
+                     f"({_JSON_SCHEMA_MAX_DEPTH})")
+         if not isinstance(node, dict):
+             return "json_schema.schema must contain only schema objects"
+-        for key in node:
++        for key, value in node.items():
+             if not isinstance(key, str):
+                 return "json_schema.schema keys must be strings"
++            # Chat historically treats null constraints as omitted. Summaries
++            # reject them before generation; const may contain any JSON value.
++            if (compaction and value is None and key in _JSON_SUPPORTED_KEYWORDS
++                    and key != "const"):
++                return f"json_schema.schema {key} must not be null"
+             if key not in _JSON_SUPPORTED_KEYWORDS and \
+                     key not in _JSON_ANNOTATION_KEYWORDS and \
+                     not key.startswith("x-"):
+                 unsupported.add(key)
+-        # Presence matters: JSON null is a literal for const, not an
+-        # omitted constraint. Check each keyword at every schema depth.
+-        if "type" in node:
+-            stype = node["type"]
++        stype = node.get("type")
++        if stype is not None:
+             types = stype if isinstance(stype, list) else [stype]
+             if not types or not all(
+                     isinstance(t, str) and t in _JSON_TYPES for t in types):
+                 return "json_schema.schema has an invalid type"
+-        if "required" in node:
+-            required = node["required"]
+-            if not isinstance(required, list) or not all(
+-                    isinstance(k, str) for k in required):
+-                return "json_schema.schema required must be an array of strings"
+-        if "enum" in node:
+-            enum = node["enum"]
+-            if not isinstance(enum, list) or not enum:
+-                return "json_schema.schema enum must be a non-empty array"
+-        if "properties" in node:
+-            props = node["properties"]
++        required = node.get("required")
++        if required is not None and (
++                not isinstance(required, list) or not all(
++                    isinstance(k, str) for k in required)):
++            return "json_schema.schema required must be an array of strings"
++        enum = node.get("enum")
++        if enum is not None and (not isinstance(enum, list) or not enum):
++            return "json_schema.schema enum must be a non-empty array"
++        props = node.get("properties")
++        if props is not None:
+             if not isinstance(props, dict) or not all(
+                     isinstance(v, dict) for v in props.values()):
+                 return ("json_schema.schema properties must be an object "
+                         "of schema objects")
+             stack.extend((v, depth + 1) for v in props.values())
+-        if "additionalProperties" in node:
+-            additional = node["additionalProperties"]
++        additional = node.get("additionalProperties")
++        if additional is not None:
+             if isinstance(additional, dict):
+                 stack.append((additional, depth + 1))
+             elif not isinstance(additional, bool):
+                 return ("json_schema.schema additionalProperties must "
+                         "be a boolean or a schema object")
+-        if "items" in node:
+-            items = node["items"]
++        items = node.get("items")
++        if items is not None:
+             if not isinstance(items, dict):
+                 return "json_schema.schema items must be a schema object"
+             stack.append((items, depth + 1))
+         for key in ("allOf", "anyOf", "oneOf"):
+-            if key in node:
+-                subs = node[key]
++            subs = node.get(key)
++            if subs is not None:
+                 if not isinstance(subs, list) or not subs or not all(
+                         isinstance(s, dict) for s in subs):
+                     return (f"json_schema.schema {key} must be a "
+@@ -3433,7 +3435,7 @@
+     return None
+ 
+ 
+-def _parse_response_format(raw, field: str = "response_format"):
++def _parse_response_format(raw, field: str = "response_format", *, compaction=False):
+     """Normaliza response_format/text.format -> (spec|None, erro|None).
+ 
+     spec None = sem restricao (ausente ou type=text). Erro e ASCII e
+@@ -3467,7 +3469,7 @@
+     strict = inner.get("strict")
+     if strict is not None and not isinstance(strict, bool):
+         return None, f"{field}: json_schema.strict must be a boolean"
+-    scan_error = _scan_json_schema(schema)
++    scan_error = _scan_json_schema(schema, compaction=compaction)
+     if scan_error:
+         return None, f"{field}: {scan_error}"
+     return {"type": "json_schema", "name": name or "",
+@@ -6396,7 +6398,7 @@
+     output_format = clean_body.pop("response_format", None)
+     spec = None
+     if alias:
+-        spec, format_error = _parse_response_format(output_format)
++        spec, format_error = _parse_response_format(output_format, compaction=True)
+         if format_error:
+             raise _SummaryError("invalid_request_error", 400)
+         if spec and spec["type"] == "json_schema":
+@@ -8867,8 +8869,10 @@
+     task_error = _task_request_error(body)
+     if task_error:
+         return _oa_err(400, task_error, "invalid_request_error")
+-    _spec, rf_error = _parse_response_format(body.get("response_format"))
+-    if not rf_error and _compaction_signal(body):
++    compaction = _compaction_signal(body) is not None
++    _spec, rf_error = _parse_response_format(
++        body.get("response_format"), compaction=compaction)
++    if not rf_error and compaction:
+         rf_error = await _capture_summary_schema(request, _spec, "response_format")
+     if rf_error:
+         return _oa_err(400, rf_error, "invalid_request_error")
+@@ -9129,7 +9133,8 @@
+         return "text must be an object"
+     if isinstance(text_cfg, dict):
+         _spec, fmt_error = _parse_response_format(
+-            text_cfg.get("format"), field="text.format")
++            text_cfg.get("format"), field="text.format",
++            compaction=_compaction_signal(body) is not None)
+         if fmt_error:
+             return fmt_error
+         extra_text = [k for k in text_cfg if k != "format"]
+@@ -9574,7 +9579,8 @@
+             return _oa_err(400, "conflicting output formats", "invalid_request_error")
+         text_format = body["response_format"]
+         format_path = ("response_format",)
+-    fmt_spec, error = _parse_response_format(text_format, field=".".join(format_path))
++    fmt_spec, error = _parse_response_format(
++        text_format, field=".".join(format_path), compaction=compaction)
+     if not error and compaction:
+         error = await _capture_summary_schema(request, fmt_spec, *format_path)
+     if error:
+@@ -9754,7 +9760,8 @@
+         if len(formats) > 1:
+             return _anth_err(400, "conflicting output formats", "invalid_request_error")
+         if formats:
+-            spec, error = _parse_response_format(formats[0], field="output format")
++            spec, error = _parse_response_format(
++                formats[0], field="output format", compaction=True)
+             if not error:
+                 path = (("output_config", "format") if (output or {}).get("format") is not None
+                         else ("output_format",) if body.get("output_format") is not None
+diff --git a/tests/test_compaction_http.py b/tests/test_compaction_http.py
+--- a/tests/test_compaction_http.py
++++ b/tests/test_compaction_http.py
+@@ -869,24 +869,44 @@
+     return {"output_config": {"format": fmt}}
+ 
+ 
++_NULL_CONSTRAINTS = [
++    "properties", "required", "type", "enum", "additionalProperties",
++    "items", "allOf", "anyOf", "oneOf", "nested",
++]
++
++
++def _null_constraint_schema(keyword):
++    if keyword == "nested":
++        return {"properties": {"steps": {"items": {"anyOf": [{}, {"required": None}]}}}}
++    return {keyword: None}
++
++
++@pytest.mark.parametrize("protocol", ["chat", "responses"])
++@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
++@pytest.mark.parametrize("keyword", _NULL_CONSTRAINTS)
++def test_null_schema_keyword_normal_chat_compatibility(
++        gateway_env, monkeypatch, protocol, stream, keyword):
++    # Same schema and messages as the summary cases below, without a signal.
++    options = _schema_options(protocol, _null_constraint_schema(keyword))
++    reply = '{"steps":[{}]}'
++    response, stored = _run(gateway_env, monkeypatch, protocol, stream,
++                            _events([reply]), model="muse", **options)
++    _assert_valid(protocol, stream, response, stored, reply)
++    assert server.COMPACTAO_GUIA not in gateway_env.recorded_chats[0]["prompt"]
++
++
+ @pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
+ @pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
+ @pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "alias"])
+-@pytest.mark.parametrize("keyword", [
+-    "properties", "required", "type", "enum", "additionalProperties",
+-    "items", "allOf", "anyOf", "oneOf", "nested",
+-])
++@pytest.mark.parametrize("keyword", _NULL_CONSTRAINTS)
+ def test_null_schema_keyword_rejected_before_generation(
+         gateway_env, monkeypatch, protocol, stream, legacy, keyword):
+     path, body = _request(protocol, stream)
+     if legacy:
+         body.update(model="muse", request_kind="compaction")
+-    schema = {keyword: None}
+-    if keyword == "nested":
+-        schema = {"properties": {"steps": {"items": {"anyOf": [{}, {"required": None}]}}}}
+-        keyword = "required"
+-    body.update(_schema_options(protocol, schema))
+-    _assert_rejected_before_generation(gateway_env, monkeypatch, path, body, keyword)
++    body.update(_schema_options(protocol, _null_constraint_schema(keyword)))
++    reason = "required" if keyword == "nested" else keyword
++    _assert_rejected_before_generation(gateway_env, monkeypatch, path, body, reason)
+ 
+ 
+ @pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])

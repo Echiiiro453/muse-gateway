@@ -497,7 +497,8 @@ def test_run_chat_round_journala_start_e_end(tmp_path, monkeypatch):
                journal.read_text(encoding="utf-8").splitlines()]
     assert [e["ev"] for e in eventos] == ["start", "end"]
     assert eventos[0]["id"] == eventos[1]["id"]
-    assert eventos[0]["pck"] == "pck-teste"
+    assert eventos[0]["pck"] is None
+    assert "pck-teste" not in journal.read_text(encoding="utf-8")
     assert eventos[0]["session"]
     assert eventos[1]["ok"] is True
     assert server._journal_orphans(journal) == []

@@ -435,8 +435,12 @@ def test_ensaio_90_turnos_tres_conversas_isoladas(gateway_env, monkeypatch):
                         ScriptedMuseClient.chat_script.append(
                             _text_events(summary))
                         before_chats = len(ScriptedMuseClient.recorded_chats)
-                        r = await http.post("/v1/chat/completions",
-                                            json=_body_compaction(conv, local))
+                        body = _body_compaction(conv, local)
+                        if label != "C0":
+                            body["model"] = "muse-compaction"
+                            if label == "C1":
+                                body.pop("request_kind")
+                        r = await http.post("/v1/chat/completions", json=body)
                         assert r.status_code == 200, r.text
                         assert r.json()["choices"][0]["message"]["content"] \
                             == summary
@@ -446,6 +450,9 @@ def test_ensaio_90_turnos_tres_conversas_isoladas(gateway_env, monkeypatch):
                         assert _conv_for_prompt(chat["prompt"]) is conv
                         assert "[instrucao do gateway sobre o resumo]" in \
                             chat["prompt"]
+                        assert ("Estruture o resumo com, nesta ordem" in
+                                chat["prompt"]) == (label == "C0")
+                        assert "PROXIMO PASSO NAO CONCLUIDO" in chat["prompt"]
                         state["chat_counts"][label] += 1
                         assert "[evidence ledger]" not in chat["prompt"]
                         assert chat["session_id"] != \

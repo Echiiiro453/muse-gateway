@@ -18,6 +18,7 @@ if defined PORT set "GWPORT=%PORT%"
 set "GWTASK=muse-gateway"
 set "GWLOG=%LOCALAPPDATA%\muse-gateway\gateway.log"
 set "KEYFILE=%~dp0gateway-api-key.txt"
+if defined MUSE_STATE_DIR set "KEYFILE=%MUSE_STATE_DIR%\gateway-api-key.txt"
 set "PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%~dp0.venv\pyvenv.cfg" set "PY=%~dp0..\.venv\Scripts\python.exe"
 if defined MUSE_GW_PYTHON set "PY=%MUSE_GW_PYTHON%"
@@ -45,6 +46,8 @@ call :gwtask_state
 echo.
 set "OPT="
 set /p OPT="Escolha: "
+rem External profile: never change global user settings, keys or scheduled tasks.
+if defined MUSE_EXTERNAL_INSTANCE for %%N in (1 3 5 7 8 9) do if "%OPT%"=="%%N" goto EXTERNAL_ONLY
 if /i "%OPT%"=="A" goto ASSISTENTE
 if "%OPT%"=="1" goto START_PROD
 if "%OPT%"=="2" goto START_VIS
@@ -58,6 +61,10 @@ if "%OPT%"=="9" goto INSTALLTASK
 if "%OPT%"=="10" goto HELP
 if "%OPT%"=="0" goto FIM
 goto MENU
+
+:EXTERNAL_ONLY
+echo Esta operacao global nao se aplica ao perfil externo. Consulte docs\estado-externo.md.
+goto PAUSE_MENU
 
 :ASSISTENTE
 if not exist "%~dp0Muse.cmd" (

@@ -1,0 +1,164 @@
+diff --git a/docs/COMPACTION.md b/docs/COMPACTION.md
+--- a/docs/COMPACTION.md
++++ b/docs/COMPACTION.md
+@@ -91,6 +91,11 @@
+ pedido original para o corpo convertido e remove `tools`/`tool_choice`
+ antes da conversao. Formatos de entrada/historico que a conversao Responses ja
+ rejeita continuam retornando o erro normal de validacao.
++
++Com alias ou apenas `request_kind="compaction"`, formatos inválidos ou conflitantes
++retornam HTTP 400 antes de abrir a sessão ou iniciar SSE. Em Responses, use apenas
++um entre `text.format` e `response_format`. Em Messages, `output_config` deve ser
++um objeto; use só um entre `output_config.format`, `output_format` e `response_format`.
+ 
+ No modo legado, a validação de entrada da API continua valendo, mas os campos de
+ formato não alteram o prompt nem obrigam o resumo a ser JSON. Para solicitar essa
+diff --git a/server.py b/server.py
+--- a/server.py
++++ b/server.py
+@@ -8865,7 +8865,7 @@
+     if task_error:
+         return _oa_err(400, task_error, "invalid_request_error")
+     _spec, rf_error = _parse_response_format(body.get("response_format"))
+-    if not rf_error and _compaction_alias(body):
++    if not rf_error and _compaction_signal(body):
+         rf_error = await _capture_summary_schema(request, _spec, "response_format")
+     if rf_error:
+         return _oa_err(400, rf_error, "invalid_request_error")
+@@ -9559,28 +9559,24 @@
+         if isinstance(body, dict) else None
+     meta["tool_result_leg"] = bool(
+         extract_tool_results(chat, "openai"))
+-    # Preserve text.format for chat and dedicated aliases. Legacy
+-    # request_kind summaries never opted into the chat JSON contract.
+-    alias = _compaction_alias(body)
++    # Validate every summary request before opening SSE. Only the dedicated
++    # alias opts into enforcing the format on the generated summary.
+     text_cfg = body.get("text") if isinstance(body, dict) else None
+     text_format = text_cfg.get("format") \
+         if isinstance(text_cfg, dict) else None
+-    fmt_spec, _fmt_err = _parse_response_format(
+-        text_format, field="text.format")
+     meta["text_cfg"] = dict(text_cfg) if isinstance(text_cfg, dict) else {}
+-    if alias and body.get("response_format") is not None:
++    format_path = ("text", "format")
++    if compaction and body.get("response_format") is not None:
+         if text_format is not None:
+             return _oa_err(400, "conflicting output formats", "invalid_request_error")
+         text_format = body["response_format"]
+-        fmt_spec, error = _parse_response_format(text_format)
+-        if error:
+-            return _oa_err(400, error, "invalid_request_error")
+-    if fmt_spec and (not compaction or alias):
+-        if alias:
+-            path = ("response_format",) if body.get("response_format") is not None else ("text", "format")
+-            error = await _capture_summary_schema(request, fmt_spec, *path)
+-            if error:
+-                return _oa_err(400, error, "invalid_request_error")
++        format_path = ("response_format",)
++    fmt_spec, error = _parse_response_format(text_format, field=".".join(format_path))
++    if not error and compaction:
++        error = await _capture_summary_schema(request, fmt_spec, *format_path)
++    if error:
++        return _oa_err(400, error, "invalid_request_error")
++    if fmt_spec and (not compaction or _compaction_alias(body)):
+         chat["response_format"] = text_format
+         meta["text_format"] = text_format
+     if not compaction:
+@@ -9746,7 +9742,7 @@
+     task_error = _task_request_error(body)
+     if task_error:
+         return _anth_err(400, task_error, "invalid_request_error")
+-    if _compaction_alias(body):
++    if _compaction_signal(body):
+         output = body.get("output_config")
+         if output is not None and not isinstance(output, dict):
+             return _anth_err(400, "output_config must be an object", "invalid_request_error")
+@@ -9763,7 +9759,8 @@
+                 error = await _capture_summary_schema(request, spec, *path)
+             if error:
+                 return _anth_err(400, error, "invalid_request_error")
+-            body["response_format"] = formats[0]
++            if _compaction_alias(body):
++                body["response_format"] = formats[0]
+     model = body.get("model") or "muse"
+     stream = bool(body.get("stream"))
+     mid = f"msg_{uuid.uuid4().hex[:24]}"
+diff --git a/tests/test_compaction_http.py b/tests/test_compaction_http.py
+--- a/tests/test_compaction_http.py
++++ b/tests/test_compaction_http.py
+@@ -793,6 +793,74 @@
+         _assert_valid(protocol, stream, response, stored, reply)
+ 
+ 
++@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
++@pytest.mark.parametrize("protocol,field", [
++    ("responses", "response_format"),
++    ("anthropic", "output_format"),
++    ("anthropic", "response_format"),
++])
++def test_legacy_single_format_keeps_guide(gateway_env, monkeypatch, stream, protocol, field):
++    reply = "Objetivo: validar. Próxima ação: revisar."
++    response, stored = _run(
++        gateway_env, monkeypatch, protocol, stream, _events([reply]),
++        model="muse", request_kind="compaction", **{field: {"type": "json_object"}})
++    _assert_valid(protocol, stream, response, stored, reply)
++    prompt = gateway_env.recorded_chats[0]["prompt"]
++    assert prompt.count(server.COMPACTAO_GUIA) == 1
++    assert "Retorne somente JSON" not in prompt
++
++
++@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
++@pytest.mark.parametrize("model", ["muse", ALIAS], ids=["legacy", "alias"])
++@pytest.mark.parametrize("protocol,options,reason", [
++    pytest.param("anthropic", {"output_config": []}, "output_config must be an object",
++                 id="messages-invalid-config"),
++    pytest.param("anthropic", {"output_config": {"format": "json"}}, "must be an object",
++                 id="messages-invalid-format"),
++    pytest.param("anthropic", {"output_config": {"format": {"type": "text"}},
++                               "output_format": {"type": "json_object"}},
++                 "conflicting output formats", id="messages-config-and-output"),
++    pytest.param("anthropic", {"output_format": {"type": "json_object"},
++                               "response_format": {"type": "json_object"}},
++                 "conflicting output formats", id="messages-output-and-response"),
++    pytest.param("anthropic", {"output_config": {"format": {"type": "json_object"}},
++                               "response_format": {"type": "text"}},
++                 "conflicting output formats", id="messages-config-and-response"),
++    pytest.param("responses", {"text": {"format": {"type": "json_object"}},
++                               "response_format": {"type": "json_object"}},
++                 "conflicting output formats", id="responses-text-and-response"),
++    pytest.param("responses", {"response_format": {"type": "json_schema"}},
++                 "requires a schema object", id="responses-invalid-schema"),
++])
++def test_compaction_format_rejected_before_generation(
++        gateway_env, monkeypatch, stream, model, protocol, options, reason):
++    path, body = _request(protocol, stream)
++    body.update(options, model=model, request_kind="compaction")
++    opened, stored = [], []
++    original = gateway_env.open_session
++
++    async def open_session(self):
++        opened.append(True)
++        return await original(self)
++
++    monkeypatch.setattr(gateway_env, "open_session", open_session)
++    monkeypatch.setattr(server.responses_bridge, "remember_response",
++                        lambda *args: stored.append(args))
++
++    async def scenario():
++        async with _http_client() as http:
++            return await http.post(path, json=body)
++
++    response = asyncio.run(scenario())
++    assert response.status_code == 400
++    assert response.headers["content-type"].startswith("application/json")
++    error = response.json()["error"]
++    assert error["type"] == "invalid_request_error"
++    assert reason in error["message"]
++    assert not opened and not gateway_env.recorded_chats
++    assert not gateway_env.recorded_continues and not stored
++
++
+ def test_summary_json_object_rejects_array(gateway_env, monkeypatch):
+     response, stored = _run(gateway_env, monkeypatch, "chat", False,
+                             _events(['["PRIVATE"]']), response_format={"type": "json_object"})

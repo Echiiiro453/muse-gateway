@@ -36,7 +36,7 @@ DEFAULT_ROUNDS = 3
 DEFAULT_BASELINE_MS = 10500.0
 DEFAULT_TIMEOUT_S = 120.0
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_KEY_FILE = REPO_ROOT / "gateway-api-key.txt"
+DEFAULT_KEY_FILE = Path(os.getenv("MUSE_STATE_DIR") or REPO_ROOT) / "gateway-api-key.txt"
 
 
 @dataclass

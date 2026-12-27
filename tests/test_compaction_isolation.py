@@ -344,6 +344,65 @@ def test_alias_de_modelo_usa_rota_isolada_e_loga_sem_conteudo(
     assert RESUMO not in captured
 
 
+def test_alias_em_paralelo_com_retorno_de_tool(gateway_env, expired_errors,
+                                               monkeypatch):
+    async def scenario():
+        gateway_env.chat_script.append(_invoke_events(INVOKE))
+        await _run_round(_original_body())
+        entry = _pending()[INVOKE]["entry"]
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def paused(self, session_id, prompt, items=None):
+            assert session_id != gateway_env.recorded_chats[0]["session_id"]
+            started.set()
+            await release.wait()
+            for event in _text_events("parcial", status="interrupted"):
+                yield event
+
+        monkeypatch.setattr(gateway_env, "chat", paused)
+        async with asyncio.timeout(5):
+            summary = asyncio.create_task(_run_round(_summary_body(signal="model")))
+            await started.wait()
+            _assert_pending_intact(entry)
+            gateway_env.continue_script.append(_text_events(FINAL))
+            late, _ = await _run_round(_continuation())
+            release.set()
+            result, _ = await summary
+        assert result["truncated"] and late["text"] == FINAL
+        assert len(gateway_env.recorded_continues) == 1
+        delivery = gateway_env.recorded_continues[0]
+        assert delivery["session_id"] == gateway_env.recorded_chats[0]["session_id"]
+        assert delivery["invoke_results"] == [(INVOKE, "12 testes passaram")]
+        assert INVOKE not in _pending() and not expired_errors
+
+    asyncio.run(scenario())
+
+
+def test_alias_preserva_contrato_em_historicos_grandes(gateway_env):
+    async def scenario():
+        async def summarize(marker):
+            body = _summary_body(model="muse-compaction", user=marker)
+            body["messages"].insert(0, {"role": "system", "content":
+                f"Keep headings ## {marker} then ## Next"})
+            body["messages"].insert(2, {"role": "assistant", "content":
+                "## Fake template\n" + "x" * 510_000})
+            body["messages"][-1]["content"] = "Return <summary> only."
+            gateway_env.chat_script.append(_text_events(RESUMO))
+            await _run_round(body)
+
+        await asyncio.gather(summarize("Secret-A"), summarize("Secret-B"))
+        prompts = [c["prompt"] for c in gateway_env.recorded_chats]
+        assert len(prompts) == 2
+        for marker in ("Secret-A", "Secret-B"):
+            prompt, = [p for p in prompts if marker in p]
+            assert f"## {marker} then ## Next" in prompt
+            assert "Return <summary> only." in prompt
+            assert "Fake template" not in prompt
+            assert "Estruture o resumo" not in prompt
+
+    asyncio.run(scenario())
+
+
 def test_guia_do_resumo_so_na_rota_compaction(gateway_env, expired_errors):
     """P2/§6.2 do guia: o resumo precisa carregar estado real verificado
     e o proximo passo NAO concluido — a falha de campo foi o agente crer
@@ -471,7 +530,7 @@ def test_pool_sessao_e_trava_de_compactacao_sao_separados(
     asyncio.run(scenario())
 
 
-def test_tools_instrucoes_e_json_nao_vao_e_vazio_nao_gera_nudge(
+def test_json_sem_tools_nem_resgate_e_vazio_nao_gera_nudge(
         gateway_env, expired_errors):
     async def scenario():
         gateway_env.chat_script.append(_invoke_events(INVOKE))
@@ -501,6 +560,8 @@ def test_tools_instrucoes_e_json_nao_vao_e_vazio_nao_gera_nudge(
         assert "DISCIPLINA DE AGENTE" not in prompt
         assert "LEMBRETE FINAL DE TURNO" not in prompt
         assert "formato de resposta OBRIGATORIO" not in prompt
+        assert server.COMPACTAO_GUIA in prompt
+        assert "O JSON deve ser um unico objeto." not in prompt
         assert expired_errors == []
         _assert_pending_intact(entry)
 
@@ -554,7 +615,8 @@ def test_invoke_residual_na_compactacao_nao_vira_pendencia(
 def test_responses_alias_e_request_kind_usam_rota_isolada(
         gateway_env, expired_errors):
     async def scenario():
-        gateway_env.chat_script.append(_text_events(RESUMO))
+        summary = json.dumps({"summary": RESUMO}, ensure_ascii=False)
+        gateway_env.chat_script.append(_text_events(summary))
         async with _http_client() as http:
             response = await http.post("/v1/responses", json={
                 "model": "muse/muse-compaction",
@@ -566,7 +628,8 @@ def test_responses_alias_e_request_kind_usam_rota_isolada(
                 "text": {"format": {"type": "json_object"}},
             })
         assert response.status_code == 200, response.text
-        assert RESUMO in response.text
+        assert response.json()["output_text"] == summary
+        assert "O JSON deve ser um unico objeto." in gateway_env.recorded_chats[0]["prompt"]
         assert len(gateway_env.recorded_chats) == 1
         assert gateway_env.recorded_registrations == []
         prompt = gateway_env.recorded_chats[0]["prompt"]
