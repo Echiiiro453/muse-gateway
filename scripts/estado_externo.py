@@ -65,16 +65,18 @@ def private_parent(parent):
     $ErrorActionPreference='Stop'
     $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $allowed=@($sid,'S-1-5-18','S-1-5-32-544','S-1-3-0','S-1-3-4')
-    $acl=Get-Acl -LiteralPath $env:MUSE_CHECK_DIR
-    if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -notin $allowed){exit 1}
+    $acl=[IO.Directory]::GetAccessControl($env:MUSE_CHECK_DIR, 'Owner,Access')
+    if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -notin $allowed){exit 2}
     foreach($ace in $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])){
-      if($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $allowed){exit 1}
+      if($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $allowed){exit 3}
     }
     """
     check = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", code],
                            env=dict(os.environ, MUSE_CHECK_DIR=str(parent)),
                            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    require(check.returncode == 0, "ACL não privada ou ilegível na pasta da instância")
+    require(check.returncode != 2, "proprietário não autorizado na pasta da instância")
+    require(check.returncode != 3, "ACL permite acesso a terceiros na pasta da instância")
+    require(check.returncode == 0, "ACL ilegível na pasta da instância")
 
 
 def inspect_file(p):
