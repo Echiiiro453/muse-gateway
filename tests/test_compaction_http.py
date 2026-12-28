@@ -162,6 +162,7 @@ def _assert_invalid(protocol, stream, response, remembered, forbidden):
         assert response.status_code == 502, response.text
         payload = response.json()
         assert payload.get("error"), payload
+        assert not {"choices", "output", "output_text", "content", "stop_reason", "id"} & payload.keys()
         if protocol == "anthropic":
             assert payload.get("type") == "error"
         return
@@ -170,16 +171,17 @@ def _assert_invalid(protocol, stream, response, remembered, forbidden):
     frames = _sse_frames(response.text)
     assert frames, response.text
     types = [payload.get("type") or event for event, payload in frames]
+    assert "[DONE]" not in types
     if protocol == "chat":
-        assert any(payload.get("error") for _event, payload in frames)
-        choices = [choice for _event, payload in frames
-                   for choice in payload.get("choices") or []
-                   if isinstance(choice, dict)]
-        assert not any(choice.get("finish_reason") for choice in choices)
-        assert not any((choice.get("delta") or {}).get("content")
-                       for choice in choices)
+        assert frames[-1][1].get("error")
+        # No choices at all: neither assistant content nor a finish_reason.
+        assert not any(payload.get("choices") for _, payload in frames)
     elif protocol == "responses":
         assert types[-1] == "response.failed", types
+        failed = frames[-1][1]["response"]
+        assert failed["status"] == "failed" and failed["error"]
+        assert failed["output"] == [] and not failed.get("output_text")
+        assert "response.output_item.done" not in types
         assert "response.completed" not in types
         assert "response.incomplete" not in types
         assert not any(
@@ -189,7 +191,9 @@ def _assert_invalid(protocol, stream, response, remembered, forbidden):
             payload.get("text") for _event, payload in frames
             if payload.get("type") == "response.output_text.done")
     else:
-        assert "error" in types, types
+        assert types[-1] == "error", types
+        assert frames[-1][1]["error"]
+        assert "content_block_start" not in types
         assert "message_stop" not in types
         assert not any(
             (payload.get("delta") or {}).get("text")
@@ -280,7 +284,14 @@ def test_alias_resumo_valido_e_entregue_exato(
 
 
 @pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
-def test_falha_depois_do_ping(gateway_env, monkeypatch, protocol):
+@pytest.mark.parametrize("events,forbidden", [
+    pytest.param(_events([MSG[:19], MSG[19:38], MSG[38:]]), MSG[:19], id="fragmented"),
+    pytest.param(_events([]), "PRIVATE", id="empty"),
+    pytest.param(_events([PARCIAL], status="interrupted"), PARCIAL, id="interrupted"),
+    pytest.param(_events([PARCIAL], status="cancelled"), PARCIAL, id="cancelled"),
+    pytest.param(_events([PARCIAL], done=False, truncated=True), PARCIAL, id="truncated"),
+])
+def test_falha_depois_do_ping(gateway_env, monkeypatch, protocol, events, forbidden):
     original = server.chat_events
 
     async def ping(*args, **kwargs):
@@ -290,10 +301,9 @@ def test_falha_depois_do_ping(gateway_env, monkeypatch, protocol):
             yield item
 
     monkeypatch.setattr(server, "chat_events", ping)
-    response, stored = _run(gateway_env, monkeypatch, protocol, True,
-                            _events([MSG]))
+    response, stored = _run(gateway_env, monkeypatch, protocol, True, events)
     assert response.status_code == 200
-    _assert_invalid(protocol, True, response, stored, MSG)
+    _assert_invalid(protocol, True, response, stored, forbidden)
 
 
 @pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
@@ -359,6 +369,184 @@ def test_summary_json_unicode_escapes(gateway_env, monkeypatch, protocol, stream
     else:
         _assert_invalid(protocol, stream, response, stored, "PRIVATE")
         assert "invalid_summary_format" in response.text
+
+
+@pytest.mark.parametrize("protocol", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("stream,mode", [
+    pytest.param(False, "cancel", id="http-cancelado"),
+    pytest.param(True, "cancel", id="sse-cancelado"),
+    pytest.param(True, "disconnect", id="sse-desconectado"),
+    pytest.param(False, "send_failed", id="http-falha-envio"),
+    pytest.param(True, "send_failed", id="sse-falha-envio"),
+    pytest.param(False, "ok", id="http-entregue"),
+    pytest.param(True, "ok", id="sse-entregue"),
+])
+def test_cancelamento_envio_terminal(
+        gateway_env, tmp_path, monkeypatch, protocol, stream, mode):
+    """Só o envio ASGI do terminal autoriza sucesso e, em Responses, persistência."""
+    from muse.response_store import ResponseStore
+
+    delivered = mode == "ok"
+    spec = "2.3" if mode == "disconnect" else "2.4"
+    db = tmp_path / "r3.sqlite"
+    store = ResponseStore(db)
+    bridge = server.responses_bridge
+    monkeypatch.setattr(bridge, "_STORE", store)
+    path, body = _request(protocol, stream)
+    if protocol == "chat" and stream:
+        body["stream_options"] = {"include_usage": True}
+    reply = "Resumo final sintético R3"
+    gateway_env.chat_script.append(_events([reply]))
+    terminal = []
+    accepted = []
+    accepted_frames = []
+    writes = []
+    journal = []
+    metrics = server.state["metrics_history"] = []
+    monkeypatch.setattr(server, "_journal_append", journal.append)
+    pending = []
+    original = bridge.remember_response
+
+    def observe(rid, messages):
+        writes.append((rid, list(accepted)))
+        original(rid, messages)
+
+    monkeypatch.setattr(bridge, "remember_response", observe)
+
+    async def scenario():
+        reached = asyncio.Event()
+        blocked = asyncio.Event()
+        data = json.dumps(body).encode()
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": spec},
+            "method": "POST", "path": path, "query_string": b"",
+            "scheme": "http", "http_version": "1.1",
+            "headers": [(b"host", b"127.0.0.1"), (b"content-type", b"application/json"),
+                        (b"authorization", b"Bearer " + server.state["api_key"].encode())],
+        }
+
+        async def receive():
+            nonlocal data
+            if data is None:
+                if mode == "disconnect":
+                    await reached.wait()
+                    return {"type": "http.disconnect"}
+                await blocked.wait()
+            chunk, data = data, None
+            return {"type": "http.request", "body": chunk, "more_body": False}
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                assert msg["status"] == 200
+                return
+            raw = msg.get("body", b"")
+            if not raw:
+                return
+            if stream:
+                frames = _sse_frames(raw.decode())
+                last = {"chat": "[DONE]", "anthropic": "message_stop",
+                        "responses": "response.completed"}[protocol]
+                if not frames or frames[-1][0] != last:
+                    accepted_frames.extend(frames)
+                    return
+                rid = last
+                if protocol == "responses":
+                    response = frames[-1][1]["response"]
+                    rid = response["id"]
+            else:
+                response = json.loads(raw)
+                rid = response["id"]
+                if protocol == "chat":
+                    choice, = response["choices"]
+                    assert choice["finish_reason"] == "stop"
+                    assert choice["message"]["content"] == reply
+                elif protocol == "anthropic":
+                    assert response["stop_reason"] == "end_turn"
+                    assert response["content"] == [{"type": "text", "text": reply}]
+            if protocol == "responses":
+                assert response["status"] == "completed"
+                assert response["output_text"] == reply
+            terminal.append(rid)
+            pending.append(([e["ev"] for e in journal], len(metrics)))
+            reached.set()
+            if mode == "send_failed":
+                raise RuntimeError("terminal send failed")
+            if not delivered:
+                await blocked.wait()  # envio iniciado, ainda não aceito
+            if stream:
+                accepted_frames.extend(frames)
+            accepted.append(rid)
+
+        task = asyncio.create_task(server.app(scope, receive, send))
+        if mode == "cancel":
+            try:
+                await asyncio.wait_for(reached.wait(), timeout=5)
+            finally:
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif mode == "send_failed":
+            with pytest.raises(RuntimeError, match="terminal send failed"):
+                await asyncio.wait_for(task, timeout=5)
+        else:
+            await asyncio.wait_for(task, timeout=5)
+        assert len(terminal) == 1
+        assert pending == [(["start"], 0)]
+        assert [e["ev"] for e in journal] == ["start", "end"]
+        metric, = metrics
+        assert journal[0]["id"] == journal[1]["id"] == metric["turn_id"]
+        outcome, reason = {
+            "ok": ("success", "ok"),
+            "cancel": ("cancelled", "cancelled"),
+            "disconnect": ("cancelled", "cancelled"),
+            "send_failed": ("failure", "send_failed"),
+        }[mode]
+        for record in (journal[1], metric):
+            assert record["ok"] is delivered
+            assert record["outcome"] == outcome
+            assert record["reason"] == reason
+            assert record["terminal"] == "completed"  # provider, not delivery
+            assert record["client_acceptance"] == "unknown"
+        rid = terminal[0]
+        assert accepted == ([rid] if delivered else [])
+        if stream:
+            names = [name for name, _ in accepted_frames]
+            finishes = [choice["finish_reason"] for _, frame in accepted_frames
+                        for choice in frame.get("choices", []) if choice.get("finish_reason")]
+            stops = [frame["delta"]["stop_reason"] for name, frame in accepted_frames
+                     if name == "message_delta" and frame["delta"].get("stop_reason")]
+            assert finishes == (["stop"] if delivered and protocol == "chat" else [])
+            assert stops == (["end_turn"] if delivered and protocol == "anthropic" else [])
+            for api, end in (("chat", "[DONE]"), ("anthropic", "message_stop"),
+                             ("responses", "response.completed")):
+                assert names.count(end) == int(delivered and api == protocol)
+            if protocol == "chat" and delivered:
+                assert accepted_frames[-3][1]["choices"][0]["finish_reason"] == "stop"
+                assert accepted_frames[-2][1]["usage"]
+                assert names[-1] == "[DONE]"
+        if protocol != "responses":
+            assert not writes
+            return
+        if not delivered:
+            assert store.get(rid) is None, "resumo persistido antes do envio terminal"
+            assert not writes
+            async with _http_client() as http:
+                retry = await http.post(path, json={"model": "muse", "input": "Continuar",
+                                                   "previous_response_id": rid})
+                assert retry.status_code == 400
+        else:
+            assert writes == [(rid, [rid])]
+            assert store.get(rid)[-1]["content"] == reply
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        store.close()
+    reopened = ResponseStore(db)
+    try:
+        assert (reopened.get(terminal[0]) is not None) == (delivered and protocol == "responses")
+    finally:
+        reopened.close()
 
 
 def test_summary_responses_serialized_before_store(gateway_env, monkeypatch):
@@ -1041,12 +1229,19 @@ def test_summary_json_object_rejects_array(gateway_env, monkeypatch):
     _assert_invalid("chat", False, response, stored, "PRIVATE")
 
 
-def test_limite_de_memoria(gateway_env, monkeypatch):
-    monkeypatch.setattr(server, "_SUMMARY_MAX_CHARS", 5)
-    response, stored = _run(gateway_env, monkeypatch, "chat", False,
-                            _events(["123", "456"]))
-    _assert_invalid("chat", False, response, stored, "123")
-    assert "summary_too_large" in response.text
+@pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
+@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
+@pytest.mark.parametrize("overflow", [False, True], ids=["exact", "one-over"])
+def test_limite_de_memoria(gateway_env, monkeypatch, protocol, stream, overflow):
+    assert server._SUMMARY_MAX_CHARS == 512 * 1024
+    prefix = "x" * (server._SUMMARY_MAX_CHARS - 1)
+    fragments = [prefix, "á"] + (["!"] if overflow else [])
+    response, stored = _run(gateway_env, monkeypatch, protocol, stream, _events(fragments))
+    if overflow:
+        _assert_invalid(protocol, stream, response, stored, "x" * 32)
+        assert "summary_too_large" in response.text
+    else:
+        _assert_valid(protocol, stream, response, stored, prefix + "á")
     assert not any(lock.locked() for lock in server.state["conv_locks"].values())
 
 
@@ -1061,6 +1256,91 @@ def test_reset_antes_do_primeiro_delta_sem_reenvio():
         assert error.value.kind == "outcome_unknown"
         assert len(harness.sends) == 1
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
+@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
+def test_alias_reset_na_rota_sem_reenvio(gateway_env, monkeypatch, protocol, stream):
+    """Keep the real chat_once -> chat -> _send path behind the HTTP adapter."""
+    from test_recuperacao_estabilidade import (
+        SID, TransportHarness, _reset, _chunk, _text_ev, _done_ev)
+
+    # A retry would consume this second script and turn a reset into success.
+    retry = [_chunk(_text_ev("UNEXPECTED_RETRY"), _done_ev())]
+    harness = TransportHarness([[_reset()], retry])
+    stored = []
+
+    async def open_session():
+        return SID
+
+    monkeypatch.setattr(harness.client, "open_session", open_session)
+    monkeypatch.setattr(server, "MuseClient", lambda *a, **kw: harness.client)
+    monkeypatch.setattr(server.responses_bridge, "remember_response",
+                        lambda *args: stored.append(args))
+    path, body = _request(protocol, stream)
+
+    async def scenario():
+        async with _http_client() as http:
+            return await http.post(path, json=body)
+
+    response = asyncio.run(scenario())
+    assert len(harness.sends) == 1 and list(harness.scripts) == [retry]
+    assert not harness.invoke_posts and not gateway_env.recorded_continues
+    _assert_invalid(protocol, stream, response, stored, "UNEXPECTED_RETRY")
+    assert "outcome_unknown" in response.text
+    assert not any(lock.locked() for lock in server.state["conv_locks"].values())
+
+
+@pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic"])
+@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
+def test_cancelamento_asgi_com_texto_pendente(gateway_env, monkeypatch, protocol, stream):
+    """Cancel the caller after a partial delta, before the provider terminal."""
+    app, sent, stored, starts, closed = server.app, [], [], [], []
+    metrics = server.state["metrics_history"] = []
+    path, body = _request(protocol, stream)
+    blocked = asyncio.Event()
+
+    async def capture(scope, receive, send):
+        async def record(message):
+            if message["type"] == "http.response.body":
+                sent.append(message.get("body", b""))
+            await send(message)
+        await app(scope, receive, record)
+
+    async def pause(self, session_id, prompt, items=None):
+        starts.append(session_id)
+        try:
+            yield _events([PARCIAL])[0]
+            blocked.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.append(session_id)
+
+    monkeypatch.setattr(server, "app", capture)
+    monkeypatch.setattr(gateway_env, "chat", pause)
+    monkeypatch.setattr(server.responses_bridge, "remember_response",
+                        lambda *args: stored.append(args))
+
+    async def scenario():
+        async with _http_client() as http:
+            task = asyncio.create_task(http.post(path, json=body))
+            try:
+                await asyncio.wait_for(blocked.wait(), 5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+    asyncio.run(scenario())
+    wire = b"".join(sent).decode()
+    assert len(starts) == 1 and closed == starts
+    assert not stored and not gateway_env.recorded_continues
+    assert PARCIAL not in wire
+    for marker in ("[DONE]", "response.completed", "message_stop", "response.output_text.delta",
+                   "content_block_delta", '"finish_reason":"stop"'):
+        assert marker not in wire
+    assert not metrics[-1]["ok"] and metrics[-1]["outcome"] == "cancelled"
+    assert not any(lock.locked() for lock in server.state["conv_locks"].values())
 
 
 def test_cancelamento_na_fila_sem_geracao(gateway_env, monkeypatch):
@@ -1238,6 +1518,94 @@ def test_diagnostico_sem_stdout_e_sem_conteudo(gateway_env, tmp_path, monkeypatc
     assert end["id"] == summary["turn_id"] and not end["ok"]
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
+@pytest.mark.parametrize("failure", ["fragmented", "empty", "interrupted"])
+def test_responses_continuity_by_id_after_summary(gateway_env, tmp_path, monkeypatch,
+                                                  stream, failure):
+    """Exercise the real previous_response_id path without resending the history."""
+    from muse.response_store import ResponseStore
+
+    facts = ("OBJ-41", "DEC-53", "changed-77.py", "NEXT-89")
+    contract = "Keep these headings in order, verbatim:\n## Decisions\n## Next steps"
+    delimiters = "Return only <handoff>...</handoff>. Do not translate the headings."
+    summary = ("<handoff>\n## Decisions\nVALID-RESULT-62: OBJ-41 DEC-53\n"
+               "## Next steps\nchanged-77.py NEXT-89\n</handoff>")
+    invalid = {
+        "fragmented": _events([MSG[:19], MSG[19:38], MSG[38:]]),
+        "empty": _events([]),
+        "interrupted": _events([PARCIAL], status="interrupted"),
+    }
+
+    async def scenario():
+        async with _http_client() as http:
+            async def post(events, **request):
+                gateway_env.chat_script.append(events)
+                return await http.post("/v1/responses", json=request)
+
+            # The obsolete template and the filler must be trimmed, not the contract.
+            history = [{"role": "user", "content": "Plano de trabalho"},
+                       {"role": "assistant", "content": "## Obsolete\n" + "x" * 510_000},
+                       {"role": "user", "content": " ".join(facts) + "\n" + delimiters}]
+            valid = await post(_events([summary]), model=ALIAS, instructions=contract,
+                               input=history, stream=stream)
+            assert valid.status_code == 200
+            if stream:
+                event, data = _sse_frames(valid.text)[-1]
+                assert event == "response.completed"
+                result = data["response"]
+            else:
+                result = valid.json()
+            assert result["status"] == "completed"
+            good_id = result["id"]
+            saved = store.get(good_id)
+            assert saved[-1] == {"role": "assistant", "content": summary}
+            original = gateway_env.recorded_chats[0]["prompt"]
+            assert "## Obsolete" not in original and "x" * 1000 not in original
+            assert original.count(contract) == original.count(delimiters) == 1
+            assert original.index(contract) < original.index(delimiters)
+            assert server.COMPACTAO_GUIA not in original
+            assert all(fact in original for fact in facts)
+            assert "VALID-RESULT-62" not in original
+
+            async def follow_up():
+                response = await post(_events(["OK"]), model="muse",
+                                      previous_response_id=good_id, input="Continuar")
+                assert response.status_code == 200
+                prompt = gateway_env.recorded_chats[-1]["prompt"]
+                assert prompt.count(summary) == 1
+                handoff = prompt.split("<handoff>\n", 1)[1].split("\n</handoff>", 1)[0]
+                assert all(fact in handoff for fact in facts)
+                assert prompt.index(summary) < prompt.rindex("Continuar")
+                assert MSG not in prompt and PARCIAL not in prompt
+
+            await follow_up()
+            failed = await post(invalid[failure], model=ALIAS, previous_response_id=good_id,
+                                input="Compactar de novo", stream=stream)
+            assert MSG not in failed.text and PARCIAL not in failed.text
+            if stream:
+                event, data = _sse_frames(failed.text)[-1]
+                assert event == "response.failed"
+                bad_id = data["response"]["id"]
+                assert store.get(bad_id) is None
+                reuse = await http.post("/v1/responses", json={
+                    "model": "muse", "previous_response_id": bad_id, "input": "Continuar"})
+                assert reuse.status_code == 400
+                assert "previous_response_id" in reuse.json()["error"]["message"]
+            else:
+                assert failed.status_code == 502 and "id" not in failed.json()
+            assert store.get(good_id) == saved
+            await follow_up()
+            assert len(gateway_env.recorded_chats) == 4
+            assert not gateway_env.recorded_continues
+
+    store = ResponseStore(tmp_path / "synthetic.db")
+    monkeypatch.setattr(server.responses_bridge, "_STORE", store)
+    try:
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
 def test_perfil_v2_sintetico_preparo_aplicacao_e_fallback(gateway_env, tmp_path,
                                                           monkeypatch):
     """Emula a escolha documentada do modelo; não executa o Desktop."""
@@ -1270,19 +1638,36 @@ def test_perfil_v2_sintetico_preparo_aplicacao_e_fallback(gateway_env, tmp_path,
                     "model": model, "messages": messages})
 
             request = history + [{"role": "user", "content": "Generate summary."}]
-            prepared = await ask(cfg, request, facts, compact=True)
+            handoff = "Resumo preparado #62: " + facts
+            prepared = await ask(cfg, request, handoff, compact=True)
+            assert prepared.status_code == 200
+            assert prepared.json()["model"] == "muse-compaction"
             assert hist[-1]["signal"] == "model=muse-compaction"
+            assert hist[-1]["route"] == "compaction" and hist[-1]["ok"]
+            assert hist[-1]["client_acceptance"] == "unknown"
             assert facts in gateway_env.recorded_chats[-1]["prompt"]
+            assert handoff not in gateway_env.recorded_chats[-1]["prompt"]
             summary = prepared.json()["choices"][0]["message"]
+            assert summary == {"role": "assistant", "content": handoff}
             for agents in ({}, {"compaction": {"model": "muse/missing"}}):
                 fallback = dict(cfg, agents=agents)
-                assert (await ask(fallback, history, "normal", compact=True)).status_code == 200
+                normal = await ask(fallback, history, "normal", compact=True)
+                assert normal.status_code == 200 and normal.json()["model"] == "muse"
                 assert hist[-1]["route"] == "normal"
+                assert handoff not in gateway_env.recorded_chats[-1]["prompt"]
             applied = [summary, {"role": "user", "content": "Continuar"}]
-            assert (await ask(cfg, applied, MSG, compact=True)).status_code == 502
             assert (await ask(cfg, applied, "normal")).status_code == 200
             assert hist[-1]["route"] == "normal"
-            assert facts in gateway_env.recorded_chats[-1]["prompt"]
+            before_rejection = gateway_env.recorded_chats[-1]["prompt"]
+            assert before_rejection.count(handoff) == 1
+            rejected = await ask(cfg, applied, MSG, compact=True)
+            assert rejected.status_code == 502 and "choices" not in rejected.json()
+            assert hist[-1]["signal"] == "model=muse-compaction"
+            assert hist[-1]["route"] == "compaction" and not hist[-1]["ok"]
+            assert hist[-1]["reason"] == "provider_failure_text"
+            assert (await ask(cfg, applied, "normal")).status_code == 200
+            assert hist[-1]["route"] == "normal"
+            assert gateway_env.recorded_chats[-1]["prompt"] == before_rejection
             assert MSG not in gateway_env.recorded_chats[-1]["prompt"]
 
     asyncio.run(scenario())

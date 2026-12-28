@@ -227,6 +227,37 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(data["agents"],
                                  {"compaction": {"model": "muse/muse-compaction"}})
 
+    def test_v2_then_v1_preserve_coexisting_json_and_jsonc(self):
+        # First install: inspect the actual profile, not config_for's return value.
+        profile, active = app.save_config(self.folder, 2, self.state, 18082)
+        self.assertTrue(active)
+        v2 = json.loads(profile.read_bytes())
+        self.assertEqual(set(v2["providers"]["muse"]["models"]), {"muse", "muse-compaction"})
+        self.assertEqual(v2["agents"]["compaction"]["model"], "muse/muse-compaction")
+
+        # Operator changes the agent and adds a second configuration.
+        v2["agents"]["compaction"]["model"] = "other/summary"
+        jsonc = self.folder / "config.jsonc"
+        originals = {
+            profile: (json.dumps(v2, indent=2).replace("\n", "\r\n") + "\r\n").encode(),
+            jsonc: b'// keep comment\r\n{"custom": true,}\r\n',
+        }
+        for path, raw in originals.items():
+            path.write_bytes(raw)
+
+        fragment, active = app.save_config(self.folder, 2, self.state, 18082)
+        self.assertFalse(active)
+        self.assertIn("CONFLITO DETECTADO", fragment.read_text(encoding="utf-8"))
+        legacy, active = app.save_config(self.folder, 1, self.state, 18082)
+        self.assertFalse(active)
+        v1 = json.loads(legacy.read_bytes())
+        self.assertEqual(set(v1), {"provider"})
+        self.assertEqual(set(v1["provider"]["muse"]["models"]), {"muse"})
+        self.assertIn("options", v1["provider"]["muse"])
+        self.assertEqual(set(self.folder.iterdir()), {profile, jsonc, fragment, legacy})
+        for path, raw in originals.items():
+            self.assertEqual(path.read_bytes(), raw)
+
     def test_v2_compaction_limits_are_independent_copies(self):
         data = app.config_for(2, self.state, 18081)
         models = data["providers"]["muse"]["models"]
@@ -394,6 +425,8 @@ class SetupTests(unittest.TestCase):
         corpo = json.dumps(app.config_for(2, self.state, 18081)) + "\n"
         self.assertIn("CONFLITO DETECTADO", app.fragment_for(2, corpo, "conflict"))
         self.assertIn("Sem conflito detectado", app.fragment_for(2, corpo, "none"))
+        for notice in (normal, app.fragment_for(2, corpo, "none")):
+            self.assertIn("muse/muse não ativa a rota isolada", notice)
         self.assertIn("AVISO de conflito", app.fragment_for(2, corpo, "???"))
         self.assertNotIn("CONFLITO", app.config_notice(2, True, "conflict"))
         self.assertNotIn("CONFLITO", app.config_notice(1, False, "conflict"))

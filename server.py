@@ -48,6 +48,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse, JSONResponse, Response
+from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from muse.client import (MuseClient, MuseError, _ws_alive,
@@ -639,6 +640,9 @@ class GatewayGuard:
                     raise _BodyTooLarge()
             return msg
 
+        # StreamingResponse may return normally after http.disconnect.
+        # Only the terminal's post-send callback can confirm local delivery.
+        undelivered = "cancelled"
         try:
             await self.app(scope, limited_receive, send_com_rid)
         except _BodyTooLarge:
@@ -649,6 +653,13 @@ class GatewayGuard:
                                  anthropic=anthropic, request_id=rid)
             except Exception:
                 pass
+        except Exception:
+            undelivered = "send_failed"
+            raise
+        finally:
+            finish = scope.pop("muse.finish_summary", None)
+            if finish is not None:
+                finish(False, undelivered)
 
     @staticmethod
     async def _deny(send, code: int, msg: str,
@@ -8535,16 +8546,25 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             reason = result.get("turn_reason") or ("ok" if ok else "error")
             if not compaction and ok and _failure_text(result.get("text") or ""):
                 reason = "suspect_failure_text"
-            outcome = ("success" if ok else "cancelled" if reason == "cancelled"
-                       else "failure")
             terminal = "finished" if ok else "aborted"
             if compaction:
                 terminal = "completed" if result.get("summary_terminal") else "incomplete"
-            diagnostics.update(reason=reason, outcome=outcome, terminal=terminal)
-            _journal_append({"ev": "end", "id": turn_id, "ts": time.time(),
-                             "ok": ok, **diagnostics})
-            _metrics_turn(turn_id, _t_start, ok, protocol, session, pck,
-                          diagnostics=diagnostics)
+
+            def finish(success, reason):
+                outcome = ("success" if success else "cancelled" if reason == "cancelled"
+                           else "failure")
+                diagnostics.update(reason=reason, outcome=outcome, terminal=terminal)
+                _journal_append({"ev": "end", "id": turn_id, "ts": time.time(),
+                                 "ok": success, **diagnostics})
+                _metrics_turn(turn_id, _t_start, success, protocol, session, pck,
+                              diagnostics=diagnostics)
+
+            # Keep only telemetry metadata until the adapter sends the terminal.
+            # The provider terminal and cost are already known at this point.
+            if ok and compaction and "muse.request_id" in scope:
+                scope["muse.finish_summary"] = finish
+            else:
+                finish(ok, reason)
             # Resumo iniciado tem custo mesmo se descartado pelo validador.
             if (_drop_commentary_enabled()
                     and result.get("saw_commentary")
@@ -8975,6 +8995,20 @@ async def oa_chat(request: Request):
         # ignoram campos extras no objeto de resposta
         response["metadata"] = {"gateway_json_unsatisfied": True}
     response.update(_gateway_turn_fields(result))
+    return _after_summary_send(request, response)
+
+
+async def _summary_sent(scope):
+    """ASGI accepted the terminal. Remote client acceptance is still unknown."""
+    finish = scope.pop("muse.finish_summary", None)
+    if finish is not None:
+        finish(True, "ok")
+
+
+def _after_summary_send(request, response):
+    scope = getattr(request, "scope", {})
+    if "muse.finish_summary" in scope:
+        return JSONResponse(response, background=BackgroundTask(_summary_sent, scope))
     return response
 
 
@@ -9031,8 +9065,8 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
                 "function": {"name": c["name"],
                              "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}]}
             yield _sse(_oa_chunk(cid, model, delta))
-        yield _sse(_oa_chunk(cid, model, {}, "tool_calls",
-                             extra=_gateway_turn_fields(result)))
+        finish_frame = _sse(_oa_chunk(cid, model, {}, "tool_calls",
+                                      extra=_gateway_turn_fields(result)))
     else:
         extra = _gateway_turn_fields(result)
         if result.get("json_unsatisfied"):
@@ -9042,18 +9076,29 @@ async def _oa_stream(request: Request, body: dict, model: str, include_usage: bo
         # overflow da revisao idem, consistente com json_object).
         finish = "length" if (result.get("truncated")
                               or result.get("review_overflow")) else "stop"
-        yield _sse(_oa_chunk(cid, model, {}, finish, extra=extra))
+        finish_frame = _sse(_oa_chunk(cid, model, {}, finish, extra=extra))
+    # Keep SSE frame boundaries, but don't commit a summary's stop before
+    # the send containing [DONE]. Optional usage belongs between the two.
+    summary = result.get("summary_reason") == "ok"
+    if not summary:
+        yield finish_frame
+    usage_frame = ""
     if include_usage:
         # em JSON mode o output e o texto FINAL validado (delta unico
         # bufferizado), nao o lixo pre-rescate somado ao rescate
         usage_text = text if (_json_spec_from_body(body, "openai")
                               and not calls) else emitted_text
-        yield ("data: " + json.dumps({
+        usage_frame = ("data: " + json.dumps({
             "id": cid, "object": "chat.completion.chunk",
             "created": int(time.time()), "model": model, "choices": [],
             "usage": _usage_openai(result, usage_text, calls)})
             + "\n\n")
-    yield "data: [DONE]\n\n"
+        if not summary:
+            yield usage_frame
+    done = "data: [DONE]\n\n"
+    yield (finish_frame + usage_frame + done) if summary else done
+    # StreamingResponse resumes the generator only after send() returns.
+    await _summary_sent(getattr(request, "scope", {}))
 
 
 def _oa_chunk(cid: str, model: str, delta: dict, finish: str | None = None,
@@ -9657,12 +9702,26 @@ async def responses_api(request: Request):
     _mark_responses_truncated(response, result)
     _apply_responses_text_format(response, meta, result)
     response.update(_gateway_turn_fields(result))
-    # Render a summary before making its previous_response_id reusable.
-    rendered = JSONResponse(response) if compaction else response
+    if compaction:
+        # JSONResponse chama o callback somente depois que send(body) retorna.
+        # Cancelamento ou erro de envio não deve publicar previous_response_id.
+        return JSONResponse(response, background=BackgroundTask(
+            _remember_sent_summary, request.scope, meta["response_id"], chat["messages"], text, calls))
     responses_bridge.remember_response(
         meta["response_id"],
         responses_bridge.messages_for_store(chat["messages"], text, calls))
-    return rendered
+    return response
+
+
+async def _remember_sent_summary(scope, response_id, messages, text, calls):
+    """Grava após aceite pelo ASGI, sem inferir confirmação de leitura remota."""
+    await _summary_sent(scope)
+    try:
+        responses_bridge.remember_response(
+            response_id, responses_bridge.messages_for_store(messages, text, calls))
+    except Exception:
+        # O terminal já saiu. Nunca emitir outro evento ou expor dados do turno.
+        _responses_warn("falha ao persistir resumo após envio")
 
 
 async def _resp_stream(request: Request, chat: dict, meta: dict):
@@ -9680,7 +9739,13 @@ async def _resp_stream(request: Request, chat: dict, meta: dict):
             responses_bridge.messages_for_store(
                 chat["messages"], text, calls))
 
-    meta["on_complete"] = _store
+    compaction = _compaction_signal(chat) is not None
+    # O bridge chama on_complete ANTES do yield do terminal. Conserve essa
+    # ordem apenas no fluxo normal, inclusive para resultados de ferramentas.
+    if compaction:
+        meta.pop("on_complete", None)
+    else:
+        meta["on_complete"] = _store
     gen = responses_bridge.response_stream_events(
         agen, result, meta, estimator=estimate_tokens)
     # Eventos de call ficam retidos ate o completed: so no fim da
@@ -9728,6 +9793,12 @@ async def _resp_stream(request: Request, chat: dict, meta: dict):
                             "event: response.completed\ndata: ")
                            + json.dumps(payload, ensure_ascii=False)
                            + "\n\n")
+                    # StreamingResponse só pede o próximo evento após send
+                    # retornar. Cancelamento, aclose e falha pulam a gravação.
+                    if compaction and not truncado and response.get("status") == "completed":
+                        await _remember_sent_summary(
+                            request.scope, meta["response_id"], chat["messages"],
+                            meta["final_text"], calls)
                 else:
                     yield event
                 continue
@@ -9853,12 +9924,12 @@ async def anthropic_messages(request: Request):
             else "max_tokens" if (result.get("truncated")
                                   or result.get("review_overflow"))
             else "end_turn")
-    return {
+    return _after_summary_send(request, {
         "id": mid, "type": "message", "role": "assistant", "model": model,
         "content": content, "stop_reason": stop, "stop_sequence": None,
         "usage": _usage_anthropic(result, text, calls),
         **_gateway_turn_fields(result),
-    }
+    })
 
 
 async def _anth_stream(request: Request, body: dict, model: str, mid: str):
@@ -9945,12 +10016,18 @@ async def _anth_stream(request: Request, body: dict, model: str, mid: str):
                    else "max_tokens" if (result.get("truncated")
                                          or result.get("review_overflow"))
                    else "end_turn")
-    yield ev("message_delta", {
+    final_delta = ev("message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
         "usage": _usage_anthropic(result, emitted_text, calls),
         **_gateway_turn_fields(result)})
-    yield ev("message_stop", {"type": "message_stop"})
+    message_stop = ev("message_stop", {"type": "message_stop"})
+    if result.get("summary_reason") == "ok":
+        yield final_delta + message_stop
+    else:
+        yield final_delta
+        yield message_stop
+    await _summary_sent(getattr(request, "scope", {}))
 
 
 def _collect_text_blocks(content, parts: list[str], depth: int = 0) -> None:

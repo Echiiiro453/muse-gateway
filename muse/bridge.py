@@ -989,6 +989,16 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
                         kept.append(p[-real_budget:])
                     break
             kept.reverse()
+            if summary and len(kept) < len(real_parts):
+                # A large intermediate block can leave room for the opening
+                # request. Never evict recent evidence or split the contract.
+                gap = "[Earlier conversation omitted in part; do not infer missing results.]"
+                remaining = real_budget - used - len(gap) - 2
+                if remaining >= 0:
+                    kept.insert(0, gap)
+                    opening = real_parts[0]
+                    if opening.startswith("[user]\n") and len(opening) + 2 <= remaining:
+                        kept.insert(0, opening)
             if instruction:
                 kept.append(instruction)
     body_keep = "\n\n".join(kept)[:body_budget]

@@ -143,6 +143,8 @@ o fragmento exibem **CONFLITO DETECTADO** quando encontram uma seleção fora de
 `muse/`, sem mostrar seu valor. Se não houver conflito, o aviso é diferente.
 Arquivos ilegíveis ou acima de 2 MiB e configurações personalizadas exigem
 conferência manual. A verificação local não resolve sobreposições do projeto.
+Mesmo sem conflito com outro provedor, `muse/muse` sem sinal explícito
+continua na rota normal. Confira o modelo recebido antes de concluir a migração.
 Guarde uma cópia do original. Se `providers.muse` já está funcionando,
 mescle **só** as duas entradas abaixo, preservando comentários, limites do
 modelo real, referências de chave e demais opções. Não duplique chaves.
@@ -202,7 +204,10 @@ o retorno ao modelo da sessão se o agente não for resolvido.
    O Gateway gera esse valor por requisição e ignora o cabeçalho enviado pelo cliente.
    A associação vale também após ping SSE e cancelamento. Rejeições anteriores
    ao início do turno, como falha de autenticação, não geram métrica de turno.
-   `terminal` descreve o fluxo, `outcome` e `reason` a avaliação local.
+   `terminal` descreve o fluxo do provedor. Mesmo com `terminal=completed`,
+   o envio pode ser cancelado (`reason=cancelled`) ou falhar (`send_failed`).
+   O Gateway só registra sucesso local após o envio do terminal pelo ASGI.
+   Em Responses, só então o resumo pode ser salvo para `previous_response_id`.
    `client_acceptance=unknown`: só os eventos do cliente confirmam o aceite.
 
 ## Limites operacionais
@@ -213,6 +218,9 @@ o retorno ao modelo da sessão se o agente não for resolvido.
   pode aguardar ou receber o erro normal de pool ocupado.
 - Como cada resumo usa sessao nova, o pedido precisa trazer o historico
   que deve ser resumido; a rota nao le a sessao principal para completa-lo.
+  Se o histórico exceder o teto, o Gateway prioriza as instruções de sistema,
+  o pedido final e os blocos recentes. Se houver espaço, sinaliza a omissão
+  e mantém a primeira mensagem de usuário inteira quando ela abre o histórico.
 - Uma geração por pedido, sem reenvio após reset. O Gateway retém até
   524288 caracteres por resumo, mantendo os pings. Exige `delta.message_done`
   com `completed`; descarta saídas vazias, cortadas, acima do teto ou iguais

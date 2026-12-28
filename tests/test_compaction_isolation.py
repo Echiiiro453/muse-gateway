@@ -344,57 +344,150 @@ def test_alias_de_modelo_usa_rota_isolada_e_loga_sem_conteudo(
     assert RESUMO not in captured
 
 
+@pytest.mark.parametrize("terminal", ["completed", "interrupted"])
+@pytest.mark.parametrize("return_during_summary", [True, False], ids=["during", "after"])
 def test_alias_em_paralelo_com_retorno_de_tool(gateway_env, expired_errors,
-                                               monkeypatch):
+                                               monkeypatch, terminal, return_during_summary):
     async def scenario():
         gateway_env.chat_script.append(_invoke_events(INVOKE))
-        await _run_round(_original_body())
+        first, _ = await _run_round(_original_body())
+        assert [call["id"] for call in first["calls"]] == [INVOKE]
+        main_sid = gateway_env.recorded_chats[0]["session_id"]
         entry = _pending()[INVOKE]["entry"]
         started, release = asyncio.Event(), asyncio.Event()
+        summary_body = _summary_body(signal="model")
+        key = server.compute_conv_key(_original_body(), "openai")
+        assert key == server.compute_conv_key(summary_body, "openai")
+        original_chat = gateway_env.chat
+        gateway_env.chat_script.append(_text_events(RESUMO, status=terminal))
 
         async def paused(self, session_id, prompt, items=None):
-            assert session_id != gateway_env.recorded_chats[0]["session_id"]
-            started.set()
-            await release.wait()
-            for event in _text_events("parcial", status="interrupted"):
+            async for event in original_chat(self, session_id, prompt, items):
+                if not started.is_set():
+                    started.set()
+                    await release.wait()
                 yield event
 
         monkeypatch.setattr(gateway_env, "chat", paused)
         async with asyncio.timeout(5):
-            summary = asyncio.create_task(_run_round(_summary_body(signal="model")))
-            await started.wait()
-            _assert_pending_intact(entry)
-            gateway_env.continue_script.append(_text_events(FINAL))
-            late, _ = await _run_round(_continuation())
-            release.set()
-            result, _ = await summary
-        assert result["truncated"] and late["text"] == FINAL
+            summary = asyncio.create_task(_run_round(summary_body))
+            try:
+                await started.wait()
+                assert gateway_env.recorded_chats[1]["session_id"] != main_sid
+                assert _pool_entries()["conv:" + key] is entry
+                assert _pool_entries()["compact:" + key] is not entry
+                assert server.state["conv_locks"]["compact:" + key].locked()
+                if not return_during_summary:
+                    release.set()
+                    await summary
+                _assert_pending_intact(entry)
+                assert not gateway_env.recorded_continues
+                gateway_env.continue_script.append(_text_events("Entrega confirmada."))
+                late, _ = await _run_round(_continuation())
+                assert late["text"] == "Entrega confirmada."
+                assert INVOKE not in _pending() and INVOKE not in entry.pending_invoke_ids
+                delivery, = gateway_env.recorded_continues
+                assert delivery["session_id"] == main_sid
+                assert delivery["invoke_results"] == [(INVOKE, "12 testes passaram")]
+
+                # The duplicate uses flattened history, never a second continue_turn.
+                gateway_env.chat_script.append(_text_events("Histórico recebido."))
+                duplicate, _ = await _run_round(_continuation())
+                assert duplicate["text"] == "Histórico recebido."
+                assert len(gateway_env.recorded_continues) == 1
+                assert summary.done() == (not return_during_summary)
+            finally:
+                release.set()
+                result, _ = await summary
+            await _drain_bg()
+        assert result["truncated"] == (terminal == "interrupted")
+        if terminal == "completed":
+            assert result["text"] == RESUMO
+        assert len(gateway_env.recorded_chats) == 3
         assert len(gateway_env.recorded_continues) == 1
-        delivery = gateway_env.recorded_continues[0]
-        assert delivery["session_id"] == gateway_env.recorded_chats[0]["session_id"]
-        assert delivery["invoke_results"] == [(INVOKE, "12 testes passaram")]
+        assert not server.state["conv_locks"]["compact:" + key].locked()
         assert INVOKE not in _pending() and not expired_errors
 
     asyncio.run(scenario())
 
 
-def test_alias_preserva_contrato_em_historicos_grandes(gateway_env):
+def test_corte_preserva_contrato_inteiro_ou_rejeita():
+    system = "Use headings ## Findings then ## Next, without translation."
+    request = "Wrap the entire summary in <handoff> and </handoff>."
+    required = [{"role": "system", "text": system}, {"role": "user", "text": request}]
+    expected = server.bridge.flatten(required, summary=True)
+    history = [required[0], {"role": "assistant", "text": "## Obsolete" * 100}, required[1]]
+    assert server.bridge.flatten(history, max_chars=len(expected), summary=True) == expected
+    with pytest.raises(ValueError, match="summary instructions exceed context"):
+        server.bridge.flatten(history, max_chars=len(expected) - 1, summary=True)
+
+
+def test_alias_preserva_contrato_em_historicos_grandes(gateway_env, monkeypatch):
     async def scenario():
-        async def summarize(marker):
-            body = _summary_body(model="muse-compaction", user=marker)
+        facts = {"Secret-A": "Aprovado lote 713 em norte.py",
+                 "Secret-B": "Cancelado lote 829 em sul.py"}
+        active = {}
+        both_started, release = asyncio.Event(), asyncio.Event()
+        original_chat = gateway_env.chat
+
+        async def paused(self, session_id, prompt, items=None):
+            first = True
+            async for event in original_chat(self, session_id, prompt, items):
+                if first:
+                    first = False
+                    assert session_id not in active
+                    active[session_id] = prompt
+                    try:
+                        if len(active) == 2:
+                            both_started.set()
+                        await release.wait()
+                    finally:
+                        del active[session_id]
+                yield event
+
+        monkeypatch.setattr(gateway_env, "chat", paused)
+        tasks = {}
+        for marker, fact in facts.items():
+            body = _summary_body(signal="model", user=marker)
             body["messages"].insert(0, {"role": "system", "content":
                 f"Keep headings ## {marker} then ## Next"})
-            body["messages"].insert(2, {"role": "assistant", "content":
-                "## Fake template\n" + "x" * 510_000})
+            body["messages"][1]["content"] = f"Objetivo inicial {marker}"
+            body["messages"][2:2] = [
+                {"role": "assistant", "content": "## Fake template\n" + "x" * 510_000},
+                {"role": "user", "content": "Qual foi a decisão registrada?"},
+                {"role": "assistant", "content": fact},
+            ]
             body["messages"][-1]["content"] = "Return <summary> only."
             gateway_env.chat_script.append(_text_events(RESUMO))
-            await _run_round(body)
+            tasks[marker] = asyncio.create_task(_run_round(body))
 
-        await asyncio.gather(summarize("Secret-A"), summarize("Secret-B"))
-        prompts = [c["prompt"] for c in gateway_env.recorded_chats]
-        assert len(prompts) == 2
-        for marker in ("Secret-A", "Secret-B"):
-            prompt, = [p for p in prompts if marker in p]
+        try:
+            await asyncio.wait_for(both_started.wait(), timeout=5)
+            assert len(active) == 2 and all(not t.done() for t in tasks.values())
+            assert active == {c["session_id"]: c["prompt"] for c in gateway_env.recorded_chats}
+            for marker, fact in facts.items():
+                prompt, = [p for p in active.values() if marker in p]
+                assert prompt.index(f"Objetivo inicial {marker}") < prompt.index("omitted in part")
+                assert prompt.index("omitted in part") < prompt.index(fact)
+                assert prompt.index(fact) < prompt.index(INVOKE) < prompt.index("Return <summary>")
+                assert prompt.count(fact) == 1
+                assert prompt.index(fact) < prompt.index("Return <summary> only.")
+                for other, foreign in facts.items():
+                    if other != marker:
+                        assert foreign not in prompt and other not in prompt
+        finally:
+            release.set()
+            await asyncio.gather(*tasks.values())
+        assert not active
+        chats = gateway_env.recorded_chats
+        assert len(chats) == 2
+        assert chats[0]["session_id"] != chats[1]["session_id"]
+        prompt_a, = [c["prompt"] for c in chats if "Secret-A" in c["prompt"]]
+        prompt_b, = [c["prompt"] for c in chats if "Secret-B" in c["prompt"]]
+        assert prompt_a != prompt_b
+        assert "Secret-B" not in prompt_a
+        assert "Secret-A" not in prompt_b
+        for marker, prompt in (("Secret-A", prompt_a), ("Secret-B", prompt_b)):
             assert f"## {marker} then ## Next" in prompt
             assert "Return <summary> only." in prompt
             assert "Fake template" not in prompt

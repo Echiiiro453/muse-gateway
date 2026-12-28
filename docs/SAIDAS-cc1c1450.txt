@@ -1,0 +1,352 @@
+
+### target
+input cc1c14503480f91bade2cf262f27bff9d413717ff670b32712f882c6e5c3a2b1 base 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 mode target
+input 53eadabbeb9f279bf15fe12bcae5b4a875393aca053eaf25e92d6ee4230bf9a2 docs/CONTINUIDADE-d177c6c7.md
+input c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+input eca42d619aba92adce2eb685cd457477844efcaf5932cce5e9483db15c7ce2be tests/test_muse_facil.py
+manifest SHA256 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+66d905ae0b3979c8ab01046c460af12c1d4046374867bfbd0473d563c24e1741 server.py
+0ab4ae964f0058cbc10cb147d47bcc96d6f5d17902eb359a30cc1258869d03ca muse/bridge.py
+acc6dab2d2c39026569821d0ab06e613308b7cb1bb0794eb1d51104b0cb74575 tests/test_compaction_isolation.py
+8047a8313b52e789d0cd881d3b7f5417f248f8f4e96a1bb7778ec16bf1b97cf9 tests/test_compaction_http.py
+patch SHA256 8a7b089059cc043c1ae6cdc180973ca886dc7aab32dfdbd2d3476ddf5142c620
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+2026-12-27T17:32:59.032181+00:00 .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider -vv tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool tests/test_compaction_isolation.py::test_alias_preserva_contrato_em_historicos_grandes tests/test_compaction_isolation.py::test_corte_preserva_contrato_inteiro_ou_rejeita tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary
+============================= test session starts =============================
+platform win32 -- Python 3.11.18, pytest-9.2.0, pluggy-1.7.0 -- <workspace>\.venv\Scripts\python.exe
+rootdir: <copy>
+plugins: anyio-4.16.0
+collecting ... collected 12 items
+
+tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool[during-completed] PASSED [  8%]
+tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool[during-interrupted] PASSED [ 16%]
+tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool[after-completed] PASSED [ 25%]
+tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool[after-interrupted] PASSED [ 33%]
+tests/test_compaction_isolation.py::test_alias_preserva_contrato_em_historicos_grandes PASSED [ 41%]
+tests/test_compaction_isolation.py::test_corte_preserva_contrato_inteiro_ou_rejeita PASSED [ 50%]
+tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[fragmented-http] PASSED [ 58%]
+tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[fragmented-sse] PASSED [ 66%]
+tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[empty-http] PASSED [ 75%]
+tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[empty-sse] PASSED [ 83%]
+tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[interrupted-http] PASSED [ 91%]
+tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[interrupted-sse] PASSED [100%]
+
+============================= 12 passed in 3.91s ==============================
+2026-12-27T17:33:04.038252+00:00 exit = 0
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+
+### matrix
+input cc1c14503480f91bade2cf262f27bff9d413717ff670b32712f882c6e5c3a2b1 base 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 mode matrix
+input 53eadabbeb9f279bf15fe12bcae5b4a875393aca053eaf25e92d6ee4230bf9a2 docs/CONTINUIDADE-d177c6c7.md
+input c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+input eca42d619aba92adce2eb685cd457477844efcaf5932cce5e9483db15c7ce2be tests/test_muse_facil.py
+manifest SHA256 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+66d905ae0b3979c8ab01046c460af12c1d4046374867bfbd0473d563c24e1741 server.py
+0ab4ae964f0058cbc10cb147d47bcc96d6f5d17902eb359a30cc1258869d03ca muse/bridge.py
+acc6dab2d2c39026569821d0ab06e613308b7cb1bb0794eb1d51104b0cb74575 tests/test_compaction_isolation.py
+8047a8313b52e789d0cd881d3b7f5417f248f8f4e96a1bb7778ec16bf1b97cf9 tests/test_compaction_http.py
+patch SHA256 8a7b089059cc043c1ae6cdc180973ca886dc7aab32dfdbd2d3476ddf5142c620
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+2026-12-27T17:33:56.742191+00:00 .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_compaction_http.py
+........................................................................ [  5%]
+........................................................................ [ 11%]
+........................................................................ [ 17%]
+........................................................................ [ 23%]
+........................................................................ [ 29%]
+........................................................................ [ 35%]
+........................................................................ [ 41%]
+........................................................................ [ 47%]
+........................................................................ [ 53%]
+........................................................................ [ 59%]
+........................................................................ [ 65%]
+........................................................................ [ 71%]
+........................................................................ [ 77%]
+........................................................................ [ 83%]
+........................................................................ [ 89%]
+........................................................................ [ 95%]
+...........................................................              [100%]
+1211 passed in 16.85s
+2026-12-27T17:34:14.857434+00:00 exit = 0
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+
+### suite
+input cc1c14503480f91bade2cf262f27bff9d413717ff670b32712f882c6e5c3a2b1 base 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 mode suite
+input 53eadabbeb9f279bf15fe12bcae5b4a875393aca053eaf25e92d6ee4230bf9a2 docs/CONTINUIDADE-d177c6c7.md
+input c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+input eca42d619aba92adce2eb685cd457477844efcaf5932cce5e9483db15c7ce2be tests/test_muse_facil.py
+manifest SHA256 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+66d905ae0b3979c8ab01046c460af12c1d4046374867bfbd0473d563c24e1741 server.py
+0ab4ae964f0058cbc10cb147d47bcc96d6f5d17902eb359a30cc1258869d03ca muse/bridge.py
+acc6dab2d2c39026569821d0ab06e613308b7cb1bb0794eb1d51104b0cb74575 tests/test_compaction_isolation.py
+8047a8313b52e789d0cd881d3b7f5417f248f8f4e96a1bb7778ec16bf1b97cf9 tests/test_compaction_http.py
+patch SHA256 8a7b089059cc043c1ae6cdc180973ca886dc7aab32dfdbd2d3476ddf5142c620
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+2026-12-27T17:33:56.715302+00:00 .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests
+........................................................................ [  2%]
+.........................s.............................................. [  4%]
+........................................................................ [  6%]
+........................................................................ [  8%]
+........................................................................ [ 11%]
+........................................................................ [ 13%]
+........................................................................ [ 15%]
+........................................................................ [ 17%]
+........................................................................ [ 19%]
+........................................................................ [ 22%]
+........................................................................ [ 24%]
+........................................................................ [ 26%]
+........................................................................ [ 28%]
+........................................................................ [ 30%]
+........................................................................ [ 33%]
+........................................................................ [ 35%]
+........................................................................ [ 37%]
+........................................................................ [ 39%]
+........................................................................ [ 41%]
+........................................................................ [ 44%]
+........................................................................ [ 46%]
+........................................................................ [ 48%]
+........................................................................ [ 50%]
+........................................................................ [ 53%]
+........................................................................ [ 55%]
+........................................s............................... [ 57%]
+........................................................................ [ 59%]
+..................................................................................................................... [ 63%]
+........................................................................ [ 65%]
+..........s...................................................s......... [ 67%]
+........................................................................ [ 69%]
+........................................................................ [ 72%]
+........................................................................ [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 78%]
+........................................................................ [ 80%]
+........................................................................ [ 83%]
+........................................................................ [ 85%]
+........................................................................ [ 87%]
+........................................................................ [ 89%]
+........................................................................ [ 91%]
+........................................................................ [ 94%]
+........................................................................ [ 96%]
+........................................................................ [ 98%]
+.............................................                            [100%]
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_backup_security.py:234: sem permissao para criar symlink/schar neste Windows
+SKIPPED [1] tests\test_keepalive.py:751: ACL do Windows, sem modo POSIX
+SKIPPED [1] tests\test_presence.py:117: sem permissao para symlink neste ambiente
+SKIPPED [1] tests\test_probe_attachment_acceptance.py:384: sem permissao para symlink neste ambiente
+3254 passed, 4 skipped, 27 subtests passed in 709.99s (0:11:49)
+2026-12-27T17:45:49.102321+00:00 exit = 0
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+
+### probe
+input cc1c14503480f91bade2cf262f27bff9d413717ff670b32712f882c6e5c3a2b1 base 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 mode probe
+input 53eadabbeb9f279bf15fe12bcae5b4a875393aca053eaf25e92d6ee4230bf9a2 docs/CONTINUIDADE-d177c6c7.md
+input c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+input eca42d619aba92adce2eb685cd457477844efcaf5932cce5e9483db15c7ce2be tests/test_muse_facil.py
+manifest SHA256 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+66d905ae0b3979c8ab01046c460af12c1d4046374867bfbd0473d563c24e1741 server.py
+0ab4ae964f0058cbc10cb147d47bcc96d6f5d17902eb359a30cc1258869d03ca muse/bridge.py
+acc6dab2d2c39026569821d0ab06e613308b7cb1bb0794eb1d51104b0cb74575 tests/test_compaction_isolation.py
+8047a8313b52e789d0cd881d3b7f5417f248f8f4e96a1bb7778ec16bf1b97cf9 tests/test_compaction_http.py
+patch SHA256 8a7b089059cc043c1ae6cdc180973ca886dc7aab32dfdbd2d3476ddf5142c620
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+2026-12-27T17:33:50.501659+00:00 .venv\Scripts\python.exe -B tests/probe_compaction_startup.py
+450 INFO: PyInstaller: 6.22.3, contrib hooks: 2026.11
+450 INFO: Python: 3.11.18
+472 INFO: Platform: Windows-10-10.0.26200-SP0
+472 INFO: Python environment: <workspace>\.venv
+482 INFO: wrote <copy>\.venv\p0-probe-7jx79e_d\MuseGateway.spec
+MuseGateway.exe SHA256 6061e300e3289b083068a427b0926d6feae38764c80acf67e1b9f4b384247cf6
+python frozen=False HTTP=502 exit=0 rotation=ok journal=ok private_markers=absent
+{"ts": 1798392878.1150212, "turn_id": "c68a1b7be27f4dbe", "dur_ms": 47, "route": "compaction", "signal": "model=muse-compaction", "api": "openai", "stream": false, "chunks": 2, "chars": 52, "terminal": "completed", "outcome": "failure", "reason": "provider_failure_text", "ok": false, "client_acceptance": "unknown"}
+portable frozen=True HTTP=502 exit=0 rotation=ok journal=ok private_markers=absent
+{"ts": 1798392881.0009968, "turn_id": "0bcb169368c8429b", "dur_ms": 16, "route": "compaction", "signal": "model=muse-compaction", "api": "openai", "stream": false, "chunks": 2, "chars": 52, "terminal": "completed", "outcome": "failure", "reason": "provider_failure_text", "ok": false, "client_acceptance": "unknown"}
+scheduler frozen=False HTTP=502 exit=0 rotation=ok journal=ok private_markers=absent
+{"ts": 1798392882.695242, "turn_id": "f988c8251d354bb2", "dur_ms": 47, "route": "compaction", "signal": "model=muse-compaction", "api": "openai", "stream": false, "chunks": 2, "chars": 52, "terminal": "completed", "outcome": "failure", "reason": "provider_failure_text", "ok": false, "client_acceptance": "unknown"}
+2026-12-27T17:34:43.230742+00:00 exit = 0
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+
+### core
+input cc1c14503480f91bade2cf262f27bff9d413717ff670b32712f882c6e5c3a2b1 base 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 mode core
+input 53eadabbeb9f279bf15fe12bcae5b4a875393aca053eaf25e92d6ee4230bf9a2 docs/CONTINUIDADE-d177c6c7.md
+input c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+input eca42d619aba92adce2eb685cd457477844efcaf5932cce5e9483db15c7ce2be tests/test_muse_facil.py
+manifest SHA256 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+66d905ae0b3979c8ab01046c460af12c1d4046374867bfbd0473d563c24e1741 server.py
+0ab4ae964f0058cbc10cb147d47bcc96d6f5d17902eb359a30cc1258869d03ca muse/bridge.py
+acc6dab2d2c39026569821d0ab06e613308b7cb1bb0794eb1d51104b0cb74575 tests/test_compaction_isolation.py
+8047a8313b52e789d0cd881d3b7f5417f248f8f4e96a1bb7778ec16bf1b97cf9 tests/test_compaction_http.py
+patch SHA256 8a7b089059cc043c1ae6cdc180973ca886dc7aab32dfdbd2d3476ddf5142c620
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+2026-12-27T17:33:56.714111+00:00 .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_compaction_urgente.py tests/test_compaction_isolation.py tests/test_compaction_scenarios.py tests/test_sessao_longa_ensaio.py tests/test_muse_facil.py
+..................................................................................................                    [100%]
+98 passed, 27 subtests passed in 6.33s
+2026-12-27T17:34:04.273024+00:00 exit = 0
+OK 142 e37dfe5d0e02331eb50f6ec594128f1cd8281d675b9133d75f71571736ac6fa5
+
+### before-matrix
+input cc1c14503480f91bade2cf262f27bff9d413717ff670b32712f882c6e5c3a2b1 base 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 mode before-matrix
+input 53eadabbeb9f279bf15fe12bcae5b4a875393aca053eaf25e92d6ee4230bf9a2 docs/CONTINUIDADE-d177c6c7.md
+input c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+input eca42d619aba92adce2eb685cd457477844efcaf5932cce5e9483db15c7ce2be tests/test_muse_facil.py
+manifest SHA256 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+66d905ae0b3979c8ab01046c460af12c1d4046374867bfbd0473d563c24e1741 server.py
+0ab4ae964f0058cbc10cb147d47bcc96d6f5d17902eb359a30cc1258869d03ca muse/bridge.py
+6fa0daa18ecffba3f33266a2c51d8b9c5d79247d2f6fb76a4f51aff33415029b tests/test_compaction_isolation.py
+c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+OK 142 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+2026-12-27T17:32:59.007075+00:00 .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_compaction_http.py
+........................................................................ [  5%]
+........................................................................ [ 11%]
+........................................................................ [ 17%]
+........................................................................ [ 23%]
+........................................................................ [ 29%]
+........................................................................ [ 35%]
+........................................................................ [ 41%]
+........................................................................ [ 47%]
+........................................................................ [ 53%]
+........................................................................ [ 59%]
+........................................................................ [ 65%]
+........................................................................ [ 71%]
+........................................................................ [ 77%]
+........................................................................ [ 83%]
+........................................................................ [ 89%]
+........................................................................ [ 95%]
+...........................................................              [100%]
+1211 passed in 15.30s
+2026-12-27T17:33:15.543833+00:00 exit = 0
+OK 142 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+
+### before-suite
+input cc1c14503480f91bade2cf262f27bff9d413717ff670b32712f882c6e5c3a2b1 base 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 mode before-suite
+input 53eadabbeb9f279bf15fe12bcae5b4a875393aca053eaf25e92d6ee4230bf9a2 docs/CONTINUIDADE-d177c6c7.md
+input c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+input eca42d619aba92adce2eb685cd457477844efcaf5932cce5e9483db15c7ce2be tests/test_muse_facil.py
+manifest SHA256 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+66d905ae0b3979c8ab01046c460af12c1d4046374867bfbd0473d563c24e1741 server.py
+0ab4ae964f0058cbc10cb147d47bcc96d6f5d17902eb359a30cc1258869d03ca muse/bridge.py
+6fa0daa18ecffba3f33266a2c51d8b9c5d79247d2f6fb76a4f51aff33415029b tests/test_compaction_isolation.py
+c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+OK 142 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+2026-12-27T17:33:56.507657+00:00 .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests
+........................................................................ [  2%]
+.........................s.............................................. [  4%]
+........................................................................ [  6%]
+........................................................................ [  8%]
+........................................................................ [ 11%]
+........................................................................ [ 13%]
+........................................................................ [ 15%]
+........................................................................ [ 17%]
+........................................................................ [ 19%]
+........................................................................ [ 22%]
+........................................................................ [ 24%]
+........................................................................ [ 26%]
+........................................................................ [ 28%]
+........................................................................ [ 30%]
+........................................................................ [ 33%]
+........................................................................ [ 35%]
+........................................................................ [ 37%]
+........................................................................ [ 39%]
+........................................................................ [ 42%]
+........................................................................ [ 44%]
+........................................................................ [ 46%]
+........................................................................ [ 48%]
+........................................................................ [ 50%]
+........................................................................ [ 53%]
+........................................................................ [ 55%]
+.....................................s.................................. [ 57%]
+........................................................................ [ 59%]
+..................................................................................................................... [ 63%]
+........................................................................ [ 65%]
+.......s...................................................s............ [ 67%]
+........................................................................ [ 69%]
+........................................................................ [ 72%]
+........................................................................ [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 78%]
+........................................................................ [ 81%]
+........................................................................ [ 83%]
+........................................................................ [ 85%]
+........................................................................ [ 87%]
+........................................................................ [ 89%]
+........................................................................ [ 92%]
+........................................................................ [ 94%]
+........................................................................ [ 96%]
+........................................................................ [ 98%]
+..........................................                               [100%]
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_backup_security.py:234: sem permissao para criar symlink/schar neste Windows
+SKIPPED [1] tests\test_keepalive.py:751: ACL do Windows, sem modo POSIX
+SKIPPED [1] tests\test_presence.py:117: sem permissao para symlink neste ambiente
+SKIPPED [1] tests\test_probe_attachment_acceptance.py:384: sem permissao para symlink neste ambiente
+3251 passed, 4 skipped, 27 subtests passed in 719.98s (0:11:59)
+2026-12-27T17:45:58.868708+00:00 exit = 0
+OK 142 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+
+### before-probe
+input cc1c14503480f91bade2cf262f27bff9d413717ff670b32712f882c6e5c3a2b1 base 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 mode before-probe
+input 53eadabbeb9f279bf15fe12bcae5b4a875393aca053eaf25e92d6ee4230bf9a2 docs/CONTINUIDADE-d177c6c7.md
+input c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+input eca42d619aba92adce2eb685cd457477844efcaf5932cce5e9483db15c7ce2be tests/test_muse_facil.py
+manifest SHA256 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+66d905ae0b3979c8ab01046c460af12c1d4046374867bfbd0473d563c24e1741 server.py
+0ab4ae964f0058cbc10cb147d47bcc96d6f5d17902eb359a30cc1258869d03ca muse/bridge.py
+6fa0daa18ecffba3f33266a2c51d8b9c5d79247d2f6fb76a4f51aff33415029b tests/test_compaction_isolation.py
+c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+OK 142 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+2026-12-27T17:33:56.523350+00:00 .venv\Scripts\python.exe -B tests/probe_compaction_startup.py
+465 INFO: PyInstaller: 6.22.3, contrib hooks: 2026.11
+465 INFO: Python: 3.11.18
+489 INFO: Platform: Windows-10-10.0.26200-SP0
+489 INFO: Python environment: <workspace>\.venv
+499 INFO: wrote <copy>\.venv\p0-probe-50dgkiz4\MuseGateway.spec
+MuseGateway.exe SHA256 03c873e1e5f600e9ff3615207692912a247bac2ca9073646a4515274e4e30520
+python frozen=False HTTP=502 exit=0 rotation=ok journal=ok private_markers=absent
+{"ts": 1798392883.6690426, "turn_id": "dc92ac0f5fda40b1", "dur_ms": 47, "route": "compaction", "signal": "model=muse-compaction", "api": "openai", "stream": false, "chunks": 2, "chars": 52, "terminal": "completed", "outcome": "failure", "reason": "provider_failure_text", "ok": false, "client_acceptance": "unknown"}
+portable frozen=True HTTP=502 exit=0 rotation=ok journal=ok private_markers=absent
+{"ts": 1798392886.4565227, "turn_id": "feeee1a00b4b4f2a", "dur_ms": 16, "route": "compaction", "signal": "model=muse-compaction", "api": "openai", "stream": false, "chunks": 2, "chars": 52, "terminal": "completed", "outcome": "failure", "reason": "provider_failure_text", "ok": false, "client_acceptance": "unknown"}
+scheduler frozen=False HTTP=502 exit=0 rotation=ok journal=ok private_markers=absent
+{"ts": 1798392888.089489, "turn_id": "55b29af69b6749f5", "dur_ms": 47, "route": "compaction", "signal": "model=muse-compaction", "api": "openai", "stream": false, "chunks": 2, "chars": 52, "terminal": "completed", "outcome": "failure", "reason": "provider_failure_text", "ok": false, "client_acceptance": "unknown"}
+2026-12-27T17:34:48.591718+00:00 exit = 0
+OK 142 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+
+### before-core
+input cc1c14503480f91bade2cf262f27bff9d413717ff670b32712f882c6e5c3a2b1 base 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 mode before-core
+input 53eadabbeb9f279bf15fe12bcae5b4a875393aca053eaf25e92d6ee4230bf9a2 docs/CONTINUIDADE-d177c6c7.md
+input c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+input eca42d619aba92adce2eb685cd457477844efcaf5932cce5e9483db15c7ce2be tests/test_muse_facil.py
+manifest SHA256 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+66d905ae0b3979c8ab01046c460af12c1d4046374867bfbd0473d563c24e1741 server.py
+0ab4ae964f0058cbc10cb147d47bcc96d6f5d17902eb359a30cc1258869d03ca muse/bridge.py
+6fa0daa18ecffba3f33266a2c51d8b9c5d79247d2f6fb76a4f51aff33415029b tests/test_compaction_isolation.py
+c41785356f1b856354b0cce0cd9951d219f1be2af4887d54aad29730dac52476 tests/test_compaction_http.py
+OK 142 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+2026-12-27T17:45:39.357402+00:00 .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_compaction_urgente.py tests/test_compaction_isolation.py tests/test_compaction_scenarios.py tests/test_sessao_longa_ensaio.py tests/test_muse_facil.py
+...............................................................................................                       [100%]
+95 passed, 27 subtests passed in 5.88s
+2026-12-27T17:45:46.424655+00:00 exit = 0
+OK 142 885b6884f1a98834080aaa291fdf09d10b23316a51d2cb9e46a11735011c9160
+
+2026-12-27T17:46:19.563971+00:00 $ git rev-parse HEAD
+2f6864c3885186f3d8a6c0305eb711bedc4dd1f7
+exit = 0
+
+2026-12-27T17:46:19.638434+00:00 $ git diff --exit-code HEAD -- server.py muse scripts
+exit = 0
+
+2026-12-27T17:46:19.728804+00:00 $ git diff --check
+warning: in the working copy of 'tests/test_compaction_http.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'tests/test_compaction_isolation.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'tests/test_muse_facil.py', LF will be replaced by CRLF the next time Git touches it
+exit = 0
+
+2026-12-27T17:46:19.818712+00:00 $ git status --short
+ M tests/test_compaction_http.py
+ M tests/test_compaction_isolation.py
+ M tests/test_muse_facil.py
+?? "Captura de tela 2026-12-16 002439.png"
+?? docs/COMPACTACAO-77e2873d.md
+?? docs/CONTINUIDADE-d177c6c7.md
+?? docs/ISOLAMENTO-69fe87c2.md
+?? docs/PROVA-301ef9ce.md
+?? docs/PROVA-cc1c1450.md
+?? docs/SAIDAS-cc1c1450.txt
+exit = 0

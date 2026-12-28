@@ -1,0 +1,670 @@
+# Matriz: seção repetida PASSES omitida; filtro de linhas PASSED (re.search): test_(alias_resumo_invalido_e_erro_terminal\[(frase-exata-fragmentada|vazio|cancelado|truncado-message-done-interrupted)-|structured_error_category\[unknown_explicit_503-|falha_depois_do_ping|limite_de_memoria|alias_reset_na_rota_sem_reenvio|cancelamento_asgi_com_texto_pendente|responses_continuity_by_id_after_summary|perfil_v2_sintetico)
+2026-12-27T19:13:20.730228+00:00 git archive 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 + tests/test_compaction_http.py tests/test_compaction_isolation.py tests/test_muse_facil.py
+PYTEST_ADDOPTS=--tb=short --show-capture=no -rA
+$ .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_compaction_http.py
+........................................................................ [  5%]
+........................................................................ [ 11%]
+........................................................................ [ 17%]
+........................................................................ [ 23%]
+........................................................................ [ 29%]
+........................................................................ [ 35%]
+........................................................................ [ 41%]
+........................................................................ [ 47%]
+........................................................................ [ 53%]
+........................................................................ [ 59%]
+........................................................................ [ 65%]
+........................................................................ [ 70%]
+........................................................................ [ 76%]
+........................................................................ [ 82%]
+........................................................................ [ 88%]
+........................................................................ [ 94%]
+.................................................................        [100%]
+=========================== short test summary info ===========================
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[frase-exata-fragmentada-sem-sse-chat]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[frase-exata-fragmentada-sem-sse-responses]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[frase-exata-fragmentada-sem-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[frase-exata-fragmentada-com-sse-chat]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[frase-exata-fragmentada-com-sse-responses]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[frase-exata-fragmentada-com-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[vazio-sem-sse-chat]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[vazio-sem-sse-responses]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[vazio-sem-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[vazio-com-sse-chat]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[vazio-com-sse-responses]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[vazio-com-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[cancelado-sem-sse-chat]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[cancelado-sem-sse-responses]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[cancelado-sem-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[cancelado-com-sse-chat]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[cancelado-com-sse-responses]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[cancelado-com-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[truncado-message-done-interrupted-sem-sse-chat]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[truncado-message-done-interrupted-sem-sse-responses]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[truncado-message-done-interrupted-sem-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[truncado-message-done-interrupted-com-sse-chat]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[truncado-message-done-interrupted-com-sse-responses]
+PASSED tests/test_compaction_http.py::test_alias_resumo_invalido_e_erro_terminal[truncado-message-done-interrupted-com-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[fragmented-chat]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[fragmented-responses]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[fragmented-anthropic]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[empty-chat]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[empty-responses]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[empty-anthropic]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[interrupted-chat]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[interrupted-responses]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[interrupted-anthropic]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[cancelled-chat]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[cancelled-responses]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[cancelled-anthropic]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[truncated-chat]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[truncated-responses]
+PASSED tests/test_compaction_http.py::test_falha_depois_do_ping[truncated-anthropic]
+PASSED tests/test_compaction_http.py::test_structured_error_category[unknown_explicit_503-503-overloaded_error-service_unavailable-http-chat]
+PASSED tests/test_compaction_http.py::test_structured_error_category[unknown_explicit_503-503-overloaded_error-service_unavailable-http-responses]
+PASSED tests/test_compaction_http.py::test_structured_error_category[unknown_explicit_503-503-overloaded_error-service_unavailable-http-anthropic]
+PASSED tests/test_compaction_http.py::test_structured_error_category[unknown_explicit_503-503-overloaded_error-service_unavailable-sse-after-ping-chat]
+PASSED tests/test_compaction_http.py::test_structured_error_category[unknown_explicit_503-503-overloaded_error-service_unavailable-sse-after-ping-responses]
+PASSED tests/test_compaction_http.py::test_structured_error_category[unknown_explicit_503-503-overloaded_error-service_unavailable-sse-after-ping-anthropic]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[exact-http-chat]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[exact-http-responses]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[exact-http-anthropic]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[exact-sse-chat]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[exact-sse-responses]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[exact-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[one-over-http-chat]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[one-over-http-responses]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[one-over-http-anthropic]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[one-over-sse-chat]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[one-over-sse-responses]
+PASSED tests/test_compaction_http.py::test_limite_de_memoria[one-over-sse-anthropic]
+PASSED tests/test_compaction_http.py::test_alias_reset_na_rota_sem_reenvio[http-chat]
+PASSED tests/test_compaction_http.py::test_alias_reset_na_rota_sem_reenvio[http-responses]
+PASSED tests/test_compaction_http.py::test_alias_reset_na_rota_sem_reenvio[http-anthropic]
+PASSED tests/test_compaction_http.py::test_alias_reset_na_rota_sem_reenvio[sse-chat]
+PASSED tests/test_compaction_http.py::test_alias_reset_na_rota_sem_reenvio[sse-responses]
+PASSED tests/test_compaction_http.py::test_alias_reset_na_rota_sem_reenvio[sse-anthropic]
+PASSED tests/test_compaction_http.py::test_cancelamento_asgi_com_texto_pendente[http-chat]
+PASSED tests/test_compaction_http.py::test_cancelamento_asgi_com_texto_pendente[http-responses]
+PASSED tests/test_compaction_http.py::test_cancelamento_asgi_com_texto_pendente[http-anthropic]
+PASSED tests/test_compaction_http.py::test_cancelamento_asgi_com_texto_pendente[sse-chat]
+PASSED tests/test_compaction_http.py::test_cancelamento_asgi_com_texto_pendente[sse-responses]
+PASSED tests/test_compaction_http.py::test_cancelamento_asgi_com_texto_pendente[sse-anthropic]
+PASSED tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[fragmented-http]
+PASSED tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[fragmented-sse]
+PASSED tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[empty-http]
+PASSED tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[empty-sse]
+PASSED tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[interrupted-http]
+PASSED tests/test_compaction_http.py::test_responses_continuity_by_id_after_summary[interrupted-sse]
+PASSED tests/test_compaction_http.py::test_perfil_v2_sintetico_preparo_aplicacao_e_fallback
+1217 passed in 17.77s
+exit = 0 2026-12-27T19:13:39.745843+00:00
+
+2026-12-27T19:13:26.625434+00:00 git archive 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 + tests/test_compaction_http.py tests/test_compaction_isolation.py tests/test_muse_facil.py
+PYTEST_ADDOPTS=--tb=short --show-capture=no -rsf
+$ .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests
+........................................................................ [  2%]
+.........................s.............................................. [  4%]
+........................................................................ [  6%]
+........................................................................ [  8%]
+........................................................................ [ 11%]
+........................................................................ [ 13%]
+........................................................................ [ 15%]
+........................................................................ [ 17%]
+........................................................................ [ 19%]
+........................................................................ [ 22%]
+........................................................................ [ 24%]
+........................................................................ [ 26%]
+........................................................................ [ 28%]
+........................................................................ [ 30%]
+........................................................................ [ 33%]
+........................................................................ [ 35%]
+........................................................................ [ 37%]
+........................................................................ [ 39%]
+........................................................................ [ 41%]
+........................................................................ [ 44%]
+........................................................................ [ 46%]
+........................................................................ [ 48%]
+........................................................................ [ 50%]
+........................................................................ [ 52%]
+........................................................................ [ 55%]
+..............................................s......................... [ 57%]
+........................................................................ [ 59%]
+..................................................................................................................... [ 63%]
+........................................................................ [ 65%]
+................s...................................................s... [ 67%]
+........................................................................ [ 69%]
+........................................................................ [ 71%]
+........................................................................ [ 74%]
+........................................................................ [ 76%]
+........................................................................ [ 78%]
+........................................................................ [ 80%]
+........................................................................ [ 82%]
+........................................................................ [ 85%]
+........................................................................ [ 87%]
+........................................................................ [ 89%]
+........................................................................ [ 91%]
+........................................................................ [ 94%]
+........................................................................ [ 96%]
+........................................................................ [ 98%]
+...................................................                      [100%]
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_backup_security.py:234: sem permissao para criar symlink/schar neste Windows
+SKIPPED [1] tests\test_keepalive.py:751: ACL do Windows, sem modo POSIX
+SKIPPED [1] tests\test_presence.py:117: sem permissao para symlink neste ambiente
+SKIPPED [1] tests\test_probe_attachment_acceptance.py:384: sem permissao para symlink neste ambiente
+3260 passed, 4 skipped, 27 subtests passed in 710.06s (0:11:50)
+exit = 0 2026-12-27T19:25:19.091601+00:00
+
+2026-12-27T19:13:20.727156+00:00 git archive 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 + tests/test_compaction_http.py tests/test_compaction_isolation.py tests/test_muse_facil.py
+PYTEST_ADDOPTS=--tb=short --show-capture=no -rsf
+$ .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider -vv tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool tests/test_compaction_isolation.py::test_alias_preserva_contrato_em_historicos_grandes tests/test_compaction_isolation.py::test_corte_preserva_contrato_inteiro_ou_rejeita tests/test_sessao_longa_ensaio.py tests/test_compaction_urgente.py
+============================= test session starts =============================
+platform win32 -- Python 3.11.18, pytest-9.2.0, pluggy-1.7.0 -- <workspace>\.venv\Scripts\python.exe
+rootdir: <copy>
+plugins: anyio-4.16.0
+collecting ... collected 14 items
+
+tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool[during-completed] PASSED [  7%]
+tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool[during-interrupted] PASSED [ 14%]
+tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool[after-completed] PASSED [ 21%]
+tests/test_compaction_isolation.py::test_alias_em_paralelo_com_retorno_de_tool[after-interrupted] PASSED [ 28%]
+tests/test_compaction_isolation.py::test_alias_preserva_contrato_em_historicos_grandes PASSED [ 35%]
+tests/test_compaction_isolation.py::test_corte_preserva_contrato_inteiro_ou_rejeita PASSED [ 42%]
+tests/test_sessao_longa_ensaio.py::test_ensaio_90_turnos_tres_conversas_isoladas PASSED [ 50%]
+tests/test_compaction_urgente.py::test_c01_config_v2_publica_e_seleciona_alias PASSED [ 57%]
+tests/test_compaction_urgente.py::test_c02_sinal_explicito_sem_adivinhar_pela_conversa PASSED [ 64%]
+tests/test_compaction_urgente.py::test_c03_sem_segundo_formato_no_alias PASSED [ 71%]
+tests/test_compaction_urgente.py::test_c04_erro_nao_vira_resumo[False-False] PASSED [ 78%]
+tests/test_compaction_urgente.py::test_c04_erro_nao_vira_resumo[True-True] PASSED [ 85%]
+tests/test_compaction_urgente.py::test_c05_sem_falso_positivo_por_tamanho_ou_citacao[Resumo de teste. AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA] PASSED [ 92%]
+tests/test_compaction_urgente.py::test_c05_sem_falso_positivo_por_tamanho_ou_citacao[Exemplo de mensagem de erro: Encontrei um problema ao responder. Tente novamente.] PASSED [100%]
+
+============================= 14 passed in 2.50s ==============================
+exit = 0 2026-12-27T19:13:24.412004+00:00
+
+2026-12-27T19:13:20.727156+00:00 git archive 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 + tests/test_compaction_http.py tests/test_compaction_isolation.py tests/test_muse_facil.py
+PYTEST_ADDOPTS=--tb=short --show-capture=no -rsf
+$ .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_compaction_urgente.py tests/test_compaction_isolation.py tests/test_compaction_scenarios.py tests/test_sessao_longa_ensaio.py tests/test_muse_facil.py
+..................................................................................................                    [100%]
+98 passed, 27 subtests passed in 5.83s
+exit = 0 2026-12-27T19:13:27.733362+00:00
+
+2026-12-27T19:13:20.727156+00:00 git archive 2f6864c3885186f3d8a6c0305eb711bedc4dd1f7 + tests/test_compaction_http.py tests/test_compaction_isolation.py tests/test_muse_facil.py
+$ .venv\Scripts\python.exe -B tests/probe_compaction_startup.py
+459 INFO: PyInstaller: 6.22.3, contrib hooks: 2026.11
+459 INFO: Python: 3.11.18
+480 INFO: Platform: Windows-10-10.0.26200-SP0
+480 INFO: Python environment: <workspace>\.venv
+482 INFO: wrote <copy>\.venv\p0-probe-67dzt_ce\MuseGateway.spec
+MuseGateway.exe SHA256 fdf374e10cb0dccda670312883d7dea3c166c2f7ff6e55459106cc6fc2571039
+python frozen=False HTTP=502 exit=0 rotation=ok journal=ok private_markers=absent
+{"ts": 1798398847.0004191, "turn_id": "0b926ebd98724517", "dur_ms": 47, "route": "compaction", "signal": "model=muse-compaction", "api": "openai", "stream": false, "chunks": 2, "chars": 52, "terminal": "completed", "outcome": "failure", "reason": "provider_failure_text", "ok": false, "client_acceptance": "unknown"}
+portable frozen=True HTTP=502 exit=0 rotation=ok journal=ok private_markers=absent
+{"ts": 1798398849.84668, "turn_id": "257ae511e8d744f5", "dur_ms": 15, "route": "compaction", "signal": "model=muse-compaction", "api": "openai", "stream": false, "chunks": 2, "chars": 52, "terminal": "completed", "outcome": "failure", "reason": "provider_failure_text", "ok": false, "client_acceptance": "unknown"}
+scheduler frozen=False HTTP=502 exit=0 rotation=ok journal=ok private_markers=absent
+{"ts": 1798398851.479747, "turn_id": "e0401d1bf71845a9", "dur_ms": 31, "route": "compaction", "signal": "model=muse-compaction", "api": "openai", "stream": false, "chunks": 2, "chars": 52, "terminal": "completed", "outcome": "failure", "reason": "provider_failure_text", "ok": false, "client_acceptance": "unknown"}
+exit = 0 2026-12-27T19:14:12.001018+00:00
+
+PS> Get-Item "$env:LOCALAPPDATA\Programs\ai.opencode.desktop\opencode-desktop.dll" | Select-Object Name,@{n='ProductVersion';e={$_.VersionInfo.ProductVersion}}
+Name                 ProductVersion
+----                 --------------
+opencode-desktop.dll 2.6.7
+
+tests/test_compaction_isolation.py:373:             summary = asyncio.create_task(_run_round(summary_body))
+tests/test_compaction_isolation.py:374:             try:
+tests/test_compaction_isolation.py:375:                 await started.wait()
+tests/test_compaction_isolation.py:376:                 assert gateway_env.recorded_chats[1]["session_id"] != main_sid
+tests/test_compaction_isolation.py:377:                 assert _pool_entries()["conv:" + key] is entry
+tests/test_compaction_isolation.py:378:                 assert _pool_entries()["compact:" + key] is not entry
+tests/test_compaction_isolation.py:379:                 assert server.state["conv_locks"]["compact:" + key].locked()
+tests/test_compaction_isolation.py:380:                 if not return_during_summary:
+tests/test_compaction_isolation.py:381:                     release.set()
+tests/test_compaction_isolation.py:382:                     await summary
+tests/test_compaction_isolation.py:383:                 _assert_pending_intact(entry)
+tests/test_compaction_isolation.py:384:                 assert not gateway_env.recorded_continues
+tests/test_compaction_isolation.py:385:                 gateway_env.continue_script.append(_text_events("Entrega confirmada."))
+tests/test_compaction_isolation.py:386:                 late, _ = await _run_round(_continuation())
+tests/test_compaction_isolation.py:387:                 assert late["text"] == "Entrega confirmada."
+tests/test_compaction_isolation.py:388:                 assert INVOKE not in _pending() and INVOKE not in entry.pending_invoke_ids
+tests/test_compaction_isolation.py:389:                 delivery, = gateway_env.recorded_continues
+tests/test_compaction_isolation.py:390:                 assert delivery["session_id"] == main_sid
+tests/test_compaction_isolation.py:391:                 assert delivery["invoke_results"] == [(INVOKE, "12 testes passaram")]
+tests/test_compaction_isolation.py:393:                 # The duplicate uses flattened history, never a second continue_turn.
+tests/test_compaction_isolation.py:394:                 gateway_env.chat_script.append(_text_events("Histórico recebido."))
+tests/test_compaction_isolation.py:395:                 duplicate, _ = await _run_round(_continuation())
+tests/test_compaction_isolation.py:396:                 assert duplicate["text"] == "Histórico recebido."
+tests/test_compaction_isolation.py:397:                 assert len(gateway_env.recorded_continues) == 1
+tests/test_compaction_isolation.py:398:                 assert summary.done() == (not return_during_summary)
+tests/test_compaction_isolation.py:399:             finally:
+tests/test_compaction_isolation.py:400:                 release.set()
+tests/test_compaction_isolation.py:401:                 result, _ = await summary
+tests/test_compaction_isolation.py:402:             await _drain_bg()
+tests/test_compaction_isolation.py:403:         assert result["truncated"] == (terminal == "interrupted")
+tests/test_compaction_isolation.py:404:         if terminal == "completed":
+tests/test_compaction_isolation.py:405:             assert result["text"] == RESUMO
+tests/test_compaction_isolation.py:406:         assert len(gateway_env.recorded_chats) == 3
+tests/test_compaction_isolation.py:407:         assert len(gateway_env.recorded_continues) == 1
+tests/test_compaction_isolation.py:408:         assert not server.state["conv_locks"]["compact:" + key].locked()
+tests/test_compaction_isolation.py:409:         assert INVOKE not in _pending() and not expired_errors
+tests/test_compaction_isolation.py:427:         facts = {"Secret-A": "Aprovado lote 713 em norte.py",
+tests/test_compaction_isolation.py:428:                  "Secret-B": "Cancelado lote 829 em sul.py"}
+tests/test_compaction_isolation.py:429:         active = {}
+tests/test_compaction_isolation.py:430:         both_started, release = asyncio.Event(), asyncio.Event()
+tests/test_compaction_isolation.py:431:         original_chat = gateway_env.chat
+tests/test_compaction_isolation.py:433:         async def paused(self, session_id, prompt, items=None):
+tests/test_compaction_isolation.py:434:             first = True
+tests/test_compaction_isolation.py:435:             async for event in original_chat(self, session_id, prompt, items):
+tests/test_compaction_isolation.py:436:                 if first:
+tests/test_compaction_isolation.py:437:                     first = False
+tests/test_compaction_isolation.py:438:                     assert session_id not in active
+tests/test_compaction_isolation.py:439:                     active[session_id] = prompt
+tests/test_compaction_isolation.py:440:                     try:
+tests/test_compaction_isolation.py:441:                         if len(active) == 2:
+tests/test_compaction_isolation.py:442:                             both_started.set()
+tests/test_compaction_isolation.py:443:                         await release.wait()
+tests/test_compaction_isolation.py:444:                     finally:
+tests/test_compaction_isolation.py:445:                         del active[session_id]
+tests/test_compaction_isolation.py:450:         for marker, fact in facts.items():
+tests/test_compaction_isolation.py:451:             body = _summary_body(signal="model", user=marker)
+tests/test_compaction_isolation.py:452:             body["messages"].insert(0, {"role": "system", "content":
+tests/test_compaction_isolation.py:453:                 f"Keep headings ## {marker} then ## Next"})
+tests/test_compaction_isolation.py:454:             body["messages"][2:3] = [
+tests/test_compaction_isolation.py:455:                 {"role": "assistant", "content": "## Fake template\n" + "x" * 510_000},
+tests/test_compaction_isolation.py:456:                 {"role": "user", "content": "Qual foi a decisão registrada?"},
+tests/test_compaction_isolation.py:457:                 {"role": "assistant", "content": fact},
+tests/test_compaction_isolation.py:458:             ]
+tests/test_compaction_isolation.py:459:             body["messages"][-1]["content"] = "Return <summary> only."
+tests/test_compaction_isolation.py:460:             gateway_env.chat_script.append(_text_events(RESUMO))
+tests/test_compaction_isolation.py:461:             tasks[marker] = asyncio.create_task(_run_round(body))
+tests/test_compaction_isolation.py:463:         try:
+tests/test_compaction_isolation.py:464:             await asyncio.wait_for(both_started.wait(), timeout=5)
+tests/test_compaction_isolation.py:465:             assert len(active) == 2 and all(not t.done() for t in tasks.values())
+tests/test_compaction_isolation.py:466:             assert active == {c["session_id"]: c["prompt"] for c in gateway_env.recorded_chats}
+tests/test_compaction_isolation.py:467:             for marker, fact in facts.items():
+tests/test_compaction_isolation.py:468:                 prompt, = [p for p in active.values() if marker in p]
+tests/test_compaction_isolation.py:469:                 assert prompt.count(fact) == 1
+tests/test_compaction_isolation.py:470:                 assert prompt.index(fact) < prompt.index("Return <summary> only.")
+tests/test_compaction_isolation.py:471:                 for other, foreign in facts.items():
+tests/test_compaction_isolation.py:472:                     if other != marker:
+tests/test_compaction_isolation.py:473:                         assert foreign not in prompt and other not in prompt
+tests/test_compaction_isolation.py:474:         finally:
+tests/test_compaction_isolation.py:475:             release.set()
+tests/test_compaction_isolation.py:476:             await asyncio.gather(*tasks.values())
+tests/test_compaction_isolation.py:477:         assert not active
+tests/test_compaction_isolation.py:478:         chats = gateway_env.recorded_chats
+tests/test_compaction_isolation.py:479:         assert len(chats) == 2
+tests/test_compaction_isolation.py:480:         assert chats[0]["session_id"] != chats[1]["session_id"]
+
+server.py:4848:         send = (getattr(client, "chat_once", client.chat)
+server.py:4849:                 if single_generation else client.chat)
+server.py:4850:         agen = send(session_id, prompt, items=items)
+server.py:6086: _SUMMARY_MAX_CHARS = 512 * 1024
+server.py:6403:     signal = _compaction_signal(body) or "compaction"
+server.py:6404:     conv_key = compute_conv_key(body, protocol)
+server.py:6405:     pool_key = f"compact:{conv_key}"
+server.py:6428:         prompt, _tools, items = await build_prompt(
+server.py:6429:             clean_body, protocol, compaction=True)
+server.py:6430:     except ValueError:
+server.py:6431:         raise _SummaryError("invalid_summary_context") from None
+server.py:6432:     prompt += "\n\n" + (_SUMMARY_FIDELITY if alias else COMPACTAO_GUIA)
+server.py:6451:                     session_id = await entry.client.open_session()
+server.py:6452:                     if await _client_gone(request):
+server.py:6453:                         raise _SummaryError("cancelled")
+server.py:6454:                     result["summary_started"] = True
+server.py:6455:                     events = chat_events(
+server.py:6456:                         request, entry.client, prompt,
+server.py:6457:                         session_id=session_id, items=items,
+server.py:6458:                         media_seen=set(), turn_id=turn_id,
+server.py:6459:                         task_tracking=False, single_generation=True,
+server.py:6460:                         render_media=False, ping_until_output=True)
+server.py:6494:                             text = extract_text(ev)
+server.py:6495:                             if not isinstance(text, str):
+server.py:6496:                                 raise _SummaryError("invalid_summary_format")
+server.py:6497:                             if text:
+server.py:6498:                                 chars += len(text)
+server.py:6499:                                 if chars > _SUMMARY_MAX_CHARS:
+server.py:6500:                                     raise _SummaryError("summary_too_large")
+server.py:6501:                                 parts.append(text)
+server.py:6502:                     finally:
+server.py:6503:                         await events.aclose()
+server.py:6523:     result["summary_reason"] = _summary_reason(status, truncated, full, spec)
+server.py:6524:     if result["summary_reason"] == "ok":
+server.py:6525:         # Publish once, after release of pool, lock and disposable session.
+server.py:6526:         yield ("text", full)
+server.py:8514:         if compaction and result.get("summary_reason") != "ok":
+server.py:8515:             raise _SummaryError(result.get("summary_reason", "missing_terminal"))
+server.py:8516:         ok = True
+server.py:8517:     except (GeneratorExit, asyncio.CancelledError):
+server.py:8518:         result["turn_reason"] = "cancelled"
+server.py:8519:         raise
+server.py:8520:     except Exception as exc:
+server.py:8521:         if not compaction:
+server.py:8522:             raise
+server.py:8523:         failure = _summary_exception(exc)
+server.py:8524:         result["turn_reason"] = failure.kind
+server.py:8525:         raise failure from None
+server.py:8937:         async for _ in agen:
+server.py:8938:             pass
+server.py:8939:     except MuseError as e:
+server.py:8940:         return _generation_error(e, _oa_err)
+server.py:8941:     finally:
+server.py:8942:         await agen.aclose()
+server.py:9008:     except _SummaryError as exc:
+server.py:9009:         if first and not committed:
+server.py:9010:             raise
+server.py:9011:         yield _sse({"error": {"message": str(exc), "type": exc.error_type,
+server.py:9012:                               "code": exc.kind}})
+server.py:9013:         return
+server.py:9014:     finally:
+server.py:9015:         await agen.aclose()
+server.py:9636:         async for _ in agen:
+server.py:9637:             pass
+server.py:9638:     except MuseError as e:
+server.py:9639:         return _generation_error(e, _oa_err)
+server.py:9640:     finally:
+server.py:9641:         await agen.aclose()
+server.py:9642:     text, calls = result.get("text", ""), result.get("calls")
+server.py:9660:     # Render a summary before making its previous_response_id reusable.
+server.py:9661:     rendered = JSONResponse(response) if compaction else response
+server.py:9662:     responses_bridge.remember_response(
+server.py:9663:         meta["response_id"],
+server.py:9664:         responses_bridge.messages_for_store(chat["messages"], text, calls))
+server.py:9665:     return rendered
+server.py:9678:         responses_bridge.remember_response(
+server.py:9679:             meta["response_id"],
+server.py:9680:             responses_bridge.messages_for_store(
+server.py:9681:                 chat["messages"], text, calls))
+server.py:9683:     meta["on_complete"] = _store
+server.py:9684:     gen = responses_bridge.response_stream_events(
+server.py:9685:         agen, result, meta, estimator=estimate_tokens)
+server.py:9829:         async for _ in agen:
+server.py:9830:             pass
+server.py:9831:     except MuseError as e:
+server.py:9832:         return _generation_error(e, _anth_err)
+server.py:9833:     finally:
+server.py:9834:         await agen.aclose()
+server.py:9905:     except _SummaryError as exc:
+server.py:9906:         if not started and not committed:
+server.py:9907:             raise
+server.py:9908:         yield ev("error", {"type": "error", "error": {
+server.py:9909:             "type": exc.error_type, "message": str(exc)}})
+server.py:9910:         return
+server.py:9911:     finally:
+server.py:9912:         await agen.aclose()
+
+muse/client.py:2776:     def chat_once(self, session_id: str, message: str, items=None):
+muse/client.py:2777:         """Resumo descartável: inclusive reset antes do primeiro delta é final."""
+muse/client.py:2778:         return self.chat(session_id, message, items=items, _retries=0)
+
+muse/responses_bridge.py:831:     except Exception as e:
+muse/responses_bridge.py:832:         yield failed_sse(meta, e)
+muse/responses_bridge.py:833:         return
+muse/responses_bridge.py:913:     on_complete = meta.get("on_complete")
+muse/responses_bridge.py:914:     if on_complete is not None:
+muse/responses_bridge.py:915:         try:
+muse/responses_bridge.py:916:             on_complete(emitted, calls)
+muse/responses_bridge.py:917:         except Exception as e:
+muse/responses_bridge.py:918:             _log(f"on_complete falhou: {e!r}")
+muse/responses_bridge.py:919:     yield emit("response.completed",
+
+tests/test_sessao_longa_ensaio.py:438:                         body = _body_compaction(conv, local)
+tests/test_sessao_longa_ensaio.py:439:                         if label != "C0":
+tests/test_sessao_longa_ensaio.py:440:                             body["model"] = "muse-compaction"
+tests/test_sessao_longa_ensaio.py:441:                             if label == "C1":
+tests/test_sessao_longa_ensaio.py:442:                                 body.pop("request_kind")
+tests/test_sessao_longa_ensaio.py:443:                         r = await http.post("/v1/chat/completions", json=body)
+tests/test_sessao_longa_ensaio.py:444:                         assert r.status_code == 200, r.text
+tests/test_sessao_longa_ensaio.py:445:                         assert r.json()["choices"][0]["message"]["content"] \
+tests/test_sessao_longa_ensaio.py:446:                             == summary
+tests/test_sessao_longa_ensaio.py:447:                         assert (len(ScriptedMuseClient.recorded_chats)
+tests/test_sessao_longa_ensaio.py:448:                                 == before_chats + 1)
+tests/test_sessao_longa_ensaio.py:449:                         chat = ScriptedMuseClient.recorded_chats[-1]
+tests/test_sessao_longa_ensaio.py:450:                         assert _conv_for_prompt(chat["prompt"]) is conv
+tests/test_sessao_longa_ensaio.py:451:                         assert "[instrucao do gateway sobre o resumo]" in \
+tests/test_sessao_longa_ensaio.py:452:                             chat["prompt"]
+tests/test_sessao_longa_ensaio.py:453:                         assert ("Estruture o resumo com, nesta ordem" in
+tests/test_sessao_longa_ensaio.py:454:                                 chat["prompt"]) == (label == "C0")
+tests/test_sessao_longa_ensaio.py:455:                         assert "PROXIMO PASSO NAO CONCLUIDO" in chat["prompt"]
+tests/test_sessao_longa_ensaio.py:456:                         state["chat_counts"][label] += 1
+tests/test_sessao_longa_ensaio.py:457:                         assert "[evidence ledger]" not in chat["prompt"]
+tests/test_sessao_longa_ensaio.py:458:                         assert chat["session_id"] != \
+tests/test_sessao_longa_ensaio.py:459:                             state["main_sid"][label], (
+tests/test_sessao_longa_ensaio.py:460:                                 "compactacao nao pode reusar a sessao principal")
+tests/test_sessao_longa_ensaio.py:461:                         assert f"compact:{key}" in pool.entries
+tests/test_sessao_longa_ensaio.py:462:                         # Nao orfana invoke pendente nem toca o ledger.
+tests/test_sessao_longa_ensaio.py:463:                         assert server.state["pending_invokes"] == \
+tests/test_sessao_longa_ensaio.py:464:                             pending_before
+tests/test_sessao_longa_ensaio.py:465:                         for iid, rec in pending_before.items():
+tests/test_sessao_longa_ensaio.py:466:                             assert iid in rec["entry"].pending_invoke_ids
+
+muse/bridge.py:954:         if summary:
+muse/bridge.py:955:             # Preserve system/developer and the final request as whole blocks.
+muse/bridge.py:956:             # Never infer a template from headings in earlier exchanges.
+muse/bridge.py:957:             reserve = len("\n\n".join(body_clean[-2:]))
+muse/bridge.py:958:             if len(sys_text) + 2 + reserve > max_chars:
+muse/bridge.py:959:                 raise ValueError("summary instructions exceed context")
+muse/bridge.py:960:         sys_budget = max(0, max_chars - 2 - reserve)
+muse/bridge.py:961:         sys_keep = sys_text[:sys_budget]
+muse/bridge.py:962:         body_budget = max(0, max_chars - len(sys_keep) - 2)
+muse/bridge.py:981:             used = 0
+muse/bridge.py:982:             for p in reversed(real_parts):
+muse/bridge.py:983:                 sep = 2 if kept else 0
+muse/bridge.py:984:                 if used + sep + len(p) <= real_budget:
+muse/bridge.py:985:                     kept.append(p)
+muse/bridge.py:986:                     used += sep + len(p)
+muse/bridge.py:987:                 else:
+muse/bridge.py:988:                     if not kept and real_budget > 0:
+muse/bridge.py:989:                         kept.append(p[-real_budget:])
+muse/bridge.py:990:                     break
+muse/bridge.py:991:             kept.reverse()
+muse/bridge.py:992:             if instruction:
+muse/bridge.py:993:                 kept.append(instruction)
+muse/bridge.py:994:     body_keep = "\n\n".join(kept)[:body_budget]
+muse/bridge.py:995:     if sys_keep and body_keep:
+muse/bridge.py:996:         return f"{sys_keep}\n\n{body_keep}"[:max_chars]
+muse/bridge.py:997:     return (sys_keep or body_keep)[:max_chars]
+
+tests/test_compaction_http.py:157: def _assert_invalid(protocol, stream, response, remembered, forbidden):
+tests/test_compaction_http.py:158:     # Nada invalido e entregue nem guardado para previous_response_id.
+tests/test_compaction_http.py:159:     assert remembered == []
+tests/test_compaction_http.py:160:     assert forbidden not in response.text
+tests/test_compaction_http.py:161:     if not stream or response.status_code == 502:
+tests/test_compaction_http.py:162:         assert response.status_code == 502, response.text
+tests/test_compaction_http.py:163:         payload = response.json()
+tests/test_compaction_http.py:164:         assert payload.get("error"), payload
+tests/test_compaction_http.py:165:         assert not {"choices", "output", "output_text", "content", "stop_reason", "id"} & payload.keys()
+tests/test_compaction_http.py:166:         if protocol == "anthropic":
+tests/test_compaction_http.py:167:             assert payload.get("type") == "error"
+tests/test_compaction_http.py:168:         return
+tests/test_compaction_http.py:169:     # SSE ja commitado: terminal de erro do protocolo, sem sucesso.
+tests/test_compaction_http.py:170:     assert response.status_code == 200, response.text
+tests/test_compaction_http.py:171:     frames = _sse_frames(response.text)
+tests/test_compaction_http.py:172:     assert frames, response.text
+tests/test_compaction_http.py:173:     types = [payload.get("type") or event for event, payload in frames]
+tests/test_compaction_http.py:174:     assert "[DONE]" not in types
+tests/test_compaction_http.py:175:     if protocol == "chat":
+tests/test_compaction_http.py:176:         assert frames[-1][1].get("error")
+tests/test_compaction_http.py:177:         # No choices at all: neither assistant content nor a finish_reason.
+tests/test_compaction_http.py:178:         assert not any(payload.get("choices") for _, payload in frames)
+tests/test_compaction_http.py:179:     elif protocol == "responses":
+tests/test_compaction_http.py:180:         assert types[-1] == "response.failed", types
+tests/test_compaction_http.py:181:         failed = frames[-1][1]["response"]
+tests/test_compaction_http.py:182:         assert failed["status"] == "failed" and failed["error"]
+tests/test_compaction_http.py:183:         assert failed["output"] == [] and not failed.get("output_text")
+tests/test_compaction_http.py:184:         assert "response.output_item.done" not in types
+tests/test_compaction_http.py:185:         assert "response.completed" not in types
+tests/test_compaction_http.py:186:         assert "response.incomplete" not in types
+tests/test_compaction_http.py:187:         assert not any(
+tests/test_compaction_http.py:188:             payload.get("delta") for _event, payload in frames
+tests/test_compaction_http.py:189:             if payload.get("type") == "response.output_text.delta")
+tests/test_compaction_http.py:190:         assert not any(
+tests/test_compaction_http.py:191:             payload.get("text") for _event, payload in frames
+tests/test_compaction_http.py:192:             if payload.get("type") == "response.output_text.done")
+tests/test_compaction_http.py:193:     else:
+tests/test_compaction_http.py:194:         assert types[-1] == "error", types
+tests/test_compaction_http.py:195:         assert frames[-1][1]["error"]
+tests/test_compaction_http.py:196:         assert "content_block_start" not in types
+tests/test_compaction_http.py:197:         assert "message_stop" not in types
+tests/test_compaction_http.py:198:         assert not any(
+tests/test_compaction_http.py:199:             (payload.get("delta") or {}).get("text")
+tests/test_compaction_http.py:200:             for _event, payload in frames
+tests/test_compaction_http.py:201:             if payload.get("type") == "content_block_delta")
+tests/test_compaction_http.py:202:         assert not any(
+tests/test_compaction_http.py:203:             (payload.get("delta") or {}).get("stop_reason")
+tests/test_compaction_http.py:204:             for _event, payload in frames
+tests/test_compaction_http.py:205:             if payload.get("type") == "message_delta")
+tests/test_compaction_http.py:1057: def test_limite_de_memoria(gateway_env, monkeypatch, protocol, stream, overflow):
+tests/test_compaction_http.py:1058:     assert server._SUMMARY_MAX_CHARS == 512 * 1024
+tests/test_compaction_http.py:1059:     prefix = "x" * (server._SUMMARY_MAX_CHARS - 1)
+tests/test_compaction_http.py:1060:     fragments = [prefix, "á"] + (["!"] if overflow else [])
+tests/test_compaction_http.py:1061:     response, stored = _run(gateway_env, monkeypatch, protocol, stream, _events(fragments))
+tests/test_compaction_http.py:1062:     if overflow:
+tests/test_compaction_http.py:1063:         _assert_invalid(protocol, stream, response, stored, "x" * 32)
+tests/test_compaction_http.py:1064:         assert "summary_too_large" in response.text
+tests/test_compaction_http.py:1065:     else:
+tests/test_compaction_http.py:1066:         _assert_valid(protocol, stream, response, stored, prefix + "á")
+tests/test_compaction_http.py:1067:     assert not any(lock.locked() for lock in server.state["conv_locks"].values())
+tests/test_compaction_http.py:1108:     response = asyncio.run(scenario())
+tests/test_compaction_http.py:1109:     assert len(harness.sends) == 1 and list(harness.scripts) == [retry]
+tests/test_compaction_http.py:1110:     assert not harness.invoke_posts and not gateway_env.recorded_continues
+tests/test_compaction_http.py:1111:     _assert_invalid(protocol, stream, response, stored, "UNEXPECTED_RETRY")
+tests/test_compaction_http.py:1112:     assert "outcome_unknown" in response.text
+tests/test_compaction_http.py:1113:     assert not any(lock.locked() for lock in server.state["conv_locks"].values())
+tests/test_compaction_http.py:1157:     wire = b"".join(sent).decode()
+tests/test_compaction_http.py:1158:     assert len(starts) == 1 and closed == starts
+tests/test_compaction_http.py:1159:     assert not stored and not gateway_env.recorded_continues
+tests/test_compaction_http.py:1160:     assert PARCIAL not in wire
+tests/test_compaction_http.py:1161:     for marker in ("[DONE]", "response.completed", "message_stop", "response.output_text.delta",
+tests/test_compaction_http.py:1162:                    "content_block_delta", '"finish_reason":"stop"'):
+tests/test_compaction_http.py:1163:         assert marker not in wire
+tests/test_compaction_http.py:1164:     assert not metrics[-1]["ok"] and metrics[-1]["outcome"] == "cancelled"
+tests/test_compaction_http.py:1165:     assert not any(lock.locked() for lock in server.state["conv_locks"].values())
+tests/test_compaction_http.py:1385:             assert "## Obsolete" not in original and "x" * 1000 not in original
+tests/test_compaction_http.py:1386:             assert original.count(contract) == original.count(delimiters) == 1
+tests/test_compaction_http.py:1387:             assert original.index(contract) < original.index(delimiters)
+tests/test_compaction_http.py:1388:             assert server.COMPACTAO_GUIA not in original
+tests/test_compaction_http.py:1389:             assert all(fact in original for fact in facts)
+tests/test_compaction_http.py:1390:             assert "VALID-RESULT-62" not in original
+tests/test_compaction_http.py:1392:             async def follow_up():
+tests/test_compaction_http.py:1393:                 response = await post(_events(["OK"]), model="muse",
+tests/test_compaction_http.py:1394:                                       previous_response_id=good_id, input="Continuar")
+tests/test_compaction_http.py:1395:                 assert response.status_code == 200
+tests/test_compaction_http.py:1396:                 prompt = gateway_env.recorded_chats[-1]["prompt"]
+tests/test_compaction_http.py:1397:                 assert prompt.count(summary) == 1
+tests/test_compaction_http.py:1398:                 handoff = prompt.split("<handoff>\n", 1)[1].split("\n</handoff>", 1)[0]
+tests/test_compaction_http.py:1399:                 assert all(fact in handoff for fact in facts)
+tests/test_compaction_http.py:1400:                 assert prompt.index(summary) < prompt.rindex("Continuar")
+tests/test_compaction_http.py:1401:                 assert MSG not in prompt and PARCIAL not in prompt
+tests/test_compaction_http.py:1403:             await follow_up()
+tests/test_compaction_http.py:1404:             failed = await post(invalid[failure], model=ALIAS, previous_response_id=good_id,
+tests/test_compaction_http.py:1405:                                 input="Compactar de novo", stream=stream)
+tests/test_compaction_http.py:1406:             assert MSG not in failed.text and PARCIAL not in failed.text
+tests/test_compaction_http.py:1407:             if stream:
+tests/test_compaction_http.py:1408:                 event, data = _sse_frames(failed.text)[-1]
+tests/test_compaction_http.py:1409:                 assert event == "response.failed"
+tests/test_compaction_http.py:1410:                 bad_id = data["response"]["id"]
+tests/test_compaction_http.py:1411:                 assert store.get(bad_id) is None
+tests/test_compaction_http.py:1412:                 reuse = await http.post("/v1/responses", json={
+tests/test_compaction_http.py:1413:                     "model": "muse", "previous_response_id": bad_id, "input": "Continuar"})
+tests/test_compaction_http.py:1414:                 assert reuse.status_code == 400
+tests/test_compaction_http.py:1415:                 assert "previous_response_id" in reuse.json()["error"]["message"]
+tests/test_compaction_http.py:1416:             else:
+tests/test_compaction_http.py:1417:                 assert failed.status_code == 502 and "id" not in failed.json()
+tests/test_compaction_http.py:1418:             assert store.get(good_id) == saved
+tests/test_compaction_http.py:1419:             await follow_up()
+tests/test_compaction_http.py:1420:             assert len(gateway_env.recorded_chats) == 4
+tests/test_compaction_http.py:1462:             request = history + [{"role": "user", "content": "Generate summary."}]
+tests/test_compaction_http.py:1463:             handoff = "Resumo preparado #62: " + facts
+tests/test_compaction_http.py:1464:             prepared = await ask(cfg, request, handoff, compact=True)
+tests/test_compaction_http.py:1465:             assert prepared.status_code == 200
+tests/test_compaction_http.py:1466:             assert prepared.json()["model"] == "muse-compaction"
+tests/test_compaction_http.py:1467:             assert hist[-1]["signal"] == "model=muse-compaction"
+tests/test_compaction_http.py:1468:             assert hist[-1]["route"] == "compaction" and hist[-1]["ok"]
+tests/test_compaction_http.py:1469:             assert hist[-1]["client_acceptance"] == "unknown"
+tests/test_compaction_http.py:1470:             assert facts in gateway_env.recorded_chats[-1]["prompt"]
+tests/test_compaction_http.py:1471:             assert handoff not in gateway_env.recorded_chats[-1]["prompt"]
+tests/test_compaction_http.py:1472:             summary = prepared.json()["choices"][0]["message"]
+tests/test_compaction_http.py:1473:             assert summary == {"role": "assistant", "content": handoff}
+tests/test_compaction_http.py:1474:             for agents in ({}, {"compaction": {"model": "muse/missing"}}):
+tests/test_compaction_http.py:1475:                 fallback = dict(cfg, agents=agents)
+tests/test_compaction_http.py:1476:                 normal = await ask(fallback, history, "normal", compact=True)
+tests/test_compaction_http.py:1477:                 assert normal.status_code == 200 and normal.json()["model"] == "muse"
+tests/test_compaction_http.py:1478:                 assert hist[-1]["route"] == "normal"
+tests/test_compaction_http.py:1479:                 assert handoff not in gateway_env.recorded_chats[-1]["prompt"]
+tests/test_compaction_http.py:1480:             applied = [summary, {"role": "user", "content": "Continuar"}]
+tests/test_compaction_http.py:1481:             assert (await ask(cfg, applied, "normal")).status_code == 200
+tests/test_compaction_http.py:1482:             assert hist[-1]["route"] == "normal"
+tests/test_compaction_http.py:1483:             before_rejection = gateway_env.recorded_chats[-1]["prompt"]
+tests/test_compaction_http.py:1484:             assert before_rejection.count(handoff) == 1
+tests/test_compaction_http.py:1485:             rejected = await ask(cfg, applied, MSG, compact=True)
+tests/test_compaction_http.py:1486:             assert rejected.status_code == 502 and "choices" not in rejected.json()
+tests/test_compaction_http.py:1487:             assert hist[-1]["signal"] == "model=muse-compaction"
+tests/test_compaction_http.py:1488:             assert hist[-1]["route"] == "compaction" and not hist[-1]["ok"]
+tests/test_compaction_http.py:1489:             assert hist[-1]["reason"] == "provider_failure_text"
+tests/test_compaction_http.py:1490:             assert (await ask(cfg, applied, "normal")).status_code == 200
+tests/test_compaction_http.py:1491:             assert hist[-1]["route"] == "normal"
+tests/test_compaction_http.py:1492:             assert gateway_env.recorded_chats[-1]["prompt"] == before_rejection
+tests/test_compaction_http.py:1493:             assert MSG not in gateway_env.recorded_chats[-1]["prompt"]
+
+2026-12-27T19:13:20.328688+00:00 git archive 9be6e35cb6d830ea5475b9c4d58105113eb34324 + tests/test_compaction_urgente.py
+PYTEST_ADDOPTS=--tb=short --show-capture=no -rsf
+$ .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_compaction_urgente.py tests/test_compaction_isolation.py tests/test_compaction_scenarios.py tests/test_sessao_longa_ensaio.py tests/test_muse_facil.py
+F.FFF................................................................... [ 91%]
+.......                                                                  [100%]
+================================== FAILURES ===================================
+________________ test_c01_config_v2_publica_e_seleciona_alias _________________
+tests\test_compaction_urgente.py:20: in test_c01_config_v2_publica_e_seleciona_alias
+    assert "muse-compaction" in models
+E   AssertionError: assert 'muse-compaction' in {'muse': {'name': 'Muse', 'limit': {'context': 200000, 'output': 32768}}}
+____________________ test_c03_sem_segundo_formato_no_alias ____________________
+tests\test_compaction_urgente.py:50: in test_c03_sem_segundo_formato_no_alias
+    assert "Estruture o resumo com, nesta ordem" not in prompt
+E   AssertionError: assert 'Estruture o... nesta ordem' not in '[system ins...so pendente.'
+E
+E     'Estruture o resumo com, nesta ordem' is contained here:
+E       o resumo]
+E       Estruture o resumo com, nesta ordem:
+E       1) Objetivo da tarefa.
+E       2) Restricoes e formato combinados (nomes de arquivos, campos, protocolo de conferencia).
+E       3) Estado REAL verificado ate agora, com contagens exatas: so conste como pronto o que foi escrito e conferido de fato....
+E
+E     ...Full output truncated, use '-vv' to show
+_________________ test_c04_erro_nao_vira_resumo[False-False] __________________
+tests\test_compaction_urgente.py:66: in test_c04_erro_nao_vira_resumo
+    assert response.status_code == 502
+E   assert 200 == 502
+E    +  where 200 = <Response [200 OK]>.status_code
+__________________ test_c04_erro_nao_vira_resumo[True-True] ___________________
+tests\test_compaction_urgente.py:61: in test_c04_erro_nao_vira_resumo
+    assert any(f.get("error") for f in frames)
+E   assert False
+E    +  where False = any(<generator object test_c04_erro_nao_vira_resumo.<locals>.<genexpr> at 0x0000014D0D8D8820>)
+=========================== short test summary info ===========================
+FAILED tests/test_compaction_urgente.py::test_c01_config_v2_publica_e_seleciona_alias
+FAILED tests/test_compaction_urgente.py::test_c03_sem_segundo_formato_no_alias
+FAILED tests/test_compaction_urgente.py::test_c04_erro_nao_vira_resumo[False-False]
+FAILED tests/test_compaction_urgente.py::test_c04_erro_nao_vira_resumo[True-True]
+4 failed, 75 passed in 5.53s
+exit = 1 2026-12-27T19:13:27.125545+00:00
+
+$ git diff --check
+warning: in the working copy of 'tests/test_compaction_http.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'tests/test_compaction_isolation.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'tests/test_muse_facil.py', LF will be replaced by CRLF the next time Git touches it
+exit = 0
+
+$ git status --short
+ M tests/test_compaction_http.py
+ M tests/test_compaction_isolation.py
+ M tests/test_muse_facil.py
+?? "Captura de tela 2026-12-16 002439.png"
+?? docs/COMPACTACAO-77e2873d.md
+?? docs/CONTINUIDADE-d177c6c7.md
+?? docs/ISOLAMENTO-69fe87c2.md
+?? docs/MIGRACAO-V2-65906d38.md
+?? docs/PROVA-301ef9ce.md
+?? docs/PROVA-cc1c1450.md
+?? docs/SAIDAS-65906d38.txt
+?? docs/SAIDAS-cc1c1450.txt
+?? validacao-compactacao.txt
+exit = 0

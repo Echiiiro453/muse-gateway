@@ -378,8 +378,9 @@ _V2_CONFLICT_NOTICE = """\
 
 _V2_NO_CONFLICT_NOTICE = """\
 // Sem conflito detectado: nos arquivos examinados, agents.compaction.model
-// não aponta para outro provedor. Ainda assim, confira antes do merge e
-// não duplique chaves; se providers.muse já existe, confira o endereço e
+// não aponta para outro provedor. muse/muse não ativa a rota isolada.
+// Confira a seleção efetiva e preserve escolhas existentes. Não duplique
+// chaves; se providers.muse já existe, confira o endereço e
 // adicione apenas o alias ao Gateway correto.
 //
 """
@@ -431,9 +432,10 @@ def config_notice(version, created, status="unknown"):
                     "aviso específico está no topo do arquivo.")
         if status == "none":
             return ("Sua configuração foi preservada, sem alteração. Sem conflito "
-                    "detectado em agents.compaction.model. Incorpore providers.muse e "
-                    "agents.compaction deste fragmento à configuração ativa, seguindo "
-                    "as instruções de merge e reversão no topo do arquivo.")
+                    "detectado com outro provedor nos arquivos examinados. Confira "
+                    "agents.compaction.model: muse/muse não ativa a rota isolada. "
+                    "Preserve escolhas existentes e siga as instruções de merge "
+                    "e reversão no topo do arquivo.")
         return ("Sua configuração foi preservada, sem alteração. Não consegui "
                 "confirmar se agents.compaction.model já usa outro provedor: confira "
                 "manualmente antes do merge e não sobrescreva outra escolha. As "
