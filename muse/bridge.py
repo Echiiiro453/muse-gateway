@@ -67,6 +67,7 @@ _EXT_BY_MIME = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "video/mp4": ".mp4",
 }
 _MIME_BY_EXT = {v: k for k, v in _EXT_BY_MIME.items()}
 _MIME_BY_EXT.update({".jpeg": "image/jpeg", ".tif": "image/tiff",
@@ -249,6 +250,8 @@ def _sniff_ok(mime: str, raw: bytes) -> bool:
         return bool(brands & want)
     if mime == "image/tiff":
         return raw[:4] in (b"II*\x00", b"MM\x00*")
+    if mime == "video/mp4":
+        return len(raw) >= 12 and raw[4:8] == b"ftyp"
     if mime == "application/pdf":
         return raw.startswith(b"%PDF-")
     if mime in _OOXML_MAIN:
@@ -270,7 +273,7 @@ def sniff_mime(raw: bytes) -> str:
     """Detecta MIME pelos magic bytes (fallback p/ octet-stream remoto)."""
     for mime in ("application/pdf", "image/png", "image/jpeg", "image/gif",
                  "image/bmp", "image/webp", "image/heic", "image/avif",
-                 "image/tiff"):
+                 "image/tiff", "video/mp4"):
         if _sniff_ok(mime, raw):
             return mime
     if raw.startswith(b"PK\x03\x04"):
@@ -722,6 +725,30 @@ def _content_parts_to_text(content, *, native: bool):
                 parts.append(ph if ok else
                              f"[{item['type']} unavailable: "
                              f"{item['filename']}]")
+            else:
+                parts.append(ph)
+        elif ctype in ("video_url", "input_video", "video"):
+            if not native:
+                parts.append("[video unavailable]")
+                continue
+            if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
+                parts.append("[video unavailable: attachment limit]")
+                continue
+            vu = c.get("video_url") or c.get("url") or c.get("file_data") or c.get("data")
+            vurl = vu.get("url") if isinstance(vu, dict) else vu
+            norm_c = {
+                "filename": c.get("filename") or f"video_{len(attachments) + 1}.mp4",
+                "mime_type": c.get("mime_type") or c.get("media_type") or "video/mp4",
+            }
+            if isinstance(vurl, str) and vurl.strip().lower().startswith("data:"):
+                norm_c["file_data"] = vurl
+            elif isinstance(vurl, str) and vurl.strip():
+                norm_c["file_url"] = vurl
+            item, ph = _openai_file_part(norm_c, len(attachments) + 1)
+            if item:
+                ok, attach_total = _accept_attachment(
+                    attachments, attach_total, item)
+                parts.append(ph if ok else f"[video unavailable: {item['filename']}]")
             else:
                 parts.append(ph)
         elif isinstance(ctype, str) and any(
