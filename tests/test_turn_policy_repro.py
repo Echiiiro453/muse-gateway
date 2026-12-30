@@ -2822,3 +2822,33 @@ def test_revisao_621e09b_restricoes(p0, restriction):
     parts, calls, *_ = _public_p0("chat", True, asyncio.run(_post_p0("chat", body)))
     assert "".join(parts) == server.TURN_READ_ONLY_NOTE
     assert not calls and len(p0.recorded_chats) == 1
+
+
+@pytest.mark.parametrize("api", list(_PATHS))
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("clause", [
+    "achei uma vírgula fora de lugar",
+    "descobri uma vírgula fora de lugar",
+    "identifiquei um erro de permissão",
+    "a causa é um índice inválido",
+    "localizei a falha no parser",
+])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_diagnostico_684b820(p0, api, stream, split, clause, mixed):
+    finding = "Verificando o código, " + clause
+    answer = finding + (" e vou corrigir." if mixed else ".")
+    prompt = "Corrija o problema." if mixed else "Qual a causa da falha?"
+    body = _request_p0(api, stream, prompt, ["edit_file"])
+    events = [_text_events(c)[0] for c in (answer if split else [answer])]
+    p0.chat_script.append(events + _DONE_ONLY)
+    if mixed:
+        p0.chat_script.append(_invoke_p0([("fix", "edit_file")]))
+    parts, calls, *_ = _public_p0(api, stream, asyncio.run(_post_p0(api, body)))
+    visible = "".join(parts)
+    assert visible.count(finding) == 1
+    assert server.TURN_INCOMPLETE_NOTE not in visible
+    assert visible == finding + "."
+    assert calls == ([("fix", "edit_file")] if mixed else [])
+    assert len(p0.recorded_chats) == 1 + int(mixed)
+    assert not p0.recorded_continues

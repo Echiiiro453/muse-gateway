@@ -2140,7 +2140,7 @@ _RESCUE = {"interrupted_vistos": 0, "nudges": 0, "retry_vazio": 0,
 from muse.turn_policy import (Attempt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
                               decide as _tp_decide,
                               detect_promise, is_explicit_echo, requires_permission, only_wait_notices,
-                              changes_forbidden,
+                              changes_forbidden, gerund_clause_pt, diagnosis_prefix,
                               pick_best as _tp_pick_best)
 
 
@@ -2232,10 +2232,11 @@ _PROSE_BREAK = re.compile(r"(?<=[.!?…])\s+|\n+")
 def _announcement(text):
     # A later intention can require recovery without making the preceding
     # diagnosis disposable.
-    if re.match(r"^\s*(?:verificando|conferindo|checando|lendo)\b", text, re.I):
-        clauses = re.split(r"[,;:]\s*", text, maxsplit=1)
-        if len(clauses) == 2 and re.search(r"\b(?:vou|vamos|preciso|precisamos)\b", clauses[1], re.I):
-            return False
+    # A second clause may contain a diagnosis even when a later action
+    # warrants recovery. Only discard an unambiguous announcement.
+    clause = gerund_clause_pt(text)
+    if clause and not only_wait_notices(clause):
+        return False
     return (not _KEEP_EXPLANATION.search(text) and _ACTION_VERB.search(text)
             and detect_promise(text))
 
@@ -2505,6 +2506,8 @@ class _AnnouncementBuffer:
                 return note, note
             return text, tail
         rest = tail
+        if acting and detect_promise(tail):
+            rest = diagnosis_prefix(tail) or tail
         while rest:
             br = _PROSE_BREAK.search(rest)
             if not br or not rest[br.end():].strip():
@@ -9127,8 +9130,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             if review_canonico is not None:
                 result["text"] = review_canonico
             else:
+                keep_finding = announcements.enabled and gerund_clause_pt(streamed)
                 result["text"] = ("" if calls_via_nudge and not announcements.suppressed
-                                  else full)
+                                  and not keep_finding else full)
                 # G03: revisao no-stream (ou com schema/json_object)
                 # finaliza no motor — uma validacao por request; o texto
                 # que _json_finalize entregou (schema/json_object) passa

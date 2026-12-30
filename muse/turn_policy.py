@@ -367,6 +367,33 @@ _NEED_WORK_PT = re.compile(
     r"^(?:preciso|precisamos)\s+(?:(?:de|primeiro|agora)\s+)?" + _WORK_PT + r"\b", re.I)
 
 
+_GERUND_CLAUSE_PT = re.compile(
+    r"^(?:verificando|conferindo|checando|lendo)\b[^,;:]*[,;:]\s*(\S.*)$", re.I)
+_INTENT_CLAUSE_PT = re.compile(
+    r"(?:^|[,;:]\s*|\b(?:e|mas|então|depois)\s+)"
+    r"(?:(?:agora|em seguida|também)\s+)?(?:eu\s+)?"
+    r"(?:vou|vamos|preciso|precisamos)\s+(?:[\w-]+(?:ar|er|ir)|pôr)\b", re.I)
+
+
+def gerund_clause_pt(sentence: str) -> str:
+    """Content following a Portuguese progress opener, if any."""
+    sentence = _SEQUENCE_PT.sub("", _DEV_PREFIX_PT.sub("", sentence.strip(), count=1), count=1)
+    match = _GERUND_CLAUSE_PT.match(sentence)
+    return match.group(1) if match else ""
+
+
+def diagnosis_prefix(text: str) -> str:
+    """Keep a finding before an explicit follow-up, without its announcement."""
+    clause = gerund_clause_pt(text)
+    if not clause or re.search(r"[.!?…]\s+|[\"“”`]", clause):
+        return ""
+    intent = _INTENT_CLAUSE_PT.search(clause)
+    if not intent or not clause[:intent.start()].strip() or not re.fullmatch(
+            r"\s*[.!…]?", clause[intent.end():]):
+        return ""
+    return text.rstrip()[:-len(clause[intent.start():])].rstrip(" ,;:") + "."
+
+
 def detect_promise(text: str) -> bool:
     """Return True if the last relevant sentence announces a pending action.
 
@@ -391,13 +418,15 @@ def detect_promise(text: str) -> bool:
     last = _SEQUENCE_PT.sub("", last, count=1)
     if _EVERYDAY_EXCLUSION_RE.search(last):
         return bool(_WORK_CONTEXT_PT.search(last) and _NEXT_WORK_PT.search(last))
-    if re.match(r"^(?:verificando|conferindo|checando|lendo)\b", last, re.I):
-        clauses = re.split(r"[,;:]\s*", last, maxsplit=1)
-        if len(clauses) == 2:
-            conclusion = clauses[1]
-            if (_DEV_FINITE_PT.search(conclusion) or _DEV_REPORT_PT.search(conclusion)
-                    or re.search(r"\b(?:rejeita|valida|analisa|aceita|descarta)\b", conclusion, re.I)):
-                return bool(_NEXT_WORK_PT.search(conclusion))
+    clause = gerund_clause_pt(last)
+    if clause:
+        # A gerund can introduce a finding. Require evidence of continuing
+        # work in the second clause instead of enumerating reporting verbs.
+        if _INTENT_CLAUSE_PT.search(clause) or _NEED_WORK_PT.match(clause):
+            return True
+        return bool(_DEV_VERB_PT.match(clause) or re.match(
+            r"^(?:e\s+)?(?:verificando|conferindo|checando|lendo)\b|"
+            r"^(?:aguarde|um instante|já volto|por favor aguarde)\b", clause, re.I))
     if _NEED_WORK_PT.match(last):
         return not re.search(r"\b(?:mas não vou|sem executar)\b", last, re.I)
     if re.match(r"^running\b", last, re.I) and re.search(
