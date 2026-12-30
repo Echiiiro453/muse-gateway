@@ -61,9 +61,14 @@ _PROMISE_START_RE = re.compile(
     r"conferindo\b|conferir\w*|"
     r"checando\b|checar\w*|"
     r"let\s+me\s+|i['\u2019]ll\s+|i\s+will\s+|reading\s+|"
-    r"primeiro(?:[,.:]|\s+)|first[,.:]?\s+|"
+    r"primeiro(?:[,.:]|\s+)|"
+    # Sequence alone is not intent ("First, the parser checks ...").
+    r"first[,.:]?\s+(?=let\s+me\b|i(?:['’]ll|\s+(?:will|need to|am going to))\b|"
+    r"(?:checking|reading|running|inspecting|verifying|testing)\b)|"
     r"iniciando\s+|come[c\u00e7]|agora\s+vou\s+|agora\s+vamos\s+|"
-    r"deixa\s+(?:eu\s+)?(?:vou|ver|ler|confer)"
+    r"deixa\s+(?:eu\s+)?(?:vou|ver|ler|confer|dar\s+uma\s+olhada\b)|"
+    r"j[aá]\s+volto\s+com\s+(?:o|os)\s+resultados?\b|"
+    r"running\s+(?:the\s+)?(?:tests?|test\s+suite|build|lint|pytest)\b"
     r")",
     re.IGNORECASE,
 )
@@ -84,7 +89,7 @@ _RESULT_RE = re.compile(
 # Everyday verbs excluded so casual phrases like "Vou viajar" do not match as tool promises.
 _EVERYDAY_EXCLUSION_RE = re.compile(
     r"^\s*(?:agora\s+)?(?:vou|vamos|i['\u2019]ll|i\s+will)\s+"
-    r"(?:viajar|dormir|almo[c\u00e7]ar|jantar|sair|chegar|morar)\b",
+    r"(?:viajar|dormir|almo[c\u00e7]ar|jantar|sair|chegar|morar|ao|aos|à|às)\b",
     re.IGNORECASE,
 )
 
@@ -204,12 +209,28 @@ def _strip_non_prose(text: str, *, inline: str = " ") -> str:
     return cleaned
 
 
+_WAIT_NOTICE = re.compile(
+    r"(?:(?:(?:isso|isto|essa operação)\s+)?(?:pode|vai)\s+(?:levar|demorar)\s+"
+    r"(?:um pouco|um instante|(?:alguns|uns|\d+)\s+(?:segundos|minutos))"
+    r"|(?:por favor,?\s+)?aguarde(?:\s+(?:um instante|um momento|um pouco))?"
+    r"|(?:this|it)\s+(?:may|might|can|will)\s+take\s+(?:a moment|a while|"
+    r"(?:a few|some|\d+)\s+(?:seconds|minutes))|please wait)[.!…]*",
+    re.IGNORECASE,
+)
+
+
+def only_wait_notices(text: str) -> bool:
+    return bool(text.strip()) and all(
+        _WAIT_NOTICE.fullmatch(part.strip()) for part in _SENT_BOUNDARY_RE.split(text)
+        if part.strip())
+
+
 def _last_sentence_with_punct(cleaned: str) -> tuple[str, str]:
-    """Return (sentence_text, trailing_punctuation) for the last non-empty sentence."""
+    """Skip standalone wait notices, never results, questions or conditions."""
     parts = _SENT_BOUNDARY_RE.split(cleaned)
     for candidate in reversed(parts):
         candidate = candidate.strip()
-        if candidate:
+        if candidate and not _WAIT_NOTICE.fullmatch(candidate):
             punct = candidate[-1] if candidate[-1] in ".!?" else ""
             return candidate, punct
     return "", ""
@@ -239,7 +260,7 @@ _DEV_ACTION_PT = re.compile(
 _DEV_TARGET_PT = re.compile(
     r"\s+(?:(?:o|a|os|as|um|uma|no|na|ao|em)\s+)?"
     r"(?:<code>|[A-Za-z_][\w./\\-]*(?:[/\\][\w.-]+|\.\w{1,8})\b|"
-    r"(?:testes?|arquivos?|su[ií]te|patch|diff|pytest|build|lint)\b)",
+    r"(?:testes?|arquivos?|su[ií]te|patch|correç(?:ão|ões)|diff|pytest|build|lint)\b)",
     re.IGNORECASE,
 )
 _DEV_REPORT_PT = re.compile(
@@ -332,13 +353,13 @@ def _dev_progress_after_edit(text: str) -> bool:
 def detect_promise(text: str) -> bool:
     """Return True if the last relevant sentence announces a pending action.
 
-    Conservative decision: inspects ONLY the last non-empty sentence after
-    stripping code fences, inline code, and quoted spans. Interrogatives,
+    Inspect the last sentence after stripping standalone wait notices,
+    code fences, inline code, and quoted spans. Interrogatives,
     result claims, and everyday-life verbs are excluded.
     """
     if not text or not text.strip():
         return False
-    cleaned = _strip_non_prose(text)
+    cleaned = _strip_non_prose(text).replace("**", "").replace("__", "")
     last, punct = _last_sentence_with_punct(cleaned)
     if not last:
         return False
@@ -348,6 +369,10 @@ def detect_promise(text: str) -> bool:
         # completed check is evidence of the result, not an announcement
         return False
     if _EVERYDAY_EXCLUSION_RE.search(last):
+        return False
+    last = _DEV_PREFIX_PT.sub("", last, count=1)
+    if re.match(r"^running\b", last, re.I) and re.search(
+            r"\b(?:passed|failed|takes|shows|returns|is|was)\b", last, re.I):
         return False
     if _PROMISE_START_RE.search(last):
         # promise-start wins over embedded result words: "Vou verificar
@@ -418,10 +443,29 @@ def is_explicit_echo(response_text: str, user_text: str) -> bool:
     return False
 
 
+_NO_ACTION = re.compile(
+    r"\b(?:sem executar|(?:s[oó]|apenas) planej(?:e|ar)|n[aã]o (?:execute|rode|"
+    r"aja|use ferramentas|fa[çc]a (?:alterações|nada))|aguarde (?:minha )?(?:aprovação|autorização)|"
+    r"do not (?:execute|run|use tools|act)|don['’]t (?:execute|run|use tools)|plan only)\b", re.I)
+_AWAIT_APPROVAL = re.compile(
+    r"\b(?:(?:ap[oó]s|com|mediante|aguardando|preciso d[ae]) (?:a )?(?:sua )?"
+    r"(?:aprovaç[ãa]o|permiss[ãa]o|autorizaç[ãa]o)|se voc[eê] (?:autorizar|aprovar|permitir)|"
+    r"posso (?:prosseguir|executar|continuar)\s*\?|(?:with|after|pending) (?:your )?approval\b)",
+    re.I)
+
+
+def requires_permission(user: str, answer: str) -> bool:
+    return bool(_NO_ACTION.search(_strip_non_prose(user or "")) or
+                _AWAIT_APPROVAL.search(_strip_non_prose(answer or "")))
+
+
 def _is_pending_promise(a: Attempt) -> bool:
     return (
         a.tools_available
+        # detect_promise already ignores code. A trailing example cannot
+        # discharge a promise made in the surrounding prose.
         and detect_promise(a.text)
+        and not requires_permission(a.user_text, a.text)
         and not a.saw_tool_result
         and not a.in_progress
         and not is_explicit_echo(a.text, a.user_text)
@@ -451,6 +495,8 @@ def decide(a: Attempt, attempts_used: int) -> tuple[str, str]:
     if a.writing_uncertain:
         return ("verify_state", "writing_uncertain")
     if a.tool_calls > 0:
+        if requires_permission(a.user_text, ""):
+            return ("blocked", "permission_required")
         return ("forward", "tool_calls")
     if a.in_progress:
         return ("wait", "in_progress")
@@ -458,6 +504,10 @@ def decide(a: Attempt, attempts_used: int) -> tuple[str, str]:
         return ("blocked", "blocked")
     if a.truncated or a.status not in _VALID_RUN_STATUSES:
         return ("incomplete", "truncated_or_failed")
+    if (a.tools_available and requires_permission(a.user_text, a.text)
+            and (not a.text.strip() or detect_promise(a.text) or a.status == "interrupted"
+                 or _is_missing_proof(a))):
+        return ("blocked", "permission_required")
 
     has_content = _has_delivery_content(a)
     pending_promise = _is_pending_promise(a)

@@ -40,6 +40,14 @@ from server import ConnPool  # noqa: E402
 
 PROMISE = "Vou rodar os testes agora."
 FINAL = "Conferi e os 12 testes passaram."
+# Literal expectation (not server.TURN_INCOMPLETE_NOTE): the exhaustion
+# warning must name the unconfirmed action, the 2 recovery attempts and
+# the state check before repeating -- asserting against the product
+# constant alone would pass even if its wording regressed.
+EXPECTED_INCOMPLETE_NOTE = (
+    "[gateway] A execução da ação pendente não foi confirmada após "
+    "2 tentativas de retomada. Confira o estado antes de repetir a ação."
+)
 LONG_PARTIAL = "PARCIAL-LONGO " + "detalhe " * 60
 assert len(LONG_PARTIAL) > 400
 
@@ -486,7 +494,10 @@ def test_f02_three_promises_no_fourth_call_honest_finish(
     text = _extract_text(adapter, r)
     finish = _extract_finish(adapter, r)
     assert len(gateway_env.recorded_chats) == 3
-    assert PROMISE in text
+    # Exhaustion must expose the unconfirmed action, never a fresh promise.
+    assert PROMISE not in text
+    assert text.strip() == EXPECTED_INCOMPLETE_NOTE
+    assert "não foi confirmada" in text
     # Honest contract: finish_reason stays normal, never length/max_tokens.
     assert finish == _expected_finish_ok(adapter)
     assert finish not in ("length", "max_tokens", "incomplete")
@@ -515,25 +526,34 @@ def test_f02_internal_incomplete_signal(gateway_env):
     assert incomplete["reason"] == "pending_promise"
     assert "pending_tool_calls" in incomplete
     assert "side_effect_unknown" in incomplete
-    assert server.TURN_INCOMPLETE_NOTE in (result.get("text") or "")
+    assert EXPECTED_INCOMPLETE_NOTE in (result.get("text") or "")
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
 def test_f06_long_interrupted_partial_loses_to_short_complete(
         gateway_env, adapter):
-    user_text = f"Rode os testes F06 ({adapter})"
+    # Selection by validity, not length: the short COMPLETE answer must
+    # beat the long INTERRUPTED partial. The request is informational
+    # and the winning text makes no execution claim -- a success
+    # declaration such as FINAL would need a tool call and its result
+    # as proof (covered by F01/F08), never text alone.
+    short_complete = "Resposta curta e completa."
+    user_text = f"Explique o caso F06 ({adapter})"
     gateway_env.chat_script.append(_text_events(PROMISE))
     gateway_env.chat_script.append(
         _text_events(LONG_PARTIAL, status="interrupted"))
-    gateway_env.chat_script.append(_text_events(FINAL))
+    gateway_env.chat_script.append(_text_events(short_complete))
 
     r = asyncio.run(_call_json(adapter, _make_turn1_body(adapter, user_text)))
     text = _extract_text(adapter, r)
-    assert FINAL in text
-    assert text.count(FINAL) == 1
+    assert text.strip() == short_complete
+    assert text.count(short_complete) == 1
     assert "PARCIAL-LONGO" not in text
+    assert FINAL not in text
+    assert _extract_calls(adapter, r) == []
     assert _extract_finish(adapter, r) == _expected_finish_ok(adapter)
     assert len(gateway_env.recorded_chats) == 3
+    assert len(gateway_env.recorded_continues) == 0
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
@@ -549,12 +569,18 @@ def test_f08_two_calls_reversed_results_match_ids(gateway_env, adapter):
         r1 = await _call_json(adapter, _make_turn1_body(adapter, user_text))
         calls = _extract_calls(adapter, r1)
         assert [c["id"] for c in calls] == ["inv-1", "inv-2"]
+        assert [c["arguments"] for c in calls] == [
+            {"suite": "a"}, {"suite": "b"}]
         assert _extract_finish(adapter, r1) == _expected_finish_call(adapter)
 
-        # Results returned in REVERSE order: inv-2 before inv-1.
+        # Results returned in REVERSE order: inv-2 before inv-1. Each
+        # result states its suite count, and 5 + 7 = 12 is exactly what
+        # FINAL claims -- the conclusion is backed by the results
+        # supplied, not by association of IDs alone.
         r2_body = _make_turn2_body(
             adapter, user_text, r1, calls,
-            [("inv-2", "resultado-inv-2"), ("inv-1", "resultado-inv-1")])
+            [("inv-2", "suite b: 7 testes passaram"),
+             ("inv-1", "suite a: 5 testes passaram")])
         r2 = await _call_json(adapter, r2_body)
         return r2
 
@@ -567,8 +593,8 @@ def test_f08_two_calls_reversed_results_match_ids(gateway_env, adapter):
     inv_results = gateway_env.recorded_continues[0]["invoke_results"]
     assert len(inv_results) == 2
     assert dict(inv_results) == {
-        "inv-1": "resultado-inv-1",
-        "inv-2": "resultado-inv-2",
+        "inv-1": "suite a: 5 testes passaram",
+        "inv-2": "suite b: 7 testes passaram",
     }
 
 
@@ -653,5 +679,9 @@ def test_oa_stream_f02_three_promises_no_fourth_call(gateway_env):
         if c.get("finish_reason")
     ]
     assert len(gateway_env.recorded_chats) == 3
-    assert PROMISE in text
+    assert PROMISE not in text
+    assert text.strip() == EXPECTED_INCOMPLETE_NOTE
+    assert "não foi confirmada" in text
+    assert not any(c.get("delta", {}).get("tool_calls") for ch in p
+                   for c in ch.get("choices", []))
     assert finishes == ["stop"]

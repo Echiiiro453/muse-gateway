@@ -120,6 +120,7 @@ def round_env(monkeypatch):
         return None
 
     monkeypatch.setattr(server, "ensure_tools_registered", _noop_reg)
+    monkeypatch.setattr(server, "_RESCUE", server._RESCUE.copy())
     monkeypatch.setattr(server, "_save_sessions", lambda: None)
     monkeypatch.setitem(server.state, "session", "auto")
     monkeypatch.setitem(server.state, "sessions", {})
@@ -213,7 +214,9 @@ def test_round_nudge_media_barram_tentativa2(round_env, monkeypatch):
     assert "https://v/x.webp" in text  # anexo entregue
 
 
-def test_round_force_call_mantem_nudge_apesar_de_media(round_env, monkeypatch):
+@pytest.mark.parametrize("mode", ["legacy", "observe"])
+def test_round_force_call_mantem_nudge_apesar_de_media(round_env, monkeypatch, mode):
+    monkeypatch.setenv("MUSE_TURN_POLICY", mode)
     # muse: force_call (tool_choice required) — cliente EXIGIU chamada;
     # regerar e custo consciente dele, nao acidente
     c = _install(monkeypatch, FakeClient(script=[
@@ -226,3 +229,25 @@ def test_round_force_call_mantem_nudge_apesar_de_media(round_env, monkeypatch):
     assert len(c.calls) == 3  # nudge rodou as 2 tentativas
     assert c.calls[1][0] == server.TOOL_NUDGE
     assert c.calls[2][0] == server.TOOL_NUDGE
+    assert result["text"].count(server.REQUIRED_FAIL_WARNING) == 1
+
+
+@pytest.mark.parametrize("mode", ["legacy", "observe"])
+def test_round_required_media_durante_nudge_compatibilidade(round_env, monkeypatch, mode):
+    monkeypatch.setenv("MUSE_TURN_POLICY", mode)
+    c = _install(monkeypatch, FakeClient(script=[
+        [_ta("oi"), _done()], [_pres(), _done()], [_ta("oi"), _done()]]))
+    _, result = asyncio.run(_drive(FakeReq(), _body(tool_choice="required")))
+    assert [prompt for prompt, _ in c.calls[1:]] == [server.TOOL_NUDGE] * 2
+    assert result["text"].count(server.REQUIRED_FAIL_WARNING) == 1
+
+
+def test_round_required_commentary_on_preserva_geracao(round_env, monkeypatch):
+    monkeypatch.setenv("MUSE_TURN_POLICY", "on")
+    c = _install(monkeypatch, FakeClient(script=[[_ta("oi"), _marker()]]))
+    out, result = asyncio.run(_drive(FakeReq(), _body(tool_choice="required")))
+    assert len(c.calls) == 1
+    assert result["required_call_missing"] and not result.get("calls")
+    assert result["text"].startswith("oi")
+    assert result["text"].count("tool_choice=required") == 1
+    assert "".join(v for k, v in out if k == "text") == result["text"]
