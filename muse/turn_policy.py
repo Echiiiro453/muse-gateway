@@ -61,7 +61,6 @@ _PROMISE_START_RE = re.compile(
     r"conferindo\b|conferir\w*|"
     r"checando\b|checar\w*|"
     r"let\s+me\s+|i['\u2019]ll\s+|i\s+will\s+|reading\s+|"
-    r"primeiro(?:[,.:]|\s+)|"
     # Sequence alone is not intent ("First, the parser checks ...").
     r"first[,.:]?\s+(?=let\s+me\b|i(?:['’]ll|\s+(?:will|need to|am going to))\b|"
     r"(?:checking|reading|running|inspecting|verifying|testing)\b)|"
@@ -350,6 +349,24 @@ def _dev_progress_after_edit(text: str) -> bool:
     return _dev_header_ok(header)
 
 
+_WORK_PT = (
+    r"(?:conferir|verificar|checar|ler|testar|rodar|executar|validar|editar|"
+    r"corrigir|analisar|revisar|implementar|aplicar|inspecionar)"
+)
+_NEXT_WORK_PT = re.compile(
+    r"(?:^|[,;:]\s*|\b(?:e|mas|para|depois)\s+)"
+    r"(?:(?:também|em seguida|agora)\s+)?"
+    r"(?:(?:vou|vamos|preciso|precisamos)\s+(?:(?:de|primeiro|agora)\s+)?)?"
+    + _WORK_PT + r"\b", re.I)
+_WORK_CONTEXT_PT = re.compile(
+    r"\b(?:pasta|diretório|projeto|repositório|arquivos?|código|readme|diff|"
+    r"patch|testes?|suíte|pytest|build|lint|logs?|parser|scripts?|comandos?)\b", re.I)
+_SEQUENCE_PT = re.compile(
+    r"^(?:primeiro(?:\s+lugar)?|primeiramente|em primeiro lugar)(?:\s*[,.:]\s*|\s+)", re.I)
+_NEED_WORK_PT = re.compile(
+    r"^(?:preciso|precisamos)\s+(?:(?:de|primeiro|agora)\s+)?" + _WORK_PT + r"\b", re.I)
+
+
 def detect_promise(text: str) -> bool:
     """Return True if the last relevant sentence announces a pending action.
 
@@ -368,9 +385,21 @@ def detect_promise(text: str) -> bool:
     if _PAST_TENSE_RE.match(last):
         # completed check is evidence of the result, not an announcement
         return False
-    if _EVERYDAY_EXCLUSION_RE.search(last):
-        return False
     last = _DEV_PREFIX_PT.sub("", last, count=1)
+    # Sequence markers are not a commitment by the speaker. Classify the
+    # following clause with the same intent checks as a standalone sentence.
+    last = _SEQUENCE_PT.sub("", last, count=1)
+    if _EVERYDAY_EXCLUSION_RE.search(last):
+        return bool(_WORK_CONTEXT_PT.search(last) and _NEXT_WORK_PT.search(last))
+    if re.match(r"^(?:verificando|conferindo|checando|lendo)\b", last, re.I):
+        clauses = re.split(r"[,;:]\s*", last, maxsplit=1)
+        if len(clauses) == 2:
+            conclusion = clauses[1]
+            if (_DEV_FINITE_PT.search(conclusion) or _DEV_REPORT_PT.search(conclusion)
+                    or re.search(r"\b(?:rejeita|valida|analisa|aceita|descarta)\b", conclusion, re.I)):
+                return bool(_NEXT_WORK_PT.search(conclusion))
+    if _NEED_WORK_PT.match(last):
+        return not re.search(r"\b(?:mas não vou|sem executar)\b", last, re.I)
     if re.match(r"^running\b", last, re.I) and re.search(
             r"\b(?:passed|failed|takes|shows|returns|is|was)\b", last, re.I):
         return False
@@ -445,7 +474,7 @@ def is_explicit_echo(response_text: str, user_text: str) -> bool:
 
 _NO_ACTION = re.compile(
     r"\b(?:sem executar|(?:s[oó]|apenas) planej(?:e|ar)|n[aã]o (?:execute|rode|"
-    r"aja|use ferramentas|fa[çc]a (?:alterações|nada))|aguarde (?:minha )?(?:aprovação|autorização)|"
+    r"aja|use ferramentas|fa[çc]a nada)|aguarde (?:minha )?(?:aprovação|autorização)|"
     r"do not (?:execute|run|use tools|act)|don['’]t (?:execute|run|use tools)|plan only)\b", re.I)
 _AWAIT_APPROVAL = re.compile(
     r"\b(?:(?:ap[oó]s|com|mediante|aguardando|preciso d[ae]) (?:a )?(?:sua )?"
@@ -454,8 +483,18 @@ _AWAIT_APPROVAL = re.compile(
     re.I)
 
 
+_NO_CHANGES = re.compile(
+    r"\b(?:n[aã]o\s+(?:fa[çc]a\s+(?:nenhuma\s+)?altera[çc](?:[aã]o|[oõ]es)|"
+    r"(?:altere|modifique)\b)|(?:somente|apenas)\s+leitura|read-only)\b", re.I)
+
+
+def changes_forbidden(user: str) -> bool:
+    return bool(_NO_CHANGES.search(_strip_non_prose(user or "")))
+
+
 def requires_permission(user: str, answer: str) -> bool:
-    return bool(_NO_ACTION.search(_strip_non_prose(user or "")) or
+    prompt = _strip_non_prose(user or "")
+    return bool(_NO_ACTION.search(prompt) or _NO_CHANGES.search(prompt) or
                 _AWAIT_APPROVAL.search(_strip_non_prose(answer or "")))
 
 

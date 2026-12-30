@@ -2745,3 +2745,80 @@ def test_p0_E03_accepted_reset_reconnect_available(p0, tmp_path, monkeypatch):
     asyncio.run(run())
     assert h.connects == [True] and len(h.scripts) == 1
     assert len(h.sends) == 1 and effect.read_text().splitlines() == ["/chat/stream"]
+
+
+@pytest.mark.parametrize("api", list(_PATHS))
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("answer,recover", [
+    ("Verificando o código, encontrei uma vírgula fora de lugar.", False),
+    ("Primeiro, o parser verifica se a entrada está vazia.", False),
+    ("First, the parser checks for empty input.", False),
+    ("Vou à pasta do projeto e rodar os testes.", True),
+    ("Vou ao mercado.", False),
+    ("Primeiro, preciso conferir o código.", True),
+    ("Primeiro, vou verificar.", True),
+    ("Vou verificar se os testes passaram.", True),
+])
+@pytest.mark.parametrize("split", [False, True])
+def test_revisao_621e09b_prosa(p0, api, stream, answer, recover, split):
+    prompt = _WORK if recover else "Qual a causa da falha?"
+    body = _request_p0(api, stream, prompt, ["run_tests"])
+    events = [_text_events(c)[0] for c in (answer if split else [answer])] + _DONE_ONLY
+    p0.chat_script.append(events)
+    p0.chat_script.extend([_invoke_events("check")] if recover else [_text_events(answer)] * 2)
+    parts, calls, *_ = _public_p0(api, stream, asyncio.run(_post_p0(api, body)))
+    assert "".join(parts) == ("" if recover else answer)
+    assert calls == ([("check", "run_tests")] if recover else [])
+    assert len(p0.recorded_chats) == 1 + int(recover)
+    assert detect_promise(answer) is recover
+
+
+@pytest.mark.parametrize("api", list(_PATHS))
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("restricted", [False, True])
+def test_revisao_621e09b_read(p0, api, stream, restricted, monkeypatch):
+    rejected = []
+
+    async def reject(self, ident, result):
+        rejected.append(ident)
+
+    monkeypatch.setattr(p0, "invoke_result", reject, raising=False)
+    prompt = "Leia o README." + (" Não faça alterações." if restricted else "")
+    body = _request_p0(api, stream, prompt, ["read_file"])
+    p0.chat_script.append(_invoke_p0([("read", "read_file")]))
+    parts, calls, *_ = _public_p0(api, stream, asyncio.run(_post_p0(api, body)))
+    assert calls == ([] if restricted else [("read", "read_file")])
+    assert len(p0.recorded_chats) == 1
+    if restricted:
+        assert rejected == ["read"] and not server.state["pending_invokes"]
+        assert "somente leitura" in "".join(parts)
+
+
+@pytest.mark.parametrize("text,pending", [
+    ("Verificando o código, ele está quebrado e vou corrigir.", True),
+    ("Conferindo o log, o erro é X; vou aplicar a correção.", True),
+    ("Verificando a entrada, o parser rejeita vazias.", False),
+    ("Verificando o código: encontrei uma vírgula.", False),
+    ("Vou à pasta e ler o README.", True),
+    ("Vou ao mercado, mas preciso verificar o código.", True),
+    ("Vou à pasta, rodar os testes.", True),
+    ("Vou à loja para verificar o preço.", False),
+    ("Vou ao mercado para testar o carro.", False),
+    ("Em primeiro lugar, vou verificar.", True),
+    ("Preciso agora conferir o código.", True),
+    ("Preciso conferir o código, mas não vou executar nada.", False),
+])
+def test_revisao_621e09b_contexto(text, pending):
+    assert detect_promise(text) is pending
+
+
+@pytest.mark.parametrize("restriction", [
+    "Não faça nenhuma alteração.", "Nao faca alteracoes.", "Não altere nada.",
+    "Não modifique o arquivo.", "Somente leitura.", "Read-only.",
+])
+def test_revisao_621e09b_restricoes(p0, restriction):
+    body = _request_p0("chat", True, "Leia o README. " + restriction, ["read_file"])
+    p0.chat_script.append(_text_events("Vou ler o README."))
+    parts, calls, *_ = _public_p0("chat", True, asyncio.run(_post_p0("chat", body)))
+    assert "".join(parts) == server.TURN_READ_ONLY_NOTE
+    assert not calls and len(p0.recorded_chats) == 1

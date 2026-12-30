@@ -2140,6 +2140,7 @@ _RESCUE = {"interrupted_vistos": 0, "nudges": 0, "retry_vazio": 0,
 from muse.turn_policy import (Attempt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
                               decide as _tp_decide,
                               detect_promise, is_explicit_echo, requires_permission, only_wait_notices,
+                              changes_forbidden,
                               pick_best as _tp_pick_best)
 
 
@@ -2202,19 +2203,22 @@ TURN_INCOMPLETE_NOTE = (
     "2 tentativas de retomada. Confira o estado antes de repetir a ação."
 )
 TURN_PERMISSION_NOTE = "[gateway] A execução não foi autorizada. Nenhuma retomada foi iniciada."
+TURN_READ_ONLY_NOTE = ("[gateway] Alterações proibidas. Não foi possível garantir que a "
+                       "ferramenta seja de somente leitura. Nenhuma chamada foi encaminhada.")
 
 
 # Only plain work announcements are disposable. The policy can request
 # recovery for a broader set of texts than we can safely remove.
 _ACTION_OPENERS = (
-    "vou", "vamos", "agora", "primeiro", "first", "em seguida", "deixa",
+    "vou", "vamos", "agora", "primeiro", "primeiramente", "em primeiro lugar",
+    "preciso", "precisamos", "first", "em seguida", "deixa",
     "já volto", "verificando", "verificar", "conferindo", "conferir",
     "checando", "checar", "lendo", "aplicando", "rodando",
     "executando", "testando", "editando", "implementando", "corrigindo",
     "let me", "i'll", "i’ll", "i will", "running", "reading",
 )
 _ACTION_VERB = re.compile(
-    r"\b(?:verificar|conferir|checar|ler|buscar|examinar|inspecionar|"
+    r"\b(?:verificar|conferir|checar|ler|buscar|examinar|inspecionar|analisar|revisar|"
     r"dar uma olhada|implementar|editar|corrigir|aplicar|rodar|executar|"
     r"testar|validar|verificando|conferindo|checando|lendo|aplicando|"
     r"rodando|executando|testando|editando|implementando|corrigindo|"
@@ -2226,6 +2230,12 @@ _PROSE_BREAK = re.compile(r"(?<=[.!?…])\s+|\n+")
 
 
 def _announcement(text):
+    # A later intention can require recovery without making the preceding
+    # diagnosis disposable.
+    if re.match(r"^\s*(?:verificando|conferindo|checando|lendo)\b", text, re.I):
+        clauses = re.split(r"[,;:]\s*", text, maxsplit=1)
+        if len(clauses) == 2 and re.search(r"\b(?:vou|vamos|preciso|precisamos)\b", clauses[1], re.I):
+            return False
     return (not _KEEP_EXPLANATION.search(text) and _ACTION_VERB.search(text)
             and detect_promise(text))
 
@@ -2491,7 +2501,8 @@ class _AnnouncementBuffer:
                     and not _PROSE_BREAK.search(text.strip())):
                 self.suppressed = True
                 _TURN_POLICY["suppressed"] = _TURN_POLICY.get("suppressed", 0) + 1
-                return TURN_PERMISSION_NOTE, TURN_PERMISSION_NOTE
+                note = TURN_READ_ONLY_NOTE if changes_forbidden(user) else TURN_PERMISSION_NOTE
+                return note, note
             return text, tail
         rest = tail
         while rest:
@@ -7222,6 +7233,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         or ((bool(json_spec) or _turn_policy_mode() == "on")
             and requires_permission(_tp_user_text, "")))
     denied_invoke = False
+    permission_note = TURN_READ_ONLY_NOTE if changes_forbidden(_tp_user_text) else TURN_PERMISSION_NOTE
 
     async def reject_prohibited(entry, event):
         # Reject on the owning connection before registering any pending
@@ -7232,7 +7244,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         if ident:
             try:
                 await asyncio.wait_for(
-                    _send_expired_error(entry.client, ident, TURN_PERMISSION_NOTE), 1.0)
+                    _send_expired_error(entry.client, ident, permission_note), 1.0)
             except asyncio.TimeoutError:
                 pass
 
@@ -7307,6 +7319,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
 
     def blocked_reply(text):
         _tp_count("blocked")
+        result["permission_blocked"] = True
         if json_spec:
             result["json_unsatisfied"] = True
             error = json.dumps({"error": "permission_required"})
@@ -7315,7 +7328,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         tail = announcements.tail
         if _announcement(tail):
             tail = ""
-        suffix = tail + ("\n\n" if sent or tail else "") + TURN_PERMISSION_NOTE
+        suffix = tail + ("\n\n" if sent or tail else "") + permission_note
         return sent + suffix, suffix
     json_buffer = bool(json_spec and body.get("stream")
                        and not json_force)
@@ -9283,7 +9296,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
             if result.get("side_effect_unknown") or (
                     isinstance(incomplete, dict) and incomplete.get("side_effect_unknown")):
                 delivery = "uncertain"
-            elif result.get("text") == TURN_PERMISSION_NOTE:
+            elif result.get("permission_blocked") or result.get("text") in (TURN_PERMISSION_NOTE, TURN_READ_ONLY_NOTE):
                 delivery = "blocked"
             elif (incomplete or result.get("truncated") or result.get("review_overflow")
                   or result.get("required_call_missing")):
