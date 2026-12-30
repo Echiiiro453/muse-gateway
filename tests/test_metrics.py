@@ -394,14 +394,28 @@ def test_alerta_generico_promove_para_sessao_no_episodio(monkeypatch,
         raise TimeoutError()
 
     async def roda():
+        quarta_processada = asyncio.Event()
+        marcadores = []
+
+        def registrar_estado():
+            # O watchdog chama snapshot_fn depois de atualizar os marcadores.
+            if falhas["n"] in (3, 4):
+                marcadores.append(((tmp_path / metrics.MARKER_ALERTA).is_file(),
+                                   (tmp_path / metrics.MARKER_SESSAO).is_file()))
+            if falhas["n"] == 4:
+                quarta_processada.set()
+
         tarefa = asyncio.create_task(metrics.watchdog_loop(
-            probe, None, None, interval=0.02, max_fails=3))
-        await asyncio.sleep(0.16)
-        tarefa.cancel()
+            probe, None, registrar_estado, interval=0.02, max_fails=3))
         try:
-            await tarefa
-        except asyncio.CancelledError:
-            pass
+            await asyncio.wait_for(quarta_processada.wait(), timeout=5)
+        finally:
+            tarefa.cancel()
+            try:
+                await tarefa
+            except asyncio.CancelledError:
+                pass
+        assert marcadores == [(True, False), (False, True)]
 
     asyncio.run(roda())
     assert falhas["n"] >= 4
