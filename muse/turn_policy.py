@@ -394,6 +394,31 @@ def diagnosis_prefix(text: str) -> str:
     return text.rstrip()[:-len(clause[intent.start():])].rstrip(" ,;:") + "."
 
 
+_COMPOUND_PT = re.compile(
+    r"^(?:(?:auditoria|auditando|análise|analisando|revisão|revisando)\b"
+    r"[^!?;:\n]{0,260}?(?:\s*[—–:,]\s*|\s+-\s+)(?:agora\s+)?"
+    r"(?:vou\s+(?:ler|verificar|conferir|analisar|examinar|revisar|inspecionar)|"
+    r"verificando|conferindo|lendo|analisando|examinando|revisando|dou uma olhada)"
+    r"|(?:(?:beleza|tá|ok|certo)[,!]\s+vou|bora|deixa eu)\s+"
+    r"(?:ler|conferir|rodar|executar|verificar|testar|inspecionar)"
+    r"|vou auditar)\b", re.I)
+
+
+def compound_intent_pt(text: str) -> bool:
+    """One prospective clause only; a finding or quoted example is not disposable."""
+    if len(text) > 512:
+        return False
+    text = text.strip()
+    intent = _COMPOUND_PT.match(text)
+    return bool(intent and not re.search(r"[.!?]\s+|\n|[?;]", text)
+                and not re.search(r"\berro\b", intent.group(), re.I)
+                and not re.search(
+                    r"\b(?:não|se quiser|se (?:você |voce |me )?(?:autorizar|permitir|aprovar)|"
+                    r"concluíd[ao]|detectei|encontrei|falhou|já conferi|"
+                    r"negad[ao]|bloquead[ao]|mas|porém|resultado|indisponível|"
+                    r"constatei|achei|verifiquei|passaram|corrigi|identifiquei)\b", text, re.I))
+
+
 def detect_promise(text: str) -> bool:
     """Return True if the last relevant sentence announces a pending action.
 
@@ -409,6 +434,8 @@ def detect_promise(text: str) -> bool:
         return False
     if "?" in punct or last.endswith("?"):
         return False
+    if compound_intent_pt(last):
+        return True
     if _PAST_TENSE_RE.match(last):
         # completed check is evidence of the result, not an announcement
         return False

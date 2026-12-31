@@ -1239,7 +1239,8 @@ def test_chat_reset_disconnected_apos_texto_nao_reenvia_turno():
     asyncio.run(go())
 
 
-def test_chat_reset_disconnected_sem_emissao_reenvia_turno():
+def test_chat_reset_disconnected_sem_emissao_reenvia_turno(monkeypatch):
+    monkeypatch.setenv("MUSE_TURN_POLICY", "legacy")
     # RETRY-01 (outro lado): sem NADA emitido o reconnect+reenvio
     # continua permitido (retry E seguro) — comportamento preservado.
     async def go():

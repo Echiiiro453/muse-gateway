@@ -178,8 +178,9 @@ def test_status_antes_do_primeiro_conteudo_retry_entrega_uma_vez():
 
 
 def test_bug_commit_ambiguo_reset_pre_emissao_retry_limitado_e_desconhecido(
-        tmp_path):
-    # Politica do projeto (test_pool_prewarm.py::
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("MUSE_TURN_POLICY", "legacy")
+    # Política de compatibilidade (test_pool_prewarm.py::
     # test_chat_reset_disconnected_sem_emissao_reenvia_turno): reset antes
     # de qualquer emissao REENVIA o turno. Risco residual, sem
     # idempotency-key: se o backend ja tinha aceito/commitado o POST
