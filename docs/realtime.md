@@ -15,11 +15,12 @@ $env:MUSE_NATIVE_VOICE = "1"
 # Inicie o Gateway neste ambiente com a configuração usual.
 # No ambiente do cliente:
 python -m pip install sounddevice websockets
-python scripts/native_call.py --mic --unfiltered --seconds 60
+python scripts/native_call.py --mic --unfiltered
 ```
 
-Use fones. Após `ready`, o cliente envia o microfone à Meta até o fim do
-tempo ou Ctrl+C, inclusive nas pausas. A conversa pode ficar no histórico da
+Use fones. Após `ready`, o cliente envia o microfone à Meta até Ctrl+C ou
+desconexão, inclusive nas pausas. `--seconds 60` limita a duração se desejado.
+A conversa pode ficar no histórico da
 conta. Não habilite logs de depuração de transporte. O limiar de volume silencia
 o retorno durante a fala local. Ruído pode interromper o áudio. O provedor
 decide se interrompe a geração. A reprodução direta **pode incluir preâmbulos**.
@@ -33,10 +34,53 @@ todos os clientes com chave. Envie `{"type":"start","encoding":"PCM_24KHZ","unfi
 e aguarde `{"type":"ready","encoding":"PCM_24KHZ","unfiltered":true}`.
 O Gateway aguarda uma pausa na saudação. Troque PCM16 mono little-endian a
 24 kHz simultaneamente: envie 1.920 bytes a cada 40 ms e receba blocos de
-tamanho variável. Limite de 180 segundos após `ready`. Envie `{"type":"cancel"}`
+tamanho variável. Sem limite de duração após `ready`. Envie `{"type":"cancel"}`
 e aguarde `cancelled`. Em caso de erro de encerramento, confira a conta antes
 de iniciar nova ligação. `native_unavailable` inclui dependências ausentes,
 falha de admissão, mídia indisponível ou falha ao encerrar.
+
+### OpenCode V2
+
+Com a chamada direta habilitada, adicione o provedor a `providers` em
+`opencode.json`. Ajuste o caminho da chave local:
+
+```json
+{
+  "providers": {
+    "muse-voice": {
+      "name": "Muse Gateway",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:18081/v1/opencode",
+        "apiKey": "{file:~/.secrets/muse-gateway-key}"
+      },
+      "models": {
+        "muse-voice": {
+          "name": "Muse Voz (direta)",
+          "type": "realtime",
+          "realtime": {
+            "protocol": "openai-realtime",
+            "transports": ["websocket"],
+            "auth": "ephemeral"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Selecione **Muse Voz (direta)** no modo de voz. Iniciar a chamada envia
+o áudio do microfone à Meta e aceita reprodução sem filtro. Desligue ao terminar.
+O OpenCode obtém uma credencial de uso único em `POST /v1/opencode/realtime/client_secrets`
+e tem 60 segundos para abrir `WS /v1/opencode/realtime?model=muse-voice`.
+Use um único processo. O Gateway não limita o tempo de conversa; desconexões,
+falhas de mídia ou políticas do provedor podem encerrá-la.
+
+Compatibilidade parcial com OpenAI Realtime: apenas áudio PCM16 mono a 24 kHz.
+As indicações de fala são estimadas pelo volume. A chamada é independente do
+chat; instruções, ferramentas, imagens e texto do projeto não são encaminhados.
+Não há transcrição nem garantia de cancelamento da geração remota.
 
 ## Ditado
 

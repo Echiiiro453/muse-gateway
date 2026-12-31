@@ -335,6 +335,7 @@ def _watchdog_snapshot() -> dict:
 _RATE_LIMIT_PATHS = frozenset({
     "/v1/chat/completions", "/v1/responses", "/v1/messages",
     "/v1/images/generations", "/v1/audio/speech", "/v1/audio/transcriptions",
+    "/v1/opencode/realtime/client_secrets",
 })
 _RATE_LIMIT_LOCK = threading.Lock()
 
@@ -799,7 +800,7 @@ _dictation_slots = threading.BoundedSemaphore(2)
 _native_slot = threading.BoundedSemaphore(1)
 
 
-def _dictation_key(ws):
+def _voice_local(ws, query=b""):
     import ipaddress
 
     try:
@@ -808,7 +809,7 @@ def _dictation_key(ws):
     except ValueError:
         return None
     headers = ws.headers
-    if (ws.scope.get("query_string") or "origin" in headers
+    if (ws.scope.get("query_string", b"") != query or "origin" in headers
             or len(headers.getlist("host")) != 1):
         return None
     host = headers["host"].lower()
@@ -817,6 +818,13 @@ def _dictation_key(ws):
         return None
     if match[2] and state.get("port") and match[2] != str(state["port"]):
         return None
+    return True
+
+
+def _dictation_key(ws):
+    if not _voice_local(ws):
+        return None
+    headers = ws.headers
     auth, keys = headers.getlist("authorization"), headers.getlist("x-api-key")
     if len(auth) + len(keys) != 1:
         return None
@@ -860,6 +868,46 @@ async def native_voice(ws: WebSocket):
             await ws.close(code=1008)
             return
         await serve(ws, state["cookies_file"], lambda: _dictation_key(ws) == key)
+    finally:
+        _native_slot.release()
+
+
+@app.post("/v1/opencode/realtime/client_secrets")
+async def voice_secret(request: Request):
+    from muse import opencode_voice as voice
+    key = _dictation_key(request)
+    if not key or os.getenv("MUSE_NATIVE_VOICE") != "1" or not state.get("cookies_file"):
+        return JSONResponse({"error": "voice unavailable"}, status_code=403)
+    try:
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 262144:
+                return JSONResponse({"error": "session too large"}, status_code=413)
+            raw.extend(chunk)
+        body = json.loads(raw)
+        if body["session"]["model"] != voice.MODEL:
+            raise ValueError
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return JSONResponse({"error": "invalid voice session"}, status_code=400)
+    secret = voice.issue(key)
+    if secret is None:
+        return JSONResponse({"error": "too many pending sessions"}, status_code=429)
+    return JSONResponse(secret, headers={"Cache-Control": "no-store"})
+
+
+@app.websocket("/v1/opencode/realtime")
+async def opencode_voice(ws: WebSocket):
+    from muse import opencode_voice as voice
+    if (os.getenv("MUSE_NATIVE_VOICE") != "1" or not state.get("cookies_file")
+            or not _voice_local(ws, b"model=muse-voice")):
+        await ws.close(code=1008)
+        return
+    key, protocol = voice.redeem(ws, _valid_api_keys(state))
+    if not key or not _native_slot.acquire(blocking=False):
+        await ws.close(code=1008)
+        return
+    try:
+        await voice.serve(ws, state["cookies_file"], protocol, lambda: key in _valid_api_keys(state))
     finally:
         _native_slot.release()
 

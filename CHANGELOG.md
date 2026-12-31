@@ -5,6 +5,11 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.10.1] - 2026-12-31
+
+- Integração experimental de voz do OpenCode por WebSocket, com credencial local de uso único e áudio PCM16 a 24 kHz. [Configuração e limites](docs/realtime.md).
+- Removido o limite de duração da chamada nativa no Gateway e no cliente Python. `--seconds` permanece opcional. O ditado continua com seus limites próprios.
+
 ## [0.10.0] - 2026-12-31
 
 - Chamada nativa experimental por `WS /v1/realtime/native`, em Python com WebRTC/Opus e sinalização ULLC da sessão Muse. Desativada por padrão. Exige `requirements-rtc.txt` e consentimento para áudio sem filtro. [Instruções](docs/realtime.md).
