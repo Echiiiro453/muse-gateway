@@ -54,7 +54,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from muse.client import (MuseClient, MuseError, _ws_alive,
                          _drop_commentary_enabled)
 from muse import bridge, presence, responses_bridge
-from muse import __version__ as MUSE_GATEWAY_VERSION
+from muse import __version__ as MUSE_GATEWAY_VERSION, file_locale
 
 # P02 (identidade do build): so fonte confiavel — o operador injeta
 # MUSE_BUILD_SHA no ambiente do SERVICO no deploy. NAO se infere pelo
@@ -2045,7 +2045,7 @@ AGENT_DISCIPLINE_ENABLED = os.environ.get("MUSE_AGENT_DISCIPLINE", "1").lower() 
 AGENT_DISCIPLINE = """DISCIPLINA DE AGENTE — OBRIGATÓRIA, aplica-se a todo o turno:
 1. Nunca emita mensagem de intenção ou preâmbulo ("vou verificar...", "primeiro vou conferir..."). Se vai agir, faça as chamadas de ferramenta AGORA, neste mesmo turno.
 2. Nunca encerre o turno enquanto houver trabalho pendente: só encerre com (a) o ENTREGÁVEL FINAL completo pedido pelo usuário, ou (b) uma chamada de ferramenta em andamento.
-3. Texto é entregável: só escreva quando for o resultado final ou um resultado parcial JÁ concluído. Anúncio de ação sem execução é proibido.
+3. Texto é entregável: só escreva quando for o resultado final ou um resultado parcial JÁ concluído. Anúncio de ação sem execução é proibido. Se falta um lote autorizado, chame a ferramenta no mesmo turno. Após timeout, confira o destino antes de continuar apenas o que falta.
 4. Continue trabalhando até a entrega solicitada, respeitando permissões e cancelamentos. Se faltar informação indispensável, faça somente a pergunta necessária; não peça confirmação para etapas já autorizadas.
 5. Passo falhou? Use uma alternativa autorizada quando existir. Permissão negada, cancelamento ou efeito de escrita incerto são bloqueios reais: não contorne a recusa nem repita a escrita sem verificar o estado.
 6. Ações independentes entre si? Emita TODAS as chamadas de ferramenta NO MESMO turno (em paralelo, num único bloco) — NÃO espere o resultado de uma para emitir a outra. Só serialize quando uma chamada depender da saída da anterior. Exemplo: ler dois arquivos distintos = 2 chamadas no mesmo turno.
@@ -2138,11 +2138,14 @@ _RESCUE = {"interrupted_vistos": 0, "nudges": 0, "retry_vazio": 0,
 #   legacy       - comportamento pre-91 (_deve_nudge por tamanho)
 #   observe      - decide + loga divergencia, AGE legacy (A/B sem custo)
 from muse.turn_evidence import (Evidence, action_key, batch_evidence, failure_key,
-                                fence_state, independent_findings)
+                                fence_state, independent_findings, timeout_key,
+                                uncertain_timeout)
 from muse.turn_policy import (Attempt, compound_intent_pt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
                               decide as _tp_decide,
                               detect_promise, is_explicit_echo, requires_permission, only_wait_notices,
+                              pending_file_work,
                               changes_forbidden, gerund_clause_pt, diagnosis_prefix,
+                              file_announcement_pt,
                               pick_best as _tp_pick_best)
 
 
@@ -2181,7 +2184,7 @@ def _last_user_text(body: dict, protocol: str) -> str:
 def _round_attempt(text: str, status: str, truncated: bool,
                    tools_available: bool, saw_media: bool = False,
                    user_text: str = "", tool_calls: int = 0,
-                   in_progress: bool = False) -> Attempt:
+                   in_progress: bool = False, after_tool: bool = False) -> Attempt:
     # saw_tool_result False por construcao: o texto do TURNO nao tem
     # execucao comprovada atras de si (resultado de ferramenta ANTES do
     # turno e contexto, nao prova da acao prometida DEPOIS dele — guia
@@ -2192,7 +2195,7 @@ def _round_attempt(text: str, status: str, truncated: bool,
                    tools_available=bool(tools_available),
                    saw_media=bool(saw_media),
                    tool_calls=tool_calls,
-                   in_progress=bool(in_progress),
+                   in_progress=bool(in_progress), after_tool=after_tool,
                    claims_result=_task_pending_proof(),
                    user_text=user_text or "")
 
@@ -2212,6 +2215,9 @@ TURN_READ_ONLY_NOTE = ("[gateway] Alterações proibidas. Não foi possível gar
 # Only plain work announcements are disposable. The policy can request
 # recovery for a broader set of texts than we can safely remove.
 _ACTION_OPENERS = (
+    *file_locale.OPENERS,
+    "copiando", "organizando", "retomando", "extraindo", "transferindo",
+    "renomeando", "movendo", "separando", "integrando", "estou",
     "auditoria", "auditando", "análise", "analisando", "revisão", "revisando",
     "beleza", "tá", "ok", "certo", "bora",
     "vou", "vamos", "agora", "primeiro", "primeiramente", "em primeiro lugar",
@@ -2220,6 +2226,8 @@ _ACTION_OPENERS = (
     "checando", "checar", "lendo", "aplicando", "rodando",
     "executando", "testando", "editando", "implementando", "corrigindo",
     "let me", "i'll", "i’ll", "i will", "running", "reading",
+    "continuando",
+    "gerando", "criando", "atualizando", "depois",
 )
 _ACTION_VERB = re.compile(
     r"\b(?:verificar|conferir|checar|ler|buscar|examinar|inspecionar|analisar|revisar|"
@@ -2230,11 +2238,11 @@ _ACTION_VERB = re.compile(
 _KEEP_EXPLANATION = re.compile(
     r"[?:;]|\b(?:risco|permissão|aprovação|autorizaç[ãa]o|consentimento|"
     r"bloquead[oa]|cuidado|atenção|se você|unless|permission|risk|approval)\b", re.I)
-_PROSE_BREAK = re.compile(r"(?<=[.!?…])\s+|\n+")
+_PROSE_BREAK = re.compile(r"(?<=[.!?…])\s+|\n+|(?<=[。！？])\s*(?=\S)")
 
 
 def _announcement(text):
-    if compound_intent_pt(text):
+    if compound_intent_pt(text) or file_announcement_pt(text):
         return True
     # A later intention can require recovery without making the preceding
     # diagnosis disposable.
@@ -2467,7 +2475,7 @@ class _AnnouncementBuffer:
                 if start is not None and _announcement(text[start:br.start()]):
                     break
                 start = br.end()
-        self.boundary = text.rstrip().endswith((".", "!", "?", "…")) or text.endswith("\n")
+        self.boundary = text.rstrip().endswith((".", "!", "?", "…", "。", "！", "？")) or text.endswith("\n")
         if start is not None:
             if not text[start:].strip():
                 # Whitespace alone (e.g. the newline after a closing
@@ -2503,12 +2511,20 @@ class _AnnouncementBuffer:
         text = text[self.removed:]
         if not tail or is_explicit_echo(text, user):
             return text, tail
+        # Keep the limits on a retry visible alongside the failure report.
+        if (re.search(r",\s+sem (?:tocar|alterar|modificar|apagar|mover)\b", tail, re.I)
+                and re.search(r"\b(?:parei|falhou|timeout|tempo limite|interrompida)\b",
+                              text[:-len(tail)], re.I)):
+            return text, tail
         if requires_permission(user, text):
             if (not acting and tail == text and _announcement(text)
                     and not _PROSE_BREAK.search(text.strip())):
                 self.suppressed = True
                 _TURN_POLICY["suppressed"] = _TURN_POLICY.get("suppressed", 0) + 1
                 note = TURN_READ_ONLY_NOTE if changes_forbidden(user) else TURN_PERMISSION_NOTE
+                if file_announcement_pt(text):
+                    kind = "read" if note == TURN_READ_ONLY_NOTE else "blocked"
+                    note = file_locale.note(file_locale.language(user), kind, note)
                 return note, note
             return text, tail
         rest = tail
@@ -2543,7 +2559,24 @@ class _AnnouncementBuffer:
         return text[:-len(tail)] + rest, rest
 
 
+_COPY_CLAIM = re.compile(
+    r"^(?:já\s+)?(?:copiei\b|cópias?\s+(?:principa(?:l|is)\s+)?(?:prontas?|concluídas?)\b)",
+    re.I)
+
+# Recovery candidates only. These names never grant permission or override
+# a restriction on changes. Tools still have to pass reject_json_invoke.
+_INSPECTION_CANDIDATES = frozenset({"read", "read_file", "file_read", "glob", "grep", "list_files"})
+
+
+def _inventory_key(text):
+    return " ".join(text.replace("**", "").split())
+
+
 def _pending_context(text):
+    if pending_file_work(text):
+        tail = _PROSE_BREAK.split(text.rstrip())[-1]
+        if tail and file_announcement_pt(tail):
+            return text.rstrip()[:-len(tail)].rstrip()
     # A named target identifies what remains unconfirmed in the warning.
     # Keep that context, but don't repeat a bare intention as an answer.
     if re.search(r"\b[\w-]+\.[a-zA-Z0-9]{1,8}\b", text):
@@ -7217,6 +7250,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     result["saw_commentary"] = False
     _tp_incomplete = None  # TURN_POLICY-01: pendencia p/ o orquestrador
     _tp_user_text = _last_user_text(body, protocol)
+    locale = file_locale.language(_tp_user_text) if _turn_policy_mode() == "on" and not body.get("gateway_task") else "pt"
+    incomplete_note = file_locale.note(locale, "incomplete", TURN_INCOMPLETE_NOTE)
     # muse B3: dedup de URLs de anexo por REQUEST (nao por rodada) —
     # reemissao da mesma presentation na continuacao/nudge nao duplica o
     # anexo (media_seen era local de cada chat_events)
@@ -7243,6 +7278,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             and requires_permission(_tp_user_text, "")))
     denied_invoke = False
     permission_note = TURN_READ_ONLY_NOTE if changes_forbidden(_tp_user_text) else TURN_PERMISSION_NOTE
+    permission_note = file_locale.note(locale, "read" if permission_note == TURN_READ_ONLY_NOTE else "blocked",
+                                       permission_note)
 
     async def reject_prohibited(entry, event):
         # Reject on the owning connection before registering any pending
@@ -7311,12 +7348,24 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     returned_ids = {tr["id"] for tr in tool_results if isinstance(tr.get("id"), str)}
     previous_action = previous_failure = None
     repeated_failure = stalled = False
+    uncertain_actions = set()
+    timeout_blocked = False
     stall_note = ("[gateway] Ação sem progresso: duas tentativas idênticas retornaram "
                   "o mesmo erro. Verifique a causa antes de repetir.")
 
-    async def stop_repeat(entry, call):
-        nonlocal stalled
-        if not repeated_failure or action_key(call) != previous_action:
+    async def stop_repeat(entry, call, *, recovery=False):
+        nonlocal stalled, stall_note, timeout_blocked
+        if not uncertain_actions and not repeated_failure:
+            return False
+        if uncertain_actions and (timeout_key(call) in uncertain_actions or
+                                  (recovery and call["name"].casefold() not in _INSPECTION_CANDIDATES)):
+            timeout_blocked = True
+            _TURN_POLICY["timeout_replays_blocked"] = _TURN_POLICY.get("timeout_replays_blocked", 0) + 1
+            stall_note = ("[gateway] A ferramenta atingiu o tempo limite. "
+                          "Uma parte da operação pode ter sido concluída. "
+                          "Confira o destino antes de repetir a mesma ação.")
+            stall_note = file_locale.note(locale, "unknown", stall_note)
+        elif not repeated_failure or action_key(call) != previous_action:
             return False
         # A rejeição já resolve este ID no turno, mesmo se o envio expirar.
         # Um evento posterior não pode reutilizá-lo para outra ferramenta.
@@ -7350,7 +7399,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         if await reject_json_invoke(entry, event, name):
             return None
         call = {"id": ident, "name": name, "arguments": _parse_params(payload.get("params_json"))}
-        if await stop_repeat(entry, call):
+        if await stop_repeat(entry, call, recovery=True):
             return None
         _remember_invokes(pending, [call], payload, session_id, text, key=key,
                           entry=entry, sess_inst=inst)
@@ -7361,7 +7410,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     def blocked_reply(text):
         _tp_count("blocked")
         if stalled and not denied_invoke:
-            result["incomplete"] = {"reason": "no_progress"}
+            result["incomplete"] = ({"reason": "writing_uncertain", "side_effect_unknown": True}
+                                    if timeout_blocked else {"reason": "no_progress"})
         else:
             result["permission_blocked"] = True
         if json_spec:
@@ -7622,6 +7672,12 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 records = [
                     (r.get("tool_name"), tr.get("text", ""))
                     for r, tr in zip(inv_recs, tool_results) if r]
+                # An interrupted shell may already have written to disk.
+                # Do not replay it even once, including a recovery invoke.
+                uncertain_actions.update(
+                    rec["timeout_key"] for rec, tr in zip(inv_recs, tool_results)
+                    if rec and rec.get("timeout_key")
+                    and uncertain_timeout(rec.get("tool_name"), tr.get("text")))
                 result["_check_test_claims"] = batch_evidence(records)
                 result["_findings"] = independent_findings(records)
                 # Só encadear falhas de uma única operação correlacionada.
@@ -7852,9 +7908,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             saw_media=saw_media,
                             user_text=_tp_user_text,
                             tool_calls=len(calls or []),
-                            in_progress=saw_commentary and not md_status)
+                            in_progress=saw_commentary and not md_status,
+                            after_tool=announcements.enabled)
                         _tp_action, _tp_reason = _tp_decide(_tp_att, 0)
                         _tp_count(_tp_action)
+                        if (announcements.enabled and _tp_action == "recover"
+                                and _tp_reason == "pending_promise" and not detect_promise(streamed)):
+                            _TURN_POLICY["file_step_recoveries"] = (
+                                _TURN_POLICY.get("file_step_recoveries", 0) + 1)
                         if (tp_mode == "observe"
                                 and (_tp_action == "recover")
                                 != _tp_legacy_trig):
@@ -7867,6 +7928,9 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     _tp_trigger = (_tp_action == "recover" if tp_mode == "on"
                                    else _tp_legacy_trig)
                     initial_text = streamed
+                    file_pending = (policy_enabled and _tp_trigger and announcements.enabled
+                                    and not calls and not saw_media and not body.get("gateway_task")
+                                    and pending_file_work(initial_text))
                     streamed, public = announcements.finish(
                         streamed, _tp_user_text, acting=bool(calls or _tp_trigger))
                     if announcements.suppressed:
@@ -7874,6 +7938,17 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         result["announcement_suppressed"] = True
                     if public:
                         yield ("text", public)
+                    if (file_pending and uncertain_actions and not any(
+                            name.casefold() in _INSPECTION_CANDIDATES
+                            for name in _json_rescue_commands(body, protocol).values())):
+                        # No read-only contract for shell: a retry may repeat a write.
+                        result["incomplete"] = {"reason": "verify_state", "side_effect_unknown": True}
+                        notice = ("\n\n" if streamed.strip() else "") + file_locale.note(locale, "unknown",
+                            "[gateway] Resultado anterior incerto. Confira o destino antes de "
+                            "repetir a operação. Nenhuma retomada automática foi iniciada.")
+                        full = streamed + notice
+                        yield ("text", notice)
+                        return
                     if not calls and \
                             _tp_trigger and \
                             not review_invoke_bloqueado and \
@@ -7923,7 +7998,11 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             nudge_truncated = False
                             nudge_overflow = False
                             async for kind, ev in chat_events(
-                                    request, entry.client, TURN_NUDGE,
+                                    request, entry.client, (
+                                        TURN_NUDGE + " Houve tempo limite. Verifique primeiro o "
+                                        "estado do destino por leitura autorizada. Não repita a "
+                                        "escrita. Se não puder verificar, informe a incerteza."
+                                        if uncertain_actions else TURN_NUDGE),
                                     session_id=session_id,
                                     media_seen=round_media_seen,
                                     media_log=result.get("media_generated"),
@@ -7993,6 +8072,23 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             print(f"[round] nudge tentativa {n_att + 1}/2 "
                                   f"status={nudge_status} "
                                   f"text_len={len(nudge_full)}", flush=True)
+                            if (file_pending and not calls and not nudge_saw_media
+                                    and nudge_status == "completed" and not nudge_truncated):
+                                answer = _inventory_key(nudge_full)
+                                if answer == _inventory_key(streamed):
+                                    # Formatting changes are not evidence of new work.
+                                    nudge_full = ""
+                                elif file_locale.copy_report(nudge_full, _COPY_CLAIM):
+                                    # The recovery round issued no call. Never retry a
+                                    # possible write based on an unsupported success.
+                                    result["incomplete"] = {"reason": "verify_state",
+                                                            "side_effect_unknown": True}
+                                    notice = ("\n\n" if streamed.strip() else "") + file_locale.note(locale, "unknown",
+                                        "[gateway] A retomada não confirmou a cópia. "
+                                        "Confira o destino antes de repetir a operação.")
+                                    full = streamed + notice
+                                    yield ("text", notice)
+                                    return
                             _tp_new = Attempt(
                                 text=nudge_full,
                                 status=nudge_status or "completed",
@@ -8002,6 +8098,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 saw_media=nudge_saw_media,
                                 claims_result=_task_pending_proof(),
                                 user_text=_tp_user_text,
+                                after_tool=announcements.enabled,
                                 overflow=nudge_overflow)
                             if not policy_enabled:
                                 # legacy/observe: selecao por tamanho
@@ -8071,7 +8168,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                     initial_text, md_status, truncated,
                                     tools_available=_tp_tools_avail,
                                     saw_media=saw_media,
-                                    user_text=_tp_user_text) \
+                                    user_text=_tp_user_text, after_tool=announcements.enabled) \
                                     if initial_text.strip() else Attempt(
                                     tools_available=_tp_tools_avail,
                                     saw_media=saw_media)
@@ -8087,7 +8184,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                     _TURN_POLICY["incompletos"] += 1
                                     if initial_text.strip() and not hold_buf:
                                         aviso = (("\n\n" if streamed.strip() else "")
-                                                 + TURN_INCOMPLETE_NOTE)
+                                                 + incomplete_note)
                                         yield ("text", aviso)
                                         full = (full or streamed) + aviso
                                     print(f"[turn_policy] recuperacoes "
@@ -8138,7 +8235,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             modo, emitir = _nudge_delivery(streamed, best)
                             if modo == "replace" and md_status == "interrupted" and streamed:
                                 result["_replace_partial"] = True
-                            pending_note = ("\n\n" if best.strip() else "") + TURN_INCOMPLETE_NOTE
+                            pending_note = ("\n\n" if best.strip() else "") + incomplete_note
                             if modo == "skip":
                                 if _tp_pending:
                                     # TURN_POLICY-01: promessa repetida ja
@@ -8155,7 +8252,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                         "side_effect_unknown": False}
                                     _TURN_POLICY["incompletos"] += 1
                                     if not hold_buf:
-                                        aviso = ("\n\n" if (full or streamed).strip() else "") + TURN_INCOMPLETE_NOTE
+                                        aviso = ("\n\n" if (full or streamed).strip() else "") + incomplete_note
                                         yield ("text", aviso)
                                         full = (full or streamed) + aviso
                                     print(f"[turn_policy] orcamento esgotado "
@@ -8971,7 +9068,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 "side_effect_unknown": False}
                             _TURN_POLICY["incompletos"] += 1
                             if initial_text.strip() and not hold_buf:
-                                aviso = ("\n\n" if streamed.strip() else "") + TURN_INCOMPLETE_NOTE
+                                aviso = ("\n\n" if streamed.strip() else "") + incomplete_note
                                 yield ("text", aviso)
                                 full = (full or streamed) + aviso
                             print(f"[turn_policy] recuperacoes vazias com "
@@ -9011,7 +9108,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     modo, emitir = _nudge_delivery(streamed, best)
                     if modo == "replace" and md_status == "interrupted" and streamed:
                         result["_replace_partial"] = True
-                    pending_note = ("\n\n" if best.strip() else "") + TURN_INCOMPLETE_NOTE
+                    pending_note = ("\n\n" if best.strip() else "") + incomplete_note
                     if force_call and modo == "skip":
                         # texto confabulado ja streamado (unsend
                         # impossivel): o aviso chega como evento novo
@@ -9037,7 +9134,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 "side_effect_unknown": False}
                             _TURN_POLICY["incompletos"] += 1
                             if not hold_buf:
-                                aviso = ("\n\n" if (full or streamed).strip() else "") + TURN_INCOMPLETE_NOTE
+                                aviso = ("\n\n" if (full or streamed).strip() else "") + incomplete_note
                                 yield ("text", aviso)
                                 full = (full or streamed) + aviso
                             print(f"[turn_policy] orcamento esgotado com "
@@ -9634,6 +9731,7 @@ def _remember_invokes(pending: dict, calls: list[dict], invoke_payload: dict,
         pending[inv_id] = {"invoke_id": inv_id,
                            "tool_name": matched.get("name") if matched else None,
                            "action_key": action_key(matched) if matched else None,
+                           "timeout_key": timeout_key(matched) if matched else None,
                            "command_id": invoke_payload.get("command_id", ""),
                            "session_id": invoke_payload.get("session_id") or session_id,
                            "pre_text": pre_text,

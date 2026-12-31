@@ -4,6 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from .test_receipt import parse_details
+from . import file_locale
 
 
 _ERROR = re.compile(
@@ -14,10 +15,48 @@ _NOT_RUNNERS = {"read", "read_file", "file_read", "glob", "grep", "list_files",
                 "edit_file", "write_file", "apply_patch"}
 
 
+_TIMEOUT_RESULT = re.compile(
+    r"^(?:(?:error|erro)\s*:\s*)?(?:(?:bash|shell|command|comando|process|tool)\s+)?"
+    r"(?:timed out|timeout|outcome_unknown|tempo limite (?:excedido|esgotado))"
+    r"(?:[.!:]|\s+(?:after|após|de|em)\s+\d|$)", re.I)
+_BASH_TIMEOUT = re.compile(
+    r"(?:^|\n)<bash_metadata>\s*bash tool terminated command after exceeding "
+    r"timeout\s+\d+\s*ms\s*</bash_metadata>\s*$", re.I)
+
+
+def uncertain_timeout(tool, output):
+    """Only a correlated tool receipt, never the model's explanation."""
+    if not isinstance(tool, str) or tool.casefold() not in {
+            "bash", "shell", "powershell", "write", "write_file", "edit",
+            "edit_file", "apply_patch", "patch"} or not isinstance(output, str):
+        return False
+    if len(output) <= 65536 and output.lstrip().startswith("{"):
+        try:
+            receipt = json.loads(output)
+        except (ValueError, RecursionError):
+            receipt = None
+        if isinstance(receipt, dict) and (
+                receipt.get("timed_out") is True or
+                receipt.get("status") in ("timeout", "timed_out", "outcome_unknown")):
+            return True
+    return bool(file_locale.timeout(output) or _TIMEOUT_RESULT.match(output[:512].strip()) or
+                _BASH_TIMEOUT.search(output[-1024:]))
+
+
 def action_key(call):
     canonical = json.dumps([call["name"], call["arguments"]], sort_keys=True,
                            separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def timeout_key(call):
+    """A label or a longer timeout does not make a shell command new."""
+    args = call.get("arguments")
+    if (str(call.get("name")).casefold() in {"shell", "bash", "powershell"}
+            and isinstance(args, dict) and isinstance(args.get("command"), str)):
+        args = {k: v for k, v in args.items() if k not in {"description", "timeout"}}
+        return action_key({"name": call["name"], "arguments": args})
+    return action_key(call)
 
 
 def failure_key(output):
