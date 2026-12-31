@@ -517,6 +517,10 @@ def _load_cookies_locked(path: str, domain: str | None = None) -> dict:
     return cookies
 
 
+class _ChatWriteUncertain(Exception):
+    """A chat frame may have reached the peer before the send failed."""
+
+
 class MuseError(Exception):
     """Erro do backend Muse.
 
@@ -2361,8 +2365,13 @@ class MuseClient:
                 raise MuseError("_send sem conexao")
             stream_id, frames = transport.encrypt_http_request(
                 method, path, self._headers_for(method), body)
-            for f in frames:
-                await asyncio.wait_for(ws.send(f), timeout=30)
+            try:
+                for f in frames:
+                    await asyncio.wait_for(ws.send(f), timeout=30)
+            except (websockets.ConnectionClosed, OSError, asyncio.TimeoutError) as exc:
+                if method == "POST" and path == "/chat/stream":
+                    raise _ChatWriteUncertain() from exc
+                raise
             return stream_id
 
     async def request(self, method: str, path: str, body: bytes = b"",
@@ -2860,6 +2869,7 @@ class MuseClient:
         # POST possivelmente aceito antes de reset/queda no _send: uma
         # falha posterior de reconexao nao apaga essa ambiguidade.
         ambiguous_post = False
+        mode = os.environ.get("MUSE_TURN_POLICY", "on").strip().lower()
         while retries < 3:
             await self._connect_restored()
             await self.subscribe(session_id)
@@ -2898,13 +2908,11 @@ class MuseClient:
                         print(f"[client.chat] stream {stream_id} enviado "
                               f"({len(message)} chars) session={session_id[:8]}",
                               flush=True)
-                    except websockets.ConnectionClosed:
-                        # _send inicial caiu: stream_id None, nada foi
-                        # emitido nesta tentativa (emitted so vira True
-                        # apos yield, e caminho com emissao nao volta
-                        # pra ca) — reconnect+reenvio e seguro.
+                    except (websockets.ConnectionClosed, _ChatWriteUncertain) as exc:
+                        # _send distingue a falha anterior ao primeiro frame
+                        # de uma queda dentro de ws.send.
                         stream_id = None
-                        ambiguous_post = True
+                        ambiguous_post = isinstance(exc, _ChatWriteUncertain)
                         reconnect = True
                         # P04 (teste deterministico novo): sem outcome
                         # explicito o finally classificava tentativa como
@@ -3273,7 +3281,10 @@ class MuseClient:
                         self._active_finish(session_id, gen_token,
                                             cancel=False)
             # caiu aqui: reconnect ou envio falhou
-            if _retries == 0:
+            # Rejeição HTTP explícita continua com o orçamento normal.
+            # Um reset não comprova rejeição. Repetir apenas nos modos
+            # de compatibilidade, nunca na geração única.
+            if _retries == 0 or (ambiguous_post and mode not in ("legacy", "observe")):
                 raise MuseError("chat: resultado desconhecido sem reenvio",
                                 kind="outcome_unknown")
             try:

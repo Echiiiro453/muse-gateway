@@ -45,7 +45,8 @@ def test_chat_idle_timeout_apos_parcial_marca_truncado_sem_reenvio():
     assert h.cancel_calls == [SID]
 
 
-def test_chat_reset_pre_emissao_e_reconexao_falha_resultado_desconhecido():
+def test_chat_reset_pre_emissao_e_reconexao_falha_resultado_desconhecido(monkeypatch):
+    monkeypatch.setenv("MUSE_TURN_POLICY", "legacy")
     # O primeiro POST pode ter sido aceito antes do reset. Se a
     # reconexao falha, o erro de reconexao nao pode apagar essa
     # ambiguidade: o chamador precisa de outcome_unknown para nao
@@ -73,7 +74,8 @@ def test_chat_reset_pre_emissao_e_reconexao_falha_resultado_desconhecido():
     assert h.cancel_calls == []
 
 
-def test_chat_retry_misto_status_e_reset_respeita_teto_unico():
+def test_chat_retry_misto_status_e_reset_respeita_teto_unico(monkeypatch):
+    monkeypatch.setenv("MUSE_TURN_POLICY", "legacy")
     # Politica: status explicito e reset pre-emissao dividem o mesmo
     # teto de 3 POSTs; esgotar com reset no historico e desconhecido,
     # esgotar so com rejeicoes explicitas segue chat_stream/status.

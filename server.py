@@ -2137,7 +2137,9 @@ _RESCUE = {"interrupted_vistos": 0, "nudges": 0, "retry_vazio": 0,
 #   on (default) - politica comanda gatilho/loop/entrega
 #   legacy       - comportamento pre-91 (_deve_nudge por tamanho)
 #   observe      - decide + loga divergencia, AGE legacy (A/B sem custo)
-from muse.turn_policy import (Attempt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
+from muse.turn_evidence import (Evidence, action_key, batch_evidence, failure_key,
+                                fence_state, independent_findings)
+from muse.turn_policy import (Attempt, compound_intent_pt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
                               decide as _tp_decide,
                               detect_promise, is_explicit_echo, requires_permission, only_wait_notices,
                               changes_forbidden, gerund_clause_pt, diagnosis_prefix,
@@ -2210,6 +2212,8 @@ TURN_READ_ONLY_NOTE = ("[gateway] Alterações proibidas. Não foi possível gar
 # Only plain work announcements are disposable. The policy can request
 # recovery for a broader set of texts than we can safely remove.
 _ACTION_OPENERS = (
+    "auditoria", "auditando", "análise", "analisando", "revisão", "revisando",
+    "beleza", "tá", "ok", "certo", "bora",
     "vou", "vamos", "agora", "primeiro", "primeiramente", "em primeiro lugar",
     "preciso", "precisamos", "first", "em seguida", "deixa",
     "já volto", "verificando", "verificar", "conferindo", "conferir",
@@ -2230,6 +2234,8 @@ _PROSE_BREAK = re.compile(r"(?<=[.!?…])\s+|\n+")
 
 
 def _announcement(text):
+    if compound_intent_pt(text):
+        return True
     # A later intention can require recovery without making the preceding
     # diagnosis disposable.
     # A second clause may contain a diagnosis even when a later action
@@ -7302,27 +7308,62 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             return True
         return False
 
+    returned_ids = {tr["id"] for tr in tool_results if isinstance(tr.get("id"), str)}
+    previous_action = previous_failure = None
+    repeated_failure = stalled = False
+    stall_note = ("[gateway] Ação sem progresso: duas tentativas idênticas retornaram "
+                  "o mesmo erro. Verifique a causa antes de repetir.")
+
+    async def stop_repeat(entry, call):
+        nonlocal stalled
+        if not repeated_failure or action_key(call) != previous_action:
+            return False
+        # A rejeição já resolve este ID no turno, mesmo se o envio expirar.
+        # Um evento posterior não pode reutilizá-lo para outra ferramenta.
+        returned_ids.add(call["id"])
+        stalled = True
+        try:
+            await asyncio.wait_for(_send_expired_error(entry.client, call["id"], stall_note), 1.0)
+        except asyncio.TimeoutError:
+            pass
+        return True
+
+    def track_attempt(call):
+        if previous_failure and previous_action == action_key(call):
+            pending[call["id"]]["previous_failure"] = previous_failure
+
+    def dispatchable_id(entry, ident):
+        # A repeat must never overwrite the owner of an outstanding call.
+        return (isinstance(ident, str) and bool(ident.strip())
+                and ident not in pending and ident not in entry.pending_invoke_ids
+                and (ident not in returned_ids or _turn_policy_mode() != "on"))
+
     async def nudge_call(entry, event, text, key, inst):
         payload = event.get("payload")
         if not isinstance(payload, dict):
             return None
         ident = payload.get("invoke_id")
-        if (not isinstance(ident, str) or not ident.strip()
-                or ident in pending or ident in entry.pending_invoke_ids):
+        if not dispatchable_id(entry, ident):
             return None
         cid = payload.get("command_id")
         name = state.get("command_names", {}).get(cid, cid) if isinstance(cid, str) else ""
         if await reject_json_invoke(entry, event, name):
             return None
         call = {"id": ident, "name": name, "arguments": _parse_params(payload.get("params_json"))}
+        if await stop_repeat(entry, call):
+            return None
         _remember_invokes(pending, [call], payload, session_id, text, key=key,
                           entry=entry, sess_inst=inst)
+        track_attempt(call)
         entry.pending_invoke_ids.add(ident)
         return call
 
     def blocked_reply(text):
         _tp_count("blocked")
-        result["permission_blocked"] = True
+        if stalled and not denied_invoke:
+            result["incomplete"] = {"reason": "no_progress"}
+        else:
+            result["permission_blocked"] = True
         if json_spec:
             result["json_unsatisfied"] = True
             error = json.dumps({"error": "permission_required"})
@@ -7331,7 +7372,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         tail = announcements.tail
         if _announcement(tail):
             tail = ""
-        suffix = tail + ("\n\n" if sent or tail else "") + permission_note
+        note = stall_note if stalled and not denied_invoke else permission_note
+        suffix = tail + ("\n\n" if sent or tail else "") + note
         return sent + suffix, suffix
     json_buffer = bool(json_spec and body.get("stream")
                        and not json_force)
@@ -7574,6 +7616,21 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         # (review fa33ca2 achado 2A)
         if alive:
             r0 = known[0]
+            # Só registros consumidos e vinculados a esta conexão contam.
+            # Um erro explícito de execução também não comprova sucesso.
+            if announcements.enabled and not body.get("gateway_task"):
+                records = [
+                    (r.get("tool_name"), tr.get("text", ""))
+                    for r, tr in zip(inv_recs, tool_results) if r]
+                result["_check_test_claims"] = batch_evidence(records)
+                result["_findings"] = independent_findings(records)
+                # Só encadear falhas de uma única operação correlacionada.
+                # Não inferir ordem causal entre resultados de um lote paralelo.
+                if len(known) == len(tool_results) == 1:
+                    previous_action = r0.get("action_key")
+                    previous_failure = failure_key(tool_results[0].get("text"))
+                    repeated_failure = bool(previous_failure and
+                                            r0.get("previous_failure") == previous_failure)
             session_id = r0["session_id"]
             pre_text = known[-1].get("pre_text") or ""
             to_send = [(r["invoke_id"], tr["text"])
@@ -7689,6 +7746,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                     continue
                                 p = ev.get("payload", {})
                                 inv_id = p.get("invoke_id") or ""
+                                if _turn_policy_mode() == "on" and not dispatchable_id(entry, inv_id):
+                                    continue
                                 name = state.get("command_names", {}).get(
                                     p.get("command_id", ""), p.get("command_id", ""))
                                 forced = wrong_forced_tool(name)
@@ -7699,6 +7758,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
                                         "name": name,
                                         "arguments": _parse_params(p.get("params_json"))}
+                                if await stop_repeat(entry, call):
+                                    continue
                                 # multi-invoke: acumula TODOS os invokes da
                                 # resposta (read+shell paralelos) — o generator
                                 # encerra sozinho apos a janela de grace do
@@ -7711,6 +7772,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                                   full, key=r0["key"], entry=entry,
                                                   sess_inst=(inst_cont
                                                              if conv_key else None))
+                                track_attempt(call)
                                 if inv_id:
                                     entry.pending_invoke_ids.add(inv_id)
                                 continue
@@ -7764,7 +7826,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 public = announcements.feed(sup)
                                 if public:
                                     yield ("text", public)
-                    if denied_invoke:
+                    if denied_invoke or (stalled and not calls):
                         full, public = blocked_reply(streamed)
                         streamed = full
                         yield ("text", public)
@@ -7923,7 +7985,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                             nudge_overflow or ov
                                     else:
                                         nudge_full += t
-                            if denied_invoke and not calls:
+                            if (denied_invoke or stalled) and not calls:
                                 full, public = blocked_reply(streamed)
                                 streamed = full
                                 yield ("text", public)
@@ -8074,6 +8136,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             if _tp_pending and announcements.suppressed:
                                 best = _pending_context(best) or streamed
                             modo, emitir = _nudge_delivery(streamed, best)
+                            if modo == "replace" and md_status == "interrupted" and streamed:
+                                result["_replace_partial"] = True
                             pending_note = ("\n\n" if best.strip() else "") + TURN_INCOMPLETE_NOTE
                             if modo == "skip":
                                 if _tp_pending:
@@ -8513,6 +8577,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                             continue
                         p = ev.get("payload", {})
                         inv_id = p.get("invoke_id") or ""
+                        if _turn_policy_mode() == "on" and not dispatchable_id(entry, inv_id):
+                            continue
                         name = state.get("command_names", {}).get(
                             p.get("command_id", ""), p.get("command_id", ""))
                         forced = wrong_forced_tool(name)
@@ -8943,6 +9009,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                     if _tp_pending and announcements.suppressed:
                         best = _pending_context(best) or streamed
                     modo, emitir = _nudge_delivery(streamed, best)
+                    if modo == "replace" and md_status == "interrupted" and streamed:
+                        result["_replace_partial"] = True
                     pending_note = ("\n\n" if best.strip() else "") + TURN_INCOMPLETE_NOTE
                     if force_call and modo == "skip":
                         # texto confabulado ja streamado (unsend
@@ -9220,6 +9288,158 @@ def _metrics_turn(turn_id: str, t0: float, ok: bool, protocol: str,
         print(f"[metrics] falha no registro de turno: {e!r}", flush=True)
 
 
+_TEST_REQUEST = re.compile(
+    r"\b(?:rode|execute|rodar|executar|run)\s+(?:(?:os|a|the)\s+)?"
+    r"(?:testes?|tests?|pytest|suíte)\b", re.I)
+_TEST_CLAIM = re.compile(
+    r"(?:\A[ \t]*|(?<=[.!?])\s+|\n[ \t]*)(?:(?:pronto|deu tudo certo)[,:]\s*)?(?:\*\*)?"
+    r"(?:(?:já\s+)?(?:rodei|executei|rodamos|executamos)\s+"
+    r"(?:(?:a|o|os|as)\s+)?(?:\d+\s+)?(?:testes?|pytest|suíte(?: de testes)?)"
+    r"|(?:todos\s+)?(?:os\s+)?(?:\d+(?:/\d+)?\s+)?testes\s+(?:passaram|aprovados)"
+    r"|suíte verde"
+    r"|I (?:ran|executed) (?:the )?tests|(?:all )?\d+ tests passed)"
+    r"(?:\*\*)?\s*(?:[.!:,;\n]|$)", re.I)
+_TEST_UNVERIFIED = "[gateway] A execução dos testes nesta etapa não foi confirmada."
+_SUCCESS_UNVERIFIED = "[gateway] Os resultados recebidos não confirmam esse sucesso nos testes."
+_TEST_LEAD = re.compile(
+    r"^\s*(?:rodei|executei|rodamos|executamos|pronto|já|todos|os|testes|i|all|suíte|deu)\b"
+    r"|^\s*(?:\d|\*\*|`)", re.I)
+
+
+def _claim_offset(text, user, previous, in_fence, final, evidence):
+    """A janela inclui contexto à esquerda para não criar início de frase artificial."""
+    if not previous and is_explicit_echo(text, user):
+        return None
+    scanned = 0
+    for match in _TEST_CLAIM.finditer(previous + text, len(previous)):
+        start = match.start() - len(previous)
+        if not final and match.end() == len(previous) + len(text):
+            continue
+        boundary = start + len(match.group()) - len(match.group().lstrip())
+        in_fence = fence_state(in_fence, text[scanned:boundary])
+        scanned = boundary
+        if in_fence[0]:
+            continue
+        if (previous + text[max(0, start - 64):start]).rstrip().endswith((":", "：")):
+            continue
+        if evidence.contradicts(match.group()):
+            return start
+    return None
+
+
+async def _public_delivery(agen, result, body, protocol):
+    """Guard a short SSE opening and check explicit test claims in a rolling window."""
+    enabled = (body.get("tools") and _turn_policy_mode() == "on"
+               and not _json_spec_from_body(body, protocol)
+               and not _review_request(body, protocol)
+               and not _compaction_signal(body)
+               and _tool_choice_mode(body.get("tool_choice"), protocol) != "none")
+    held = ""
+    released = False
+    cutoff = None
+    previous = ""
+    sent = 0
+    in_fence = ("", "")
+    user = _last_user_text(body, protocol) if enabled else ""
+    initial_check = bool(enabled and not body.get("gateway_task")
+                         and not extract_tool_results(body, protocol) and _TEST_REQUEST.search(user))
+    check = None
+    try:
+        async for kind, value in agen:
+            if not enabled or kind != "text":
+                yield kind, value
+                continue
+            if result.pop("_replace_partial", False):
+                if not released or not body.get("stream"):
+                    held = ""
+                    value = value.removeprefix("\n\n")
+                else:
+                    if held and cutoff is None:
+                        yield "text", held
+                    held = ""
+                    yield "text", "\n\n[gateway] Resposta interrompida. Retomada:\n\n"
+                    value = value.removeprefix("\n\n")
+                previous = ""
+                in_fence = ("", "")
+                cutoff = None
+                sent = 0
+            if cutoff is not None:
+                continue
+            check = result.get("_check_test_claims", Evidence() if initial_check else None)
+            if not check and (released or not body.get("stream")):
+                yield kind, value
+                continue
+            held += value
+            limit = 512 if check and (released or not initial_check) else 64
+            if len(held) <= limit:
+                continue
+            if check:
+                cutoff = _claim_offset(held, user, previous, in_fence, False, check)
+                if cutoff is not None:
+                    held = held[:cutoff]
+                    continue
+                # Manter contexto para uma alegação partida entre deltas.
+                split = len(held) - 256
+                if split <= 0:
+                    # Abrir o stream cedo sem dividir uma frase candidata.
+                    if _TEST_LEAD.match(held):
+                        continue
+                    # Nada antes da primeira fronteira pode iniciar uma
+                    # alegação. Reter a fronteira para o próximo delta.
+                    boundary = re.search(r"(?<=[.!?])\s|\n|`", held)
+                    split = boundary.start() if boundary else len(held)
+                    if not split:
+                        continue
+                if held[split-1:split+1] == "``":
+                    split = len(held[:split].rstrip("`")) or split
+                chunk, held = held[:split], held[split:]
+                in_fence = fence_state(in_fence, chunk)
+                previous = chunk[-1:]
+            else:
+                chunk, held = held, ""
+            released = True
+            sent += len(chunk)
+            yield "text", chunk
+        if not enabled:
+            return
+        if check and cutoff is None:
+            cutoff = _claim_offset(held, user, previous, in_fence, True, check)
+        if cutoff is not None:
+            prefix = held[:cutoff].rstrip()
+            note = ("\n\n" if prefix or sent else "") + (
+                _SUCCESS_UNVERIFIED if check.ran else _TEST_UNVERIFIED)
+            original = result.get("text") or ""
+            # Keep a diagnostic only if the same sentence occurs independently
+            # in the read result and after the rejected claim. Never republish
+            # arbitrary tool output or a second claim from the suffix.
+            findings = result.get("_findings")
+            if findings and len(original) - sent - cutoff <= 4096:
+                # Never detach a finding from a quotation, caveat or correction.
+                restored = {}
+                for part in _PROSE_BREAK.split(original[sent + cutoff:].strip()):
+                    part = part.strip()
+                    if part in findings:
+                        if part not in original[:sent + cutoff]:
+                            restored[part] = None
+                    elif part and not (_TEST_CLAIM.fullmatch(part) or
+                                       re.fullmatch(r"\d{1,9} passaram\.", part, re.I)):
+                        restored.clear()
+                        break
+                if restored:
+                    note += "\n\n" + " ".join(restored)
+            result["text"] = original[:sent] + prefix + note
+            if not result.get("calls"):
+                result.setdefault("incomplete", {"reason": "missing_proof"})
+            yield "text", prefix + note
+        elif held:
+            yield "text", held
+    finally:
+        result.pop("_check_test_claims", None)
+        result.pop("_findings", None)
+        result.pop("_replace_partial", None)
+        await agen.aclose()
+
+
 async def run_chat_round(request: Request, body: dict, protocol: str,
                          result: dict):
     """run_chat_round com journal de resiliencia (start/end).
@@ -9261,6 +9481,7 @@ async def run_chat_round(request: Request, body: dict, protocol: str,
                      "protocol": protocol, **diagnostics})
     agen = _run_chat_round_impl(request, body, protocol, result,
                                 turn_id=turn_id)
+    agen = _public_delivery(agen, result, body, protocol)
     _t_start = time.monotonic()
     ok = False
     try:
@@ -9409,7 +9630,10 @@ def _remember_invokes(pending: dict, calls: list[dict], invoke_payload: dict,
                         "[gateway] Call not dispatched: executor task state "
                         "does not authorize this operation."))
                 raise
+        matched = next((c for c in calls if c.get("id") == inv_id), None)
         pending[inv_id] = {"invoke_id": inv_id,
+                           "tool_name": matched.get("name") if matched else None,
+                           "action_key": action_key(matched) if matched else None,
                            "command_id": invoke_payload.get("command_id", ""),
                            "session_id": invoke_payload.get("session_id") or session_id,
                            "pre_text": pre_text,

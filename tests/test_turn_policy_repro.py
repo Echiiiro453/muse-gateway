@@ -810,8 +810,9 @@ async def _post_p0(api, body, on_send=None, *, timeout=10):
     return chunks
 
 
-def _public_p0(api, stream, chunks):
+def _public_p0(api, stream, chunks, expected_args=None):
     """Decode sends in order; return text fragments, calls, reason and response id."""
+    expected_args = {} if expected_args is None else expected_args
     from test_compaction_http import _sse_frames
 
     frames = [f for raw in chunks for f in _sse_frames(raw.decode())] if stream else []
@@ -841,7 +842,7 @@ def _public_p0(api, stream, chunks):
                 parts.append(msg["content"])
             for c in msg.get("tool_calls", []):
                 fn = c["function"]
-                assert json.loads(fn["arguments"]) == {}
+                assert json.loads(fn["arguments"]) == expected_args
                 calls.append((c["id"], fn["name"]))
         return parts, calls, reason, None
     if api == "anthropic":
@@ -869,7 +870,7 @@ def _public_p0(api, stream, chunks):
                 elif kind == "content_block_stop":
                     assert opened == p["index"]
                     if blocks[-1]["type"] == "tool_use":
-                        assert json.loads(args) == {}
+                        assert json.loads(args) == expected_args
                     opened = None
             assert opened is None
         else:
@@ -877,7 +878,7 @@ def _public_p0(api, stream, chunks):
             parts = [b["text"] for b in blocks if b["type"] == "text"]
         for b in blocks:
             if b["type"] == "tool_use":
-                assert b["input"] == {}
+                assert b["input"] == ({} if stream else expected_args)
                 calls.append((b["id"], b["name"]))
         return parts, calls, reason, None
     if stream:
@@ -895,12 +896,12 @@ def _public_p0(api, stream, chunks):
                 args = "".join(p["delta"] for k, p in frames
                                if k == "response.function_call_arguments.delta"
                                and p["item_id"] == item["id"])
-                assert json.loads(args) == json.loads(item["arguments"]) == {}
+                assert json.loads(args) == json.loads(item["arguments"]) == expected_args
     else:
         parts = [obj.get("output_text", "")]
     for item in obj["output"]:
         if item["type"] == "function_call":
-            assert json.loads(item["arguments"]) == {}
+            assert json.loads(item["arguments"]) == expected_args
             calls.append((item["call_id"], item["name"]))
     return parts, calls, obj["status"], obj["id"]
 
@@ -926,7 +927,8 @@ def _request_p0(api, stream, prompt, names, choice=None):
     return body
 
 
-def _return_p0(api, body, text, calls, rid, outputs):
+def _return_p0(api, body, text, calls, rid, outputs, expected_args=None):
+    expected_args = {} if expected_args is None else expected_args
     body.pop("tool_choice", None)
     if api == "responses":
         body.update(previous_response_id=rid, input=[
@@ -934,7 +936,8 @@ def _return_p0(api, body, text, calls, rid, outputs):
             for i, value in outputs])
     elif api == "anthropic":
         blocks = [{"type": "text", "text": text}] if text else []
-        blocks.extend({"type": "tool_use", "id": i, "name": n, "input": {}}
+        blocks.extend({"type": "tool_use", "id": i, "name": n,
+                       "input": dict(expected_args)}
                       for i, n in calls)
         body["messages"].extend([
             {"role": "assistant", "content": blocks},
@@ -944,7 +947,8 @@ def _return_p0(api, body, text, calls, rid, outputs):
     else:
         body["messages"].append({"role": "assistant", "content": text or None,
                                  "tool_calls": [
-            {"type": "function", "id": i, "function": {"name": n, "arguments": "{}"}}
+            {"type": "function", "id": i,
+             "function": {"name": n, "arguments": json.dumps(expected_args)}}
             for i, n in calls]})
         body["messages"].extend({"role": "tool", "tool_call_id": i, "content": value}
                                 for i, value in outputs)
