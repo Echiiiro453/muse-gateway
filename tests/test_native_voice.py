@@ -71,6 +71,7 @@ def test_consent(client, calls, start):
     with client.websocket_connect(URL, headers=AUTH) as ws:
         ws.send_json(start)
         assert ws.receive_json()["code"] == "invalid_input"
+        assert ws.receive()["code"] == 1008
     assert not calls
 
 
@@ -81,6 +82,7 @@ def test_wrong_frame(client, calls, data):
         assert ws.receive_json()["type"] == "ready"
         ws.send_bytes(data)
         assert ws.receive_json()["code"] == "invalid_input"
+        assert ws.receive()["code"] == 1008
     assert calls == ["start", "closed"]
 
 
@@ -91,6 +93,7 @@ def test_error_hidden(client, calls, monkeypatch):
     with client.websocket_connect(URL, headers=AUTH) as ws:
         ws.send_json(nv.START)
         assert ws.receive_json() == {"type": "error", "code": "native_unavailable"}
+        assert ws.receive()["code"] == 1011
 
 
 @pytest.mark.parametrize("speaking", [True, False])

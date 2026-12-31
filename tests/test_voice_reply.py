@@ -84,6 +84,7 @@ def test_next_turn(client, native, monkeypatch, allow):
                 ws.send_json({"type": "next"})
                 if not allow:
                     assert ws.receive_json()["code"] == "invalid_input"
+                    assert ws.receive()["code"] == 1008
                     break
             assert ws.receive_json()["type"] == "ready"
             ws.send_bytes(bytes(1280))
@@ -154,6 +155,7 @@ def test_invalid_reply_mode(client, native, value):
     with open_ws(client) as ws:
         ws.send_json({**START, "reply": value})
         assert ws.receive_json()["code"] == "invalid_input"
+        assert ws.receive()["code"] == 1008
     assert not client.calls and not native.prompts
 
 
@@ -226,6 +228,7 @@ def test_local_reply_stream(client, native, tmp_path, monkeypatch):
         w.writeframes(bytes(2600))
     with open_ws(client) as ws:
         asyncio.run(stream(Adapter(), SimpleNamespace(wav=str(path), reply_local=True), synth))
+        assert ws.receive()["code"] == 1000
     assert list(map(len, client.calls[0].sent[:-1])) == [1280, 1280, 40]
     assert writes == [b"pcm!"] and not native.posts
 

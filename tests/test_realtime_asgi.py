@@ -206,6 +206,7 @@ def test_invalid_frame(client, msg):
         ready(ws)
         (ws.send_bytes if isinstance(msg, bytes) else ws.send_json)(msg)
         assert ws.receive_json()["code"] == "invalid_input"
+        assert ws.receive()["code"] == 1008
     assert client.calls[0].sent == []
 
 
@@ -220,9 +221,48 @@ def test_cancel_and_capacity(client):
         assert a.receive()["code"] == 1000
         b.send_bytes(bytes(4))
         assert b.receive_json()["type"] == "partial"
+        b.send_json({"type": "cancel"})
+        assert b.receive_json() == {"type": "cancelled"}
+        assert b.receive()["code"] == 1000
     assert all(fake.closed for fake in client.calls)
     with open_ws(client) as c:
         ready(c)
+        c.send_json({"type": "cancel"})
+        assert c.receive_json() == {"type": "cancelled"}
+        assert c.receive()["code"] == 1000
+    assert len(client.calls) == 3 and all(fake.closed for fake in client.calls)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_disconnect_releases_provider_and_slot(client, partial):
+    # Feed disconnect directly: TestClient.__exit__ can cancel its own
+    # portal future before the ASGI app finishes handling the disconnect.
+    async def run():
+        scope = dict(type="websocket", path=URL, scheme="ws", query_string=b"",
+                     client=("127.0.0.1", 1234), server=("127.0.0.1", 18081),
+                     headers=[(b"host", b"127.0.0.1:18081"),
+                              (b"authorization", b"Bearer synthetic")], subprotocols=[])
+        for _ in range(3):
+            incoming = asyncio.Queue()
+            incoming.put_nowait({"type": "websocket.connect"})
+            incoming.put_nowait({"type": "websocket.receive", "text": json.dumps(START)})
+            events = []
+
+            async def send(message):
+                if message["type"] == "websocket.accept":
+                    return
+                kind = json.loads(message["text"])["type"]
+                events.append(kind)
+                if partial and kind == "ready":
+                    incoming.put_nowait({"type": "websocket.receive", "bytes": bytes(4)})
+                else:
+                    incoming.put_nowait({"type": "websocket.disconnect", "code": 1001})
+
+            await asyncio.wait_for(server.app(scope.copy(), incoming.get, send), 3)
+            assert events == (["ready", "partial"] if partial else ["ready"])
+            assert client.calls[-1].closed
+    asyncio.run(run())
+    assert len(client.calls) == 3
 
 
 @pytest.mark.parametrize("mode", ["error", "early", "silent"])
@@ -259,6 +299,7 @@ def test_ogg(client):
             assert ws.receive_json()["type"] == "partial"
         ws.send_json(END)
         assert ws.receive_json()["type"] == "final"
+        assert ws.receive()["code"] == 1000
     assert client.calls[0].sent[:-1] == PAGES
 
 
@@ -304,6 +345,7 @@ def test_example_wav_through_asgi(client, tmp_path, capsys):
 
     with open_ws(client) as ws:
         asyncio.run(stream(Adapter(), SimpleNamespace(wav=str(path))))
+        assert ws.receive()["code"] == 1000
     captured = capsys.readouterr()
     assert captured.out.strip() == "mala roxa"
     assert captured.err.count("Parcial: mala") == 3
