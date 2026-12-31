@@ -484,7 +484,7 @@ viram items nativos, os antigos viram placeholders no historico achatado (a
 sessao Muse ja lembra deles). URLs remotas sao baixadas no server (so IP
 publico, portas 80/443, conectando no IP validado). Limites: ~10 MB por
 anexo, 10 anexos e 25 MB no total por turno, e allowlist de MIME
-(png/jpeg/webp/gif/bmp/heic/avif/tiff, pdf, txt/md/csv/json, docx/xlsx/pptx;
+(png/jpeg/webp/gif/bmp/heic/avif/tiff, pdf, txt/md/csv/json, docx/xlsx/pptx, mp4;
 svg/zip fora) validada por magic bytes -- o
 que ficar fora, e `file_id` de outro provedor que o gateway nao resolve,
 vira placeholder visivel `[file unavailable: ...]` em vez de sumir em
@@ -526,6 +526,76 @@ marcador desenhado **apenas como pixels** (sem chunk de texto) tambem teve
 o marcador recuperado pelo modelo — leitura visual comprovada. Base64
 malformado segue HTTP 500 e nao aborta mais os cenarios seguintes.
 `file_ref` permanece `NOT_TESTED`.
+
+## Ditado ao vivo (experimental, 0.10.0)
+
+[Protocolo WebSocket e exemplo](docs/realtime.md): `ws://127.0.0.1:18081/v1/realtime`
+aceita PCM16 ou Ogg Opus e retorna transcrições parciais e finais via Voyager.
+Aceita clientes locais sem `Origin` e envia o áudio à Meta. Use `--reply` em
+`scripts/dictation.py` para ouvir uma resposta por turno. O protocolo próprio
+não implementa a API OpenAI Realtime nem chamadas contínuas simultâneas.
+Para reduzir a espera, use `--reply-local` com uma voz pt-BR do Windows.
+Escolha `--enter` para enviar ao pressionar Enter ou `--pause-ms 480` para
+encerrar automaticamente por pausa.
+
+## Entrada de MP4 e consultas web (experimental, 0.10.0)
+
+Em `POST /v1/responses`, use `model: "muse"` para analisar um MP4:
+
+```json
+{"model":"muse","input":[{"role":"user","content":[
+  {"type":"input_text","text":"Descreva a sequência visual."},
+  {"type":"input_video","video_url":"https://example.org/clipe.mp4"}
+]}]}
+```
+
+Substitua a URL pela do vídeo público ou por `data:video/mp4;base64,...`.
+No Chat, use `{"type":"video_url","video_url":{"url":"..."}}`.
+No Messages, use `document` com `source.type: "base64"`, `media_type: "video/mp4"`
+e `data`. Também funciona como `file`/`input_file`. Limite de 10 MiB por vídeo.
+O Gateway verifica o contêiner e a presença de trilha de vídeo. O ensaio real
+cobriu leitura, corte e reordenação de cenas de um MP4 H.264 curto e silencioso.
+Para edição, peça explicitamente a devolução do MP4 como anexo na conversa.
+Áudio, outros codecs e vídeos longos
+dependem do provedor. Anexos inválidos geram aviso no contexto do modelo.
+
+Para uma consulta independente, envie uma única pergunta de texto com
+`model: "muse-web"` nos três protocolos. Exemplo em `/v1/responses`:
+
+```json
+{"model":"muse-web","input":"Qual é o número da rodada?","web_url":"https://api.drand.sh/public/6776197","web_quote":true}
+```
+
+- Com `web_url`, o Gateway lê uma página HTTPS pública e envia ao Muse até
+  32.000 caracteres do texto extraído. Aceita HTML estático, texto simples,
+  Markdown e JSON de até 1 MiB. Até três redirecionamentos HTTPS com nova
+  validação de endereço em cada salto. Sem cookies, login ou JavaScript.
+  O texto cita a URL solicitada. Use apenas URLs públicas sem segredos.
+- `web_offset` escolhe o caractere inicial (padrão 0). `gateway_web` indica o
+  host final, redirecionamentos, charset, tamanho, hashes e `truncated`.
+  Para ler o próximo trecho, some `offset` e `excerpt_chars`. Cada consulta
+  baixa a página novamente; confira `sha256` para detectar mudanças.
+- `web_quote: true` exige uma linha `QUOTE: ` com 12 a 500 caracteres
+  encontrados em uma linha do trecho, tolerando diferenças de espaços.
+  Se não houver correspondência, retorna 502. `quote_verified` confirma
+  a presença do trecho. A interpretação dos fatos ainda precisa de revisão.
+- Sem `web_url`, o Gateway pede pesquisa ao Muse e exige uma resposta com
+  link HTTPS. A pesquisa ao vivo e o conteúdo dos links não são verificados.
+  `tools: [{"type":"web_search"}]` é opcional nesse alias. O Gateway não
+  emite `web_search_call`. `gateway_web.citations` guarda até oito links
+  HTTPS distintos de citações do Muse, com `via` igual a `resource` ou
+  `presentation`. Se faltar link no texto, até três são anexados ao final.
+  Cartões comuns podem priorizar uma citação existente. Sozinhos não
+  contam como fonte. `presented_links` separa até três links exibidos sem
+  citação correspondente. A filtragem exclui URLs com parâmetros ou fragmentos
+  e alguns caminhos privados. `retrieval_verified` continua `false`: o
+  Gateway não abriu essas URLs para conferir o conteúdo.
+- Cada consulta abre uma sessão nova que pode ficar no histórico do Muse.
+  O Gateway não registra comandos locais. A sessão usa a mesma conta e
+  mantém as permissões nativas do provedor. Use apenas conteúdo público.
+  Sem anexos, histórico, `previous_response_id`, ferramentas locais ou
+  formato JSON obrigatório. SSE aguarda a validação e entrega o texto de uma vez.
+  Resposta vazia, interrompida ou sem fonte gera HTTP 502.
 
 ## Geracao de midia (imagem e video)
 

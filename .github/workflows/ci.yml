@@ -29,6 +29,9 @@ jobs:
           node-version: "24"
       - run: node --version
       - run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Install native audio dependencies for the offline WebRTC tests
+        if: matrix.python == '3.11'
+        run: pip install -r requirements-rtc.txt
       - run: python -m pytest tests -q -ra
       # G11: relatorio de divergencias da bateria (SINTETICO — strings
       # DONE/CONT de FakeClient) preservado quando a bateria falha

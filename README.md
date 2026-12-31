@@ -479,7 +479,7 @@ flattened history (the Muse session remembers them anyway). Remote URLs are
 downloaded server-side (public IPs only, ports 80/443, connecting to the
 validated IP). Limits: ~10 MB per attachment, 10 attachments and 25 MB total
 per turn, and a MIME allowlist (png/jpeg/webp/gif/bmp/heic/avif/tiff, pdf,
-txt/md/csv/json, docx/xlsx/pptx; svg/zip are excluded) validated by magic
+txt/md/csv/json, docx/xlsx/pptx, mp4; svg/zip are excluded) validated by magic
 bytes -- anything else, and provider `file_id`s
 the gateway cannot resolve, become a visible `[file unavailable: ...]`
 placeholder instead of being silently dropped.
@@ -521,6 +521,58 @@ recovered (`ACCEPTED_INGESTED`). A 666x66 PNG with the marker drawn **only
 as pixels** (no text chunk) also had the marker recovered by the model —
 visual reading proven. Malformed base64 still returns HTTP 500 and no
 longer aborts the remaining scenarios. `file_ref` remains `NOT_TESTED`.
+
+## Live dictation (experimental, 0.10.0)
+
+[WebSocket protocol and example](docs/realtime.md): `ws://127.0.0.1:18081/v1/realtime`
+accepts PCM16 or Ogg Opus and sends partial and final transcripts via Voyager.
+Local native clients only. Add `--reply` to `scripts/dictation.py` to hear one
+spoken response after dictation. Audio is sent to Meta. The custom protocol
+does not implement OpenAI Realtime or continuous full-duplex calls.
+For faster playback on Windows, `--reply-local` reads Muse's answer with a
+Brazilian Portuguese Windows voice. `--enter` ends recording on Enter and
+`--pause-ms 480` ends it on a pause. Choose one endpoint option.
+
+## MP4 input and web queries (experimental, 0.10.0)
+
+Use `muse` with `{"type":"input_video","video_url":"https://example.org/clip.mp4"}`
+in Responses, `{"type":"video_url","video_url":{"url":"..."}}` in Chat, or
+a base64 `document` with `media_type: "video/mp4"` in Messages. Data URLs and
+`file`/`input_file` work too. The gateway validates the container and video
+track within the 10 MiB attachment limit. The live test covered reading,
+cutting and reordering scenes from a short silent H.264 clip. Ask for the edited
+MP4 as a chat attachment. Codec support and audio analysis depend on the provider.
+
+For a standalone public query, send a single user text message to `muse-web`
+on any of the three routes. Example for `POST /v1/responses`:
+
+```json
+{"model":"muse-web","input":"What is the round number?","web_url":"https://api.drand.sh/public/6776197","web_quote":true}
+```
+
+With `web_url`, the gateway reads public HTTPS static HTML, plain text, Markdown or
+JSON (up to 1 MiB), sends up to 32,000 extracted characters starting at `web_offset`
+(default 0) and appends the requested URL. Up to three HTTPS redirects are
+revalidated individually. No cookies or JavaScript. Never submit private URLs.
+`gateway_web` includes the final host, redirects, hashes, charset and `truncated`.
+For the next excerpt use `offset + excerpt_chars`; compare `sha256` across reads.
+Optional `web_quote: true` requires a matching evidence line (`QUOTE: `, 12–500
+characters, whitespace normalized) or returns 502. The match verifies the
+excerpt's presence; factual interpretation still needs review.
+Without `web_url`, Muse is asked to search and provide HTTPS sources. Links
+and live retrieval remain unverified. Optional `tools: [{"type":"web_search"}]`
+on this alias does not emit `web_search_call`. `gateway_web.citations` contains
+up to eight distinct HTTPS citations from Muse with `via` set to `resource` or
+`presentation`. When the answer lacks a link, up to three are appended. A
+plain link card can prioritize an existing citation but cannot supply one.
+`presented_links` lists up to three displayed links without matching citations.
+The filter excludes queries, fragments and some private paths. Native responses
+keep `retrieval_verified: false` because the gateway never fetches these links.
+Each query opens a fresh session that may remain in Muse history. Native
+account permissions still apply. Use public information only. History,
+`previous_response_id`, attachments, local tools and structured output are
+unsupported. Streaming buffers the answer until validation. Empty, interrupted
+or unsourced answers return HTTP 502.
 
 ## Media generation (images and video)
 

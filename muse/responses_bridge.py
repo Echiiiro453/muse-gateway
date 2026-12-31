@@ -119,9 +119,50 @@ def reset_prev_store() -> None:
     _get_store().clear()
 
 
+_AUDIO_FILE_EXTS = (".mp3", ".wav", ".m4a", ".ogg", ".oga", ".opus",
+                    ".flac", ".aac", ".webm", ".amr", ".aiff", ".aif",
+                    ".mpga", ".au", ".wma", ".3gp")
+
+
+def _is_audio_part(part: dict) -> bool:
+    """Part de audio (input_audio/audio_url ou input_file de audio):
+    base64/URL assinada nunca vai pro store de previous_response_id."""
+    ptype = part.get("type")
+    if ptype in ("input_audio", "audio", "audio_url", "input_audio_url"):
+        return True
+    if ptype != "input_file":
+        return False
+    mime = str(part.get("mime_type") or part.get("media_type") or "")
+    return (mime.lower().startswith("audio/")
+            or str(part.get("format") or "").lower() in ("wav", "mp3", "m4a", "aac", "ogg", "opus", "flac")
+            or str(part.get("file_data", ""))[:16].lower()
+            .startswith("data:audio/")
+            or str(part.get("filename", "")).lower()
+            .endswith(_AUDIO_FILE_EXTS))
+
+
 def messages_for_store(messages: list, text: str, calls) -> list:
     """History convertido + turno do assistant, pra guardar no store."""
-    out = list(messages)
+    out = []
+    for message in messages:
+        if isinstance(message, dict) and isinstance(message.get("content"), list):
+            # Remote input_file URLs can be signed and lack any extension.
+            # The historical message never needs to download them again.
+            content = []
+            for part in message["content"]:
+                if isinstance(part, dict) and _is_audio_part(part):
+                    part = {"type": "text", "text": "[previous audio]"}
+                elif isinstance(part, dict) and part.get("type") == "input_file" and part.get("file_url"):
+                    part = {"type": "text", "text": "[previous remote file]"}
+                elif isinstance(part, dict) and (
+                        part.get("type") in ("input_video", "video_url")
+                        or (part.get("type") == "input_file" and (
+                            str(part.get("file_data", ""))[:16].lower().startswith("data:video/")
+                            or str(part.get("filename", "")).lower().endswith(".mp4")))):
+                    part = {"type": "text", "text": "[previous video]"}
+                content.append(part)
+            message = {**message, "content": content}
+        out.append(message)
     if calls:
         out.append({
             "role": "assistant", "content": text or None,
@@ -189,6 +230,51 @@ def _parts_to_text_and_images(parts: list, *, for_tool: bool = False):
                 t = "[image unavailable]"
                 texts.append(t)
                 order.append(("text", t))
+        elif ptype in ("input_video", "video_url"):
+            t = "[video unavailable]"
+            texts.append(t)
+            if not for_tool and p.get("video_url"):
+                order.append(("file", {"type": "input_video", "video_url": p["video_url"],
+                                       "filename": p.get("filename")}))
+            else:
+                order.append(("text", t))
+        elif ptype in ("input_audio", "audio", "audio_url",
+                       "input_audio_url"):
+            # input_audio {data base64, format} (ou audio_url) vira part
+            # OpenAI homonima; bridge.py valida format/MIME/magic/tetos.
+            # Aqui so shape minimo, sem decodificar nem ecoar base64.
+            nested = {}
+            for key in ("input_audio", "audio"):
+                if isinstance(p.get(key), dict):
+                    nested = p[key]
+                    break
+            data = nested.get("data") or p.get("data")
+            fmt = nested.get("format") or p.get("format")
+            url = p.get("audio_url") or p.get("url") or nested.get("url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            part = None
+            if isinstance(data, str) and data.strip() \
+                    and isinstance(fmt, str) and fmt.strip():
+                part = {"type": "input_audio",
+                        "input_audio": {"data": data, "format": fmt}}
+            elif isinstance(url, str) and url.strip():
+                part = {"type": "audio_url", "audio_url": {"url": url}}
+                if isinstance(fmt, str) and fmt.strip():
+                    part["format"] = fmt
+            if part is not None and not for_tool:
+                hint = p.get("mime_type") or p.get("media_type") or nested.get("mime_type")
+                if hint:
+                    part["mime_type"] = hint
+                if p.get("filename") or nested.get("filename"):
+                    part["filename"] = (p.get("filename")
+                                         or nested.get("filename"))
+                order.append(("file", part))
+                texts.append("[audio unavailable]")
+            else:
+                t = "[audio unavailable]"
+                texts.append(t)
+                order.append(("text", t))
         elif ptype == "input_file":
             # FILE-INLINE-77: file_data/file_url viram part OpenAI file
             # (bridge.py parseia e gera placeholder neutro); file_id de
@@ -197,7 +283,8 @@ def _parts_to_text_and_images(parts: list, *, for_tool: bool = False):
             label = _safe_filename(p.get("filename"), "arquivo")
             if (p.get("file_data") or p.get("file_url")) and not for_tool:
                 part = {"type": "input_file"}
-                for k in ("filename", "file_data", "file_url"):
+                for k in ("filename", "file_data", "file_url",
+                          "mime_type", "media_type", "format"):
                     if p.get(k):
                         part[k] = p[k]
                 order.append(("file", part))
@@ -249,7 +336,8 @@ def _message_content(role: str, content):
 
 
 _SENSITIVE_KEYS = {"file_data", "data_base64", "base64", "image_url",
-                   "file_url", "data"}
+                   "file_url", "video_url", "data", "input_audio",
+                   "audio_url"}
 
 
 _B64_LIKE_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")

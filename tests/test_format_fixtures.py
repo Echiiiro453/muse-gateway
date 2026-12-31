@@ -247,6 +247,7 @@ def test_cenarios_test03_registrados_e_allowlist_real():
     # allowlist completa registrada p/ a matriz não inventar MIME:
     # imagens png/jpeg/webp/gif/bmp/heic/avif/tiff + arquivos abaixo
     assert bridge.FILE_MIMES == {
+        "video/mp4",
         "application/pdf", "text/plain", "text/markdown", "text/csv",
         "application/json",
         "application/vnd.openxmlformats-officedocument."

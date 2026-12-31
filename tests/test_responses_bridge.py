@@ -416,9 +416,13 @@ def test_prev_store_teto_bytes_e_ttl(_store_limpo):
 
 
 def test_rota_registrada():
+    from starlette.routing import WebSocketRoute
+
     rotas = {(r.path, tuple(sorted(r.methods or [])))
-             for r in server.app.routes}
+             for r in server.app.routes if not isinstance(r, WebSocketRoute)}
     assert ("/v1/responses", ("POST",)) in rotas
+    assert any(isinstance(r, WebSocketRoute) and r.path == "/v1/realtime"
+               for r in server.app.routes)
 
 
 def test_guard_bloqueia_responses_sem_auth():
