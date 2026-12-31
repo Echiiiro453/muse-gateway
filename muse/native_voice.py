@@ -42,8 +42,8 @@ async def serve(ws, path, authorized):
         clock = asyncio.get_running_loop().time
         started = None
         deadline = clock() + 105
-        frames = 0
-        while clock() < deadline:
+        next_frame = 0.0
+        while started is not None or clock() < deadline:
             await asyncio.wait(tasks, timeout=1, return_when=asyncio.FIRST_COMPLETED)
             if worker.done() or not authorized():
                 break
@@ -55,9 +55,9 @@ async def serve(ws, path, authorized):
                     if control(msg) == {"type": "cancel"}:
                         status = "cancelled"
                     break
-                frames += 1
-                if (started is None or len(data) != 1920 or frames > 4500
-                        or frames*.04 > clock()-started+.4):
+                now = clock()
+                next_frame = max(next_frame, now) + .04
+                if started is None or len(data) != 1920 or next_frame > now + .41:
                     status = "invalid_input"
                     break
                 incoming.put_nowait(data)
@@ -66,7 +66,6 @@ async def serve(ws, path, authorized):
                 block = audio.result()
                 if block is None:
                     started = clock()
-                    deadline = started + 180
                     await asyncio.wait_for(ws.send_json({**START, "type": "ready"}), 3)
                 else:
                     await asyncio.wait_for(ws.send_bytes(block), 2)

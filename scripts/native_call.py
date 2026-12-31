@@ -18,7 +18,8 @@ async def talk(ws, mic, speaker, seconds):
 
     async def upload():
         nonlocal muted_until
-        for _ in range(seconds * 25):
+        frames = 0
+        while seconds is None or frames < seconds * 25:
             data, overflow = await asyncio.to_thread(mic.read, 960)
             frame = bytes(data)
             if overflow or len(frame) != 1920:
@@ -26,6 +27,7 @@ async def talk(ws, mic, speaker, seconds):
             if sum(x*x for x in array("h", frame)) > 68000 * 960:
                 muted_until = time.monotonic() + .2
             await ws.send(frame)
+            frames += 1
         await ws.send('{"type":"cancel"}')
 
     async def listen():
@@ -62,7 +64,7 @@ async def main(opts):
                     "type": "ready", "encoding": "PCM_24KHZ", "unfiltered": True}:
                 raise RuntimeError
             print("Microfone ligado. Use fones. Ctrl+C encerra.", flush=True)
-            async with asyncio.timeout(opts.seconds + 20):
+            async with asyncio.timeout(None if opts.seconds is None else opts.seconds + 20):
                 with sd.RawOutputStream(channels=1, samplerate=24000, dtype="int16") as speaker, \
                         sd.RawInputStream(channels=1, samplerate=24000, dtype="int16") as mic:
                     await talk(ws, mic, speaker, opts.seconds)
@@ -77,11 +79,11 @@ if __name__ == "__main__":
                         help="Enviar o microfone à Meta durante a chamada")
     parser.add_argument("--unfiltered", action="store_true", required=True,
                         help="Aceitar áudio nativo sem filtro de preâmbulos")
-    parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--seconds", type=int, help="Duração opcional; padrão: até Ctrl+C")
     parser.add_argument("--port", type=int, default=18081)
     args = parser.parse_args()
-    if not 1 <= args.seconds <= 175 or not 1 <= args.port <= 65535 or sys.byteorder != "little":
-        parser.error("Use 1 a 175 segundos, porta válida e máquina little-endian")
+    if (args.seconds is not None and args.seconds < 1) or not 1 <= args.port <= 65535 or sys.byteorder != "little":
+        parser.error("Use duração positiva, porta válida e máquina little-endian")
     try:
         asyncio.run(main(args))
     except KeyboardInterrupt:
