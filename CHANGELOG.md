@@ -5,6 +5,21 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.9.0] — pendente de publicação
+
+### Adicionado
+- Migração do estado para um diretório externo por instância.
+- Verificação de relatos de testes com base nos resultados das ferramentas e
+  interrupção de tentativas idênticas após duas falhas iguais no modo `on`.
+
+### Corrigido
+- Recuperação de promessas de ação em português, preservando diagnósticos e
+  exemplos de código nas respostas HTTP e SSE.
+- Tratamento de envios com resultado incerto, retomadas de respostas
+  interrompidas e reutilização de identificadores de chamadas rejeitadas.
+- Renovação de cookies, continuidade dos resumos de compactação e leitura
+  de permissões no Windows.
+
 ## [0.8.0] — 2026-12-25
 
 ### Adicionado
