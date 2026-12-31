@@ -1,0 +1,4 @@
+# Optional native voice. Install alongside requirements.txt.
+aiortc==1.18.1
+av==18.1.1
+thriftpy2==0.7.3

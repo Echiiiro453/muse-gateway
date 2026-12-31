@@ -248,6 +248,7 @@ def test_snapshot_db_vivo_com_escrita_wal_concorrente(tmp_path):
     con.commit()
     con.close()
     stop = threading.Event()
+    primeira_linha = threading.Event()
 
     def escritor():
         # conexao propria da thread (sqlite: check_same_thread por
@@ -258,14 +259,16 @@ def test_snapshot_db_vivo_com_escrita_wal_concorrente(tmp_path):
         while not stop.is_set():
             conw.execute("INSERT INTO t (v) VALUES (?)", (f"linha-{i}",))
             conw.commit()
+            if i == 0:
+                primeira_linha.set()
             i += 1
             time.sleep(0.001)
         conw.close()
 
     th = threading.Thread(target=escritor)
     th.start()
-    time.sleep(0.08)  # acumula linhas antes do snapshot
     try:
+        assert primeira_linha.wait(10), "sem commit confirmado antes do snapshot"
         r = _roda("--state-dir", str(tmp_path), "--out", str(tmp_path / "bk"))
     finally:
         stop.set()
@@ -282,6 +285,7 @@ def test_snapshot_db_vivo_com_escrita_wal_concorrente(tmp_path):
     conr = sqlite3.connect(str(destino / "responses_store.db"))
     try:
         n = conr.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+        assert conr.execute("SELECT v FROM t WHERE id=1").fetchone() == ("linha-0",)
     finally:
         conr.close()
     assert n >= 1  # linhas do ponto-no-tempo sobreviveram

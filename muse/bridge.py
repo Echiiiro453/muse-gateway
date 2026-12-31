@@ -8,7 +8,8 @@ O Muse nao tem tool-calls nativos, entao:
 Anexos (multimodal): o chat.stream ACEITA items nativos
   {type: "image"|"file", mime_type, data_base64, filename} (< 10 MB
   inline). FILE-INLINE-77: parseia image_url/input_image/file/input_file/
-  document (OpenAI) e image/document (Anthropic) com allowlist de MIME,
+  document/input_audio/audio_url (OpenAI) e image/document/audio
+  (Anthropic; audio como documento) com allowlist de MIME,
   validacao de base64, sniffing de magic bytes e extensao do filename
   coerida pelo MIME validado. Placeholder e NEUTRO ("[file: nome]"):
   quem afirma disponibilidade e o status pos-resolve no server, nunca o
@@ -58,6 +59,7 @@ def attach_stats() -> dict:
     return dict(_ATTACH_STATS)
 
 _EXT_BY_MIME = {
+    "video/mp4": ".mp4",
     "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
     "image/gif": ".gif", "image/bmp": ".bmp", "image/heic": ".heic",
     "image/avif": ".avif", "image/tiff": ".tiff",
@@ -100,12 +102,130 @@ def _mime_label(mime) -> str:
     return _norm_mime(mime) or "unknown"
 
 
+# ---------- audio de entrada ----------
+# Contrato: AUDIO_MIMES frozenset[str], validate_audio(data, mime) ->
+# None | ValueError, MAX_AUDIO_BYTES int. Import relativo e preguicoso
+# (como video_input em _sniff_ok): modulo ausente/contrato quebrado =
+# audio rejeitado (fail-closed), nunca aceito sem validacao. Audio vira
+# item file (mesmo fluxo do MP4), com teto min(MAX_ATTACHMENT_BYTES,
+# MAX_AUDIO_BYTES) alem dos tetos de contagem/agregado existentes.
+_AUDIO_MIME_GROUPS = (
+    ("audio/mpeg", "audio/mp3", "audio/x-mp3"),
+    ("audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"),
+    ("audio/mp4", "audio/x-m4a", "audio/m4a"),
+    ("audio/ogg", "audio/vorbis", "audio/x-ogg"),
+    ("audio/opus", "audio/x-opus"),
+    ("audio/flac", "audio/x-flac"),
+    ("audio/aac", "audio/x-aac", "audio/aacp"),
+)
+_AUDIO_FORMAT_MIMES = {
+    "mp3": _AUDIO_MIME_GROUPS[0], "mpeg": _AUDIO_MIME_GROUPS[0],
+    "wav": _AUDIO_MIME_GROUPS[1], "wave": _AUDIO_MIME_GROUPS[1],
+    "m4a": _AUDIO_MIME_GROUPS[2], "mp4": _AUDIO_MIME_GROUPS[2],
+    "ogg": _AUDIO_MIME_GROUPS[3], "oga": _AUDIO_MIME_GROUPS[3],
+    "opus": _AUDIO_MIME_GROUPS[4],
+    "flac": _AUDIO_MIME_GROUPS[5],
+    "aac": _AUDIO_MIME_GROUPS[6],
+}
+_AUDIO_EXT_MIMES = {
+    "." + fmt: mimes for fmt, mimes in _AUDIO_FORMAT_MIMES.items()
+    if fmt not in ("mpeg", "wave", "mp4", "3gpp")}
+_AUDIO_EXT_MIMES[".mpga"] = _AUDIO_MIME_GROUPS[0]
+_AUDIO_EXT_BY_MIME: dict[str, str] = {}
+for _ext, _mimes in _AUDIO_EXT_MIMES.items():  # primeira ext vence
+    for _mime in _mimes:
+        _AUDIO_EXT_BY_MIME.setdefault(_mime, _ext)
+
+
+def _audio_contract():
+    """(AUDIO_MIMES, validate_audio, MAX_AUDIO_BYTES) ou None."""
+    try:
+        from .audio_input import (AUDIO_MIMES, MAX_AUDIO_BYTES,
+                                  validate_audio)
+    except Exception:
+        return None
+    if (not isinstance(AUDIO_MIMES, (frozenset, set))
+            or not AUDIO_MIMES
+            or not all(isinstance(m, str) for m in AUDIO_MIMES)
+            or not callable(validate_audio)
+            or not isinstance(MAX_AUDIO_BYTES, int)
+            or isinstance(MAX_AUDIO_BYTES, bool)
+            or MAX_AUDIO_BYTES <= 0):
+        return None
+    return AUDIO_MIMES, validate_audio, MAX_AUDIO_BYTES
+
+
+def audio_attachment_max_bytes() -> int:
+    """Teto efetivo de um audio inline/remoto (0 = audio indisponivel)."""
+    contract = _audio_contract()
+    if contract is None:
+        return 0
+    return min(MAX_ATTACHMENT_BYTES, contract[2])
+
+
+def _canonical_audio_mime(mime) -> str:
+    """MIME de audio presente em AUDIO_MIMES (alias -> membro do grupo
+    que o modulo aceita), ou "" se nao for audio aceito."""
+    contract = _audio_contract()
+    if contract is None:
+        return ""
+    m = _norm_mime(mime)
+    if m in contract[0]:
+        return m
+    for group in _AUDIO_MIME_GROUPS:
+        if m in group:
+            for cand in group:
+                if cand in contract[0]:
+                    return cand
+    return ""
+
+
+def _audio_mime_for_candidates(candidates) -> str:
+    contract = _audio_contract()
+    if contract is None:
+        return ""
+    for cand in candidates or ():
+        if cand in contract[0]:
+            return cand
+    return ""
+
+
+def _audio_mime_for_format(fmt) -> str:
+    """input_audio.format ('wav'/'mp3'/...) -> MIME aceito ou ""."""
+    if not isinstance(fmt, str):
+        return ""
+    key = fmt.strip().lower().lstrip(".")
+    if "/" in key:  # alguns clientes mandam o MIME no campo format
+        return _canonical_audio_mime(key)
+    return _audio_mime_for_candidates(_AUDIO_FORMAT_MIMES.get(key))
+
+
+def _audio_ext_for_mime(mime) -> str:
+    return _AUDIO_EXT_BY_MIME.get(_norm_mime(mime), "")
+
+
+def _validate_audio_bytes(raw: bytes, mime: str) -> bool:
+    """True so se mime canonico aceito, dentro do teto e
+    validate_audio aprovar (retorno None; ValueError/excecao reprova)."""
+    contract = _audio_contract()
+    if contract is None or not raw:
+        return False
+    canonical = _canonical_audio_mime(mime)
+    if not canonical or len(raw) > min(MAX_ATTACHMENT_BYTES, contract[2]):
+        return False
+    try:
+        return contract[1](raw, canonical) is None
+    except Exception:
+        return False
+
+
 def _safe_filename(name, fallback: str, mime: str = "") -> str:
     base = re.split(r"[/\\]", str(name or ""))[-1].strip()
     base = re.sub(r"[^\w. -]", "_", base, flags=re.UNICODE).strip(" .")
     if not base:
         base = fallback
-    ext = _EXT_BY_MIME.get(_norm_mime(mime), "")
+    ext = (_EXT_BY_MIME.get(_norm_mime(mime), "")
+           or _audio_ext_for_mime(mime))
     if ext:
         stem = re.sub(r"\.[A-Za-z0-9]{1,10}$", "", base).strip(" .") or "file"
         base = stem + ext
@@ -124,7 +244,13 @@ def _safe_filename(name, fallback: str, mime: str = "") -> str:
 
 def _mime_for_filename(name) -> str:
     m = re.search(r"(\.[A-Za-z0-9]+)$", str(name or ""))
-    return _MIME_BY_EXT.get(m.group(1).lower(), "") if m else ""
+    if not m:
+        return ""
+    ext = m.group(1).lower()
+    if ext in _MIME_BY_EXT:
+        return _MIME_BY_EXT[ext]
+    # Audio: so resolve p/ MIME que audio_input aceita (sem modulo, "").
+    return _audio_mime_for_candidates(_AUDIO_EXT_MIMES.get(ext))
 
 
 def _attach_total_max() -> int:
@@ -226,6 +352,11 @@ def _ooxml_ok(mime: str, raw: bytes) -> bool:
 
 
 def _sniff_ok(mime: str, raw: bytes) -> bool:
+    if mime == "video/mp4":
+        from .video_input import valid_mp4
+        return valid_mp4(raw)
+    if _canonical_audio_mime(mime):
+        return _validate_audio_bytes(raw, mime)
     if mime == "image/png":
         return raw.startswith(b"\x89PNG\r\n\x1a\n")
     if mime == "image/jpeg":
@@ -270,8 +401,24 @@ def sniff_mime(raw: bytes) -> str:
     """Detecta MIME pelos magic bytes (fallback p/ octet-stream remoto)."""
     for mime in ("application/pdf", "image/png", "image/jpeg", "image/gif",
                  "image/bmp", "image/webp", "image/heic", "image/avif",
-                 "image/tiff"):
+                 "image/tiff", "video/mp4"):
         if _sniff_ok(mime, raw):
+            return mime
+    # Audio depois do MP4: container MP4/M4A nao vira audio se for video.
+    if raw.startswith(b"OggS"):
+        candidates = ("audio/ogg",)
+    elif raw.startswith(b"fLaC"):
+        candidates = ("audio/flac",)
+    elif raw.startswith(b"RIFF"):
+        candidates = ("audio/wav",)
+    elif raw[4:8] == b"ftyp":
+        candidates = ("audio/mp4",)
+    elif raw.startswith((b"ID3", b"\xff")):
+        candidates = ("audio/mpeg", "audio/aac", "audio/flac")
+    else:
+        candidates = ()
+    for mime in candidates:
+        if _validate_audio_bytes(raw, mime):
             return mime
     if raw.startswith(b"PK\x03\x04"):
         for mime in _OOXML_MAIN:
@@ -287,8 +434,16 @@ def validate_attachment_bytes(kind: str, mime: str, raw: bytes,
     if kind not in ("image", "file"):
         return None
     mime = _norm_mime(mime)
+    # Audio so como file (fluxo do MP4), MIME canonico de AUDIO_MIMES e
+    # teto proprio; alias fora do conjunto nunca entra direto.
+    audio_mime = _canonical_audio_mime(mime) if kind == "file" else ""
+    if audio_mime:
+        mime = audio_mime
     allowed = IMAGE_MIMES if kind == "image" else FILE_MIMES
-    if mime not in allowed or not raw or len(raw) > MAX_ATTACHMENT_BYTES:
+    cap = (audio_attachment_max_bytes() if audio_mime
+           else MAX_ATTACHMENT_BYTES)
+    if ((mime not in allowed and not audio_mime) or not raw
+            or len(raw) > cap):
         _ATTACH_STATS["rejeitados"] += 1
         return None
     if not _sniff_ok(mime, raw):
@@ -296,7 +451,8 @@ def validate_attachment_bytes(kind: str, mime: str, raw: bytes,
         return None
     _ATTACH_STATS["aceitos"] += 1
     _ATTACH_STATS["bytes"] += len(raw)
-    fallback = f"{kind}_{idx}{_EXT_BY_MIME.get(mime, '')}"
+    fallback = (f"{kind}_{idx}"
+                f"{_EXT_BY_MIME.get(mime, '') or _audio_ext_for_mime(mime)}")
     return {"type": kind, "mime_type": mime,
             "data_base64": base64.b64encode(raw).decode(),
             "filename": _safe_filename(filename, fallback, mime)}
@@ -412,17 +568,24 @@ def _remote_item(kind, url, filename=None, mime=""):
                                     else 80)):
         return None
     hint = _norm_mime(mime)
-    if hint not in ATTACHMENT_MIMES:
+    audio_hint = _canonical_audio_mime(hint) if kind == "file" else ""
+    if audio_hint:
+        hint = audio_hint
+    elif hint not in ATTACHMENT_MIMES:
         hint = ""
     item = {"type": kind, "_url": url}
-    ext = _EXT_BY_MIME.get(hint, "") or (
+    ext = (_EXT_BY_MIME.get(hint, "") or _audio_ext_for_mime(hint) or (
         "." + p.path.rsplit(".", 1)[-1].lower()
-        if "." in p.path.rsplit("/", 1)[-1] else "")
-    if ext not in _MIME_BY_EXT:
+        if "." in p.path.rsplit("/", 1)[-1] else ""))
+    if ext not in _MIME_BY_EXT and ext not in _AUDIO_EXT_MIMES:
         ext = ""
     item["filename"] = _safe_filename(filename, f"{kind}_remote{ext}", hint)
     if hint:
         item["mime_type"] = hint
+        if hint == "video/mp4" and kind == "file":
+            item["_mp4_only"] = True
+        if audio_hint:
+            item["_audio_only"] = True
     return item
 
 
@@ -453,10 +616,99 @@ def _openai_image_part(c: dict, idx: int) -> tuple[dict | None, str]:
     return None, "[image unavailable]"
 
 
+def _video_part(c, idx):
+    url = c.get("video_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    if isinstance(url, str) and url.strip().lower().startswith("data:"):
+        parsed = _parse_data_url(url.strip())
+        if parsed and _norm_mime(parsed[0]) == "video/mp4":
+            item = _attachment_item("file", "video/mp4", parsed[1], idx, c.get("filename"))
+            if item:
+                return item, _ph("file", item["filename"], "video/mp4")
+    else:
+        item = _remote_item("file", url, c.get("filename"), "video/mp4")
+        if item:
+            return item, _ph("file", item["filename"], "remote")
+    return None, "[video unavailable: expected MP4]"
+
+
+def _openai_audio_part(c: dict, idx: int) -> tuple[dict | None, str]:
+    """input_audio {data base64, format} | audio | audio_url -> file.
+
+    format e obrigatorio no shape OpenAI; sem format/MIME aceito nao ha
+    como validar, entao rejeita. Data URL com MIME divergente do format
+    tambem rejeita (nao escolhe o mais permissivo)."""
+    nested = {}
+    for key in ("input_audio", "audio"):
+        if isinstance(c.get(key), dict):
+            nested = c[key]
+            break
+    filename = (c.get("filename") or c.get("title")
+                or nested.get("filename") or nested.get("name"))
+    fmt = c.get("format") or nested.get("format")
+    fmt_mime = _audio_mime_for_format(fmt)
+    hint = (c.get("mime_type") or c.get("media_type")
+            or nested.get("mime_type") or nested.get("media_type"))
+    declared = _canonical_audio_mime(hint)
+    if (fmt and not fmt_mime) or (hint and not declared):
+        return None, "[audio unavailable]"
+    if fmt_mime and declared and fmt_mime != declared:
+        return None, "[audio unavailable]"
+    mime = fmt_mime or declared
+    data = (nested.get("data") or nested.get("base64")
+            or c.get("data") or c.get("base64"))
+    if data is not None and not (isinstance(data, str) and not data.strip()):
+        if not isinstance(data, str):
+            return None, "[audio unavailable]"
+        data = data.strip()
+        if data.lower().startswith("data:"):
+            parsed = _parse_data_url(data)
+            if not parsed:
+                return None, "[audio unavailable]"
+            url_mime = _canonical_audio_mime(parsed[0])
+            if not url_mime or (mime and url_mime != mime):
+                return None, "[audio unavailable]"
+            mime, data = url_mime, parsed[1]
+        if not mime:
+            return None, "[audio unavailable]"
+        item = _attachment_item("file", mime, data, idx, filename)
+        if item is None:
+            return None, f"[audio unavailable: {_mime_label(mime)}]"
+        return item, _ph("file", item["filename"], item["mime_type"])
+    url = (c.get("audio_url") or c.get("url") or nested.get("audio_url")
+           or nested.get("url"))
+    if isinstance(url, dict):
+        url = url.get("url")
+    if isinstance(url, str) and url.strip().lower().startswith("data:"):
+        return _openai_audio_part(
+            {"type": "input_audio", "data": url.strip(),
+             "format": c.get("format") or nested.get("format"),
+             "mime_type": mime, "filename": filename}, idx)
+    if not mime:
+        mime = _mime_for_filename(filename)
+    if not mime and isinstance(url, str):
+        try:
+            mime = _mime_for_filename(urlparse(url.strip()).path)
+        except ValueError:
+            return None, "[audio unavailable]"
+    if not _canonical_audio_mime(mime):
+        return None, "[audio unavailable]"
+    item = _remote_item("file", url, filename, mime)
+    if item and item.get("_audio_only"):
+        return item, _ph("file", item["filename"], "remote")
+    return None, "[audio unavailable]"
+
+
 def _openai_file_part(c: dict, idx: int) -> tuple[dict | None, str]:
     """file|input_file|document (Chat Completions, Responses, LiteLLM)."""
+    if c.get("type") in ("video_url", "input_video"):
+        return _video_part(c, idx)
+    if c.get("type") in ("input_audio", "audio", "audio_url",
+                         "input_audio_url"):
+        return _openai_audio_part(c, idx)
     nested = {}
-    for key in ("file", "document", "source"):
+    for key in ("file", "document", "source", "audio", "input_audio"):
         if isinstance(c.get(key), dict):
             nested = c[key]
             break
@@ -468,6 +720,9 @@ def _openai_file_part(c: dict, idx: int) -> tuple[dict | None, str]:
            or nested.get("url"))
     mime = _norm_mime(c.get("mime_type") or c.get("media_type")
                       or nested.get("mime_type") or nested.get("media_type"))
+    if not mime:  # audio como arquivo pode vir so com format
+        mime = _audio_mime_for_format(c.get("format")
+                                      or nested.get("format"))
     label = _safe_filename(filename, f"file_{idx}")
     if data is not None and not (isinstance(data, str) and not data.strip()):
         if not isinstance(data, str):
@@ -526,14 +781,22 @@ def _anthropic_document_block(b: dict, idx: int) -> tuple[dict | None, str]:
     filename = b.get("filename") or b.get("title") or src.get("filename")
     label = _safe_filename(filename, f"file_{idx}")
     if stype == "base64":
-        mime = _norm_mime(src.get("media_type")) or _mime_for_filename(filename)
+        # Audio como documento: media_type audio/* (ou format) valida
+        # via audio_input; kind segue file, como o MP4.
+        mime = (_norm_mime(src.get("media_type"))
+                or _audio_mime_for_format(src.get("format")
+                                          or b.get("format"))
+                or _mime_for_filename(filename))
         kind = "image" if mime in IMAGE_MIMES else "file"
         item = _attachment_item(kind, mime, src.get("data"), idx, filename)
         if item is None:
             return None, f"[file unavailable: {label} ({_mime_label(mime)})]"
         return item, _ph(kind, item["filename"], item["mime_type"])
     if stype == "url":
-        mime = _norm_mime(src.get("media_type")) or _mime_for_filename(filename)
+        mime = (_norm_mime(src.get("media_type"))
+                or _audio_mime_for_format(src.get("format")
+                                          or b.get("format"))
+                or _mime_for_filename(filename))
         item = _remote_item("file", src.get("url"), filename, mime)
         if item:
             return item, _ph("file", item["filename"], "remote")
@@ -555,7 +818,8 @@ def _anthropic_document_block(b: dict, idx: int) -> tuple[dict | None, str]:
                 elif isinstance(x, dict) and x.get("type") == "text" \
                         and isinstance(x.get("text"), str):
                     texts.append(x["text"])
-                elif isinstance(x, dict) and x.get("type") in ("image", "document", "file"):
+                elif isinstance(x, dict) and x.get("type") in (
+                        "image", "document", "file", "audio"):
                     texts.append(f"[{x['type']} unavailable: document content]")
         item = _text_attachment("\n".join(texts), idx, filename)
         if item:
@@ -705,15 +969,21 @@ def _content_parts_to_text(content, *, native: bool):
                              f"[image unavailable: {item['filename']}]")
             else:
                 parts.append(ph)
-        elif ctype in ("file", "input_file", "document"):
+        elif ctype in ("file", "input_file", "document", "video_url",
+                       "input_video", "input_audio", "audio",
+                       "audio_url", "input_audio_url"):
+            is_audio = ctype in ("input_audio", "audio", "audio_url",
+                                 "input_audio_url")
             if not native:
                 nested = c.get("file") if isinstance(c.get("file"), dict) else {}
                 label = _safe_filename(
                     c.get("filename") or nested.get("filename"), "arquivo")
-                parts.append(f"[file unavailable: {label}]")
+                parts.append(f"[{'audio' if is_audio else 'file'} "
+                             f"unavailable: {label}]")
                 continue
             if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
-                parts.append("[file unavailable: attachment limit]")
+                parts.append(f"[{'audio' if is_audio else 'file'} "
+                             "unavailable: attachment limit]")
                 continue
             item, ph = _openai_file_part(c, len(attachments) + 1)
             if item:
@@ -746,7 +1016,8 @@ def _anthropic_inner_to_text(inner) -> str:
             t = x.get("type")
             if t == "text" and isinstance(x.get("text"), str):
                 parts.append(x["text"])
-            elif t in ("image", "document", "file"):
+            elif t in ("image", "document", "file", "audio",
+                       "input_audio"):
                 parts.append(f"[{t} unavailable: tool output]")
     return "\n".join(parts)
 
@@ -814,9 +1085,10 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
                 if btype == "text":
                     if isinstance(b.get("text"), str):
                         text_parts.append(b["text"])
-                elif btype in ("image", "document") and role != "user":
+                elif btype in ("image", "document", "audio") \
+                        and role != "user":
                     text_parts.append(f"[{btype} unavailable]")
-                elif btype in ("image", "document"):
+                elif btype in ("image", "document", "audio"):
                     if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
                         text_parts.append(
                             f"[{btype} unavailable: attachment limit]")

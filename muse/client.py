@@ -992,6 +992,9 @@ def _res_has_media(res) -> bool:
         if str(r.get("kind") or "") in ("image", "video"):
             return True
         mt = str(r.get("mime_type") or r.get("mime") or "")
+        if str(r.get("kind") or "").lower() == "audio" or mt.lower().startswith("audio/"):
+            if not r.get("missing") and (not mt or mt.lower().startswith("audio/")):
+                return True
         if mt.startswith(("image/", "video/")):
             return True
     return False
@@ -1807,6 +1810,15 @@ class MuseClient:
             metrics.note_auth_rejected(last_status)
         raise MuseError(f"API {path} falhou: {last}",
                         status=last_status, kind="api")
+
+    def fetch_voyager_token(self) -> str:
+        """Single attempt for a new dictation; never share this with the chat pool."""
+        self._check_closed()
+        result = self._api("POST", "/api/hatch/voice/voyager-token", retries=1)
+        token = result.get("token") if isinstance(result, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise MuseError("invalid dictation response")
+        return token
 
     def discover_vm(self) -> str:
         data = self._api("GET", "/api/session")
@@ -2847,6 +2859,8 @@ class MuseClient:
         items: anexos multimodais (schema nativo do chat.stream):
           {type: "image", mime_type, data_base64, filename}       (< 10 MB)
           {type: "file",   mime_type, data_base64, filename}      (inline)
+        Se ha anexos, a instrucao vai no ultimo item {type: "text", text}.
+        O servico ignora o campo message separado quando recebe items.
         O gateway so produz/aceita items INLINE (image/file com
         data_base64); "file_ref" (referencia pos-upload ainda nao verificada)
         nao e suportado: o gateway nao implementa upload nem resolve
@@ -2870,19 +2884,20 @@ class MuseClient:
         # falha posterior de reconexao nao apaga essa ambiguidade.
         ambiguous_post = False
         mode = os.environ.get("MUSE_TURN_POLICY", "on").strip().lower()
+        payload = {"session_id": session_id,
+                   "capabilities": ["delta_stream", "chat_cancel"]}
+        if items:
+            payload["items"] = list(items)
+            if message:
+                payload["items"].append({"type": "text", "text": message})
+        else:
+            payload["message"] = message
+        # Freeze the request before any await, including a permitted retry.
+        body = json.dumps(payload).encode()
         while retries < 3:
             await self._connect_restored()
             await self.subscribe(session_id)
             turn_gen = self._gen
-            payload = {"session_id": session_id,
-                       "capabilities": ["delta_stream", "chat_cancel"]}
-            if items:
-                payload["items"] = items
-                if message:
-                    payload["message"] = message
-            else:
-                payload["message"] = message
-            body = json.dumps(payload).encode()
             async with self._session_lock(session_id):
                 # Geracao comecou de fato (lock adquirido): registra
                 # p/ guarda do _cancel_chat.

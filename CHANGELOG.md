@@ -5,6 +5,28 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.10.0] - 2026-12-31
+
+- Chamada nativa experimental por `WS /v1/realtime/native`, em Python com WebRTC/Opus e sinalização ULLC da sessão Muse. Desativada por padrão. Exige `requirements-rtc.txt` e consentimento para áudio sem filtro. [Instruções](docs/realtime.md).
+
+- Anexos de áudio nos três protocolos, retorno por link de mídia, síntese e transcrição autenticadas. Veja [formatos e limites](docs/audio-web.md).
+- `web_links` extrai até 100 links visíveis da mesma origem na leitura direta de HTML.
+- Conversa de até seis turnos na mesma sessão de chat com `--turns`; Enter pode silenciar a reprodução no cliente Windows.
+
+- `reply: "text"` retorna a resposta do Muse sem pedir síntese ao provedor. O cliente oferece leitura local em português do Brasil no Windows (`--reply-local`), blocos de 40 ms e encerramento por Enter ou pausa configurável.
+
+- Resposta falada opcional em `/v1/realtime`: `reply: "voice"` prepara uma sessão durante o ditado, envia somente a transcrição final ao chat e transmite PCM16 mono a 24 kHz. O cliente de exemplo usa `--reply`.
+
+- Ditado experimental em `WS /v1/realtime` via Voyager, com PCM16 ou Ogg Opus, parciais, final e cancelamento. Exige chave em header e conexão local, sem `Origin`. Limite de duas sessões simultâneas e três minutos de áudio por turno.
+
+- `muse-web` preserva citações HTTPS nativas em `gateway_web.citations` e recupera respostas cujo link veio apenas em um evento de citação. O Gateway não faz download desses links.
+- `gateway_web.presented_links` distingue cartões de links das citações da sessão.
+- Entrada experimental de MP4 nos três protocolos, com validação estrutural e os limites existentes de anexos.
+- Alias experimental `muse-web` para consultas com fontes em sessões isoladas, sem ferramentas locais. O acesso em tempo real depende do backend.
+- `web_url` lê HTML, texto, Markdown ou JSON público com até três redirecionamentos HTTPS revalidados. `web_offset` seleciona o trecho, `web_quote` exige citação conferida e `gateway_web` informa a origem e os limites da leitura.
+- Corrigido o envio de instruções junto de anexos: o texto agora integra a lista `items`, evitando que o serviço o descarte. Tentativas permitidas preservam o mesmo corpo.
+- O histórico de Responses substitui URLs remotas de `input_file` e vídeos identificados por marcadores, evitando guardar links assinados de arquivo.
+
 ## [0.9.1] — 2026-12-31
 
 ### Corrigido
