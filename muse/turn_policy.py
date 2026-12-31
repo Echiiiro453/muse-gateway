@@ -1,6 +1,6 @@
 """Standalone turn recovery decision policy for muse-gateway.
 
-This module has no dependency on server.py or other muse modules.
+This module has no dependency on server.py.
 It evaluates a single Attempt at a time and keeps all fields together
 so recovery logic never mixes status from one attempt with text from another.
 """
@@ -8,6 +8,7 @@ so recovery logic never mixes status from one attempt with text from another.
 from dataclasses import dataclass
 import re
 from typing import Optional
+from . import file_locale
 
 
 MAX_RECOVERY_ATTEMPTS = 2
@@ -26,8 +27,8 @@ _SINGLE_QUOTED_RE = re.compile(r"(?<!\w)'[^']+'(?!\w)|\u2018[^\u2019]+\u2019")
 # letter/digit/quote (lowercase continuations like file extensions
 # parser.py do NOT split), or a hard newline. Conservative on purpose.
 _SENT_BOUNDARY_RE = re.compile(
-    r'(?<=[.!?])\s+(?=["\'`\[(]|\d|[A-Z\u00c0-\u00d6\u00d8-\u00de])'
-    r"|\n+"
+    r'(?<=[.!?])\s+(?=["\'`\[(]|\d|[A-Z\u00c0-\u00d6\u00d8-\u00de\u3040-\u30ff\u4e00-\u9fff])'
+    r"|\n+|(?<=[。！？])\s*(?=\S)"
 )
 
 # Past-tense (and conditional/hypothetical) forms of the promise verbs: a
@@ -193,6 +194,7 @@ class Attempt:
                                      # penalizes it (P6) so a clean recovery
                                      # wins, and the review layer still
                                      # decides the verdict taint
+    after_tool: bool = False         # correlated continuation, not a fresh question
 
 
 def _strip_non_prose(text: str, *, inline: str = " ") -> str:
@@ -419,6 +421,101 @@ def compound_intent_pt(text: str) -> bool:
                     r"constatei|achei|verifiquei|passaram|corrigi|identifiquei)\b", text, re.I))
 
 
+_FILE_WORK = re.compile(
+    r"^(?:agora[,:]?\s+)?(?:(?:vou|vamos)\s+(?:copiar|organizar|integrar|extrair|"
+    r"separar|transferir|renomear|mover|duplicar)|"
+    r"(?:estou\s+)?(?:copiando|organizando|extraindo|transferindo|renomeando|"
+    r"movendo|separando|integrando|retomando))\b", re.I)
+_FILE_TARGET = re.compile(
+    r"<code>|\b(?:arquivos?|pastas?|diretórios?|cópias?|lotes?|estrutura|"
+    r"destino|biblioteca|índices?|relatórios?|pacotes?|backups?)\b", re.I)
+
+
+def _file_operation(text: str) -> bool:
+    """A single file operation; never discard a following finding or condition."""
+    if len(text) > 512 or any(c in text for c in ('\n', '?', '"', '“', '”', '```')):
+        return False
+    line = _strip_non_prose(text, inline=" <code> ").strip().strip("*_")
+    if not _FILE_WORK.match(line) or not _FILE_TARGET.search(line):
+        return False
+    if re.search(r"[?!:;\n]|[.…]\s|\b(?:se|quando|caso|mas|porém|não|preciso|"
+                 r"aguardando|autorização|permissão|erro|falhou|concluí|encontrei|"
+                 r"copiei|verifiquei|identifiquei|terminei|descobri|notei|percebi|"
+                 r"já|foi|foram|resultado|risco|bloqueio)\b", line, re.I):
+        return False
+    return all(re.match(r"^\s*(?:só cópia|sem (?:tocar|alterar|mover|apagar)|"
+                        r"em lotes|apenas cópia)\b", part, re.I)
+               for part in line.split(",")[1:])
+
+
+def pending_file_work(text: str) -> bool:
+    last, _ = _last_sentence_with_punct(_strip_non_prose(text, inline=" <code> "))
+    return file_announcement_pt(last)
+
+
+# Keep the scope small. A noun list alone is not a new instruction.
+# Only a correlated continuation can reopen a turn on an implicit step.
+_FILES_PT = r"(?:(?:os?|as?)\s+)?(?:arquivos?|pastas?|diretórios?|lotes?|cópias?|dados|itens)"
+_BATCH_PT = r"(?:em\s+)?(?:lotes?|partes?|blocos?)(?:\s+(?:menores|pequenos|de\s+\d+))?"
+_DOCUMENT_PT = r"(?:[ií]ndices?|relat[oó]rios?|manifestos?|invent[aá]rios?|checksums?)"
+_FILE_STEP_PT = re.compile(
+    r"(?:(?:agora|em seguida|depois)[,:]?\s+(?:(?:os?|as?)\s+)?"
+    + _DOCUMENT_PT + r"(?:\s+e\s+(?:os?\s+)?" + _DOCUMENT_PT + r")?"
+    r"(?:\s+(?:para|pra) (?:voc[eê] )?(?:achar|localizar|encontrar|consultar)"
+    r"(?: tudo)?(?: depois)?)?"
+    r"|(?:retomando|continuando)\s+(?:(?:a cópia|o trabalho)\s+)?" + _BATCH_PT +
+    r"|(?:copiando|organizando|separando)\s+" + _FILES_PT +
+    r"(?:\s+" + _BATCH_PT + r")?"
+    r"|(?:gerando|criando|atualizando)\s+(?:os?\s+)?" + _DOCUMENT_PT +
+    r"(?:\s+e\s+(?:os?\s+)?" + _DOCUMENT_PT + r")?)"
+    r"(?:,?\s+s[oó] c[oó]pia)?[.!…]*", re.I)
+_COPY_ONLY_PT = re.compile(
+    r"(?:(?:agora|em seguida)[,:]?\s+)?(?:vou|vamos)\s+"
+    r"(?:copiar|organizar|separar)(?:\s+(?:" + _FILES_PT + r"|<code>))?"
+    r"(?:\s+(?:para|pra|em|na|no)\s+(?:(?:uma?\s+)?(?:estrutura|pasta)"
+    r"(?: nova)?\s+)?<code>)?(?:\s*(?:\+|e)\s+integrar (?:no|na|em) <code>"
+    r"(?: e (?:na|no) (?:biblioteca |pasta )?<code>)?)?"
+    r"(?:\s+" + _BATCH_PT + r")?(?:,?\s+s[oó] c[oó]pia)?[.!…]*", re.I)
+_COPY_CONDITION_PT = re.compile(
+    r"^(?:(?:agora|em seguida)[,:]?\s+)?(?:vou|vamos)\s+(?:copiar|organizar|separar)\b"
+    r".*\b(?:se (?:voc[eê] |me )?(?:quiser|pedir|permitir|autorizar|aprovar|confirmar)|"
+    r"caso (?:voc[eê] )?queira|quando (?:terminar|acabar|voc[eê])|assim que|depois que|"
+    r"após a confirmação)\b", re.I)
+
+
+def file_announcement_pt(text: str) -> bool:
+    """Disposable only when the whole sentence is a plain file operation."""
+    if len(text) > 512 or any(c in text for c in ('\n', '?', '"', '“', '”', '```')):
+        return False
+    plain = _INLINE_CODE_RE.sub("<code>", text.strip())
+    return bool(file_locale.step(plain) or _FILE_STEP_PT.fullmatch(plain) or _COPY_ONLY_PT.fullmatch(plain)
+                or _file_operation(text))
+
+
+_FILE_QUERY_PT = re.compile(
+    r"^\s*(?:(?:s[oó]|apenas|por favor)\s+)?"
+    r"(?:qual|quais|quando|como|onde|por que|o que|explique|descreva|liste|"
+    r"me (?:diga|explique)|what|when|how|why|explain|describe)\b", re.I)
+
+
+def _implicit_file_step(text: str, user: str) -> bool:
+    if not user.strip() or _FILE_QUERY_PT.match(user):
+        return False
+    last, _ = _last_sentence_with_punct(_strip_non_prose(text, inline="<code>"))
+    if file_locale.step(last) == "batch":
+        return file_locale.implicit_allowed(user)
+    # Keep any scope restriction visible, even if the action is still pending.
+    if len(last) > 512 or "?" in last:
+        return False
+    scope = re.split(r",\s+sem (?:tocar|alterar|modificar|apagar|mover)\b",
+                     last, maxsplit=1, flags=re.I)
+    if len(scope) > 1 and re.search(
+            r"[,;:]|\b(?:mas|porém|terminei|concluí|falhou|parei|bloqueado)\b",
+            scope[1], re.I):
+        return False
+    return bool(_FILE_STEP_PT.fullmatch(scope[0]))
+
+
 def detect_promise(text: str) -> bool:
     """Return True if the last relevant sentence announces a pending action.
 
@@ -433,6 +530,13 @@ def detect_promise(text: str) -> bool:
     if not last:
         return False
     if "?" in punct or last.endswith("?"):
+        return False
+    if _COPY_CONDITION_PT.match(last):
+        return False
+    if file_locale.step(last) == "copy" or ("`" in text and file_locale.step(
+            _last_sentence_with_punct(_strip_non_prose(text, inline="<code>"))[0]) == "copy"):
+        return True
+    if re.match(r"^i(?:['’]ll| will) copy\b.*\b(?:if|when|once|after approval)\b", last, re.I):
         return False
     if compound_intent_pt(last):
         return True
@@ -545,13 +649,17 @@ _NO_CHANGES = re.compile(
 
 
 def changes_forbidden(user: str) -> bool:
-    return bool(_NO_CHANGES.search(_strip_non_prose(user or "")))
+    prompt = file_locale.restriction_text(user or "", _strip_non_prose(user or ""))
+    return bool(_NO_CHANGES.search(prompt) or file_locale.READ_ONLY.search(prompt))
 
 
 def requires_permission(user: str, answer: str) -> bool:
-    prompt = _strip_non_prose(user or "")
+    prompt = file_locale.restriction_text(user or "", _strip_non_prose(user or ""))
+    reply = file_locale.normalize(_strip_non_prose(answer or ""))
     return bool(_NO_ACTION.search(prompt) or _NO_CHANGES.search(prompt) or
-                _AWAIT_APPROVAL.search(_strip_non_prose(answer or "")))
+                file_locale.READ_ONLY.search(prompt) or file_locale.NO_EXEC.search(prompt) or
+                file_locale.APPROVAL.search(prompt) or file_locale.APPROVAL.search(reply) or
+                _AWAIT_APPROVAL.search(reply))
 
 
 def _is_pending_promise(a: Attempt) -> bool:
@@ -559,7 +667,8 @@ def _is_pending_promise(a: Attempt) -> bool:
         a.tools_available
         # detect_promise already ignores code. A trailing example cannot
         # discharge a promise made in the surrounding prose.
-        and detect_promise(a.text)
+        and (detect_promise(a.text) or (a.after_tool and _implicit_file_step(a.text, a.user_text)))
+        and not (pending_file_work(a.text) and file_locale.example_request(a.user_text))
         and not requires_permission(a.user_text, a.text)
         and not a.saw_tool_result
         and not a.in_progress

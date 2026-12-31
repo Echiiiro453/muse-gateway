@@ -5,7 +5,20 @@ versionamento SemVer.
 
 ## [Não lançado]
 
-## [0.9.0] — pendente de publicação
+## [0.9.1] — 2026-12-31
+
+### Corrigido
+- Reconhecimento de promessas de cópia, etapas em lotes, restrições e avisos
+  de recuperação em inglês, espanhol, francês, alemão, italiano, chinês e japonês.
+  Resultados estruturados de timeout também podem interromper uma repetição.
+- Preservação de inventários ao retomar promessas de cópia e organização de
+  arquivos. Repetir o inventário não confirma a ação prometida.
+- Recuperação de etapas implícitas após ferramentas, como a geração de índices
+  e relatórios. Ofertas condicionais e consultas não exigem uma nova ação.
+- Bloqueio da repetição imediata de uma operação após tempo limite reconhecido.
+  A retomada orienta a conferir o destino e restringe as chamadas automáticas.
+
+## [0.9.0] — 2026-12-31
 
 ### Adicionado
 - Migração do estado para um diretório externo por instância.
