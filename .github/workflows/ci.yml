@@ -54,6 +54,17 @@ jobs:
       # (faixas = versoes validadas no venv) + pytest
       - run: pip install -r requirements.txt -r requirements-dev.txt
       - run: python -m pytest tests/test_sdk_contract.py -q -ra
+      - name: Install Linux gateway in an isolated home and verify its launcher
+        run: |
+          set -euo pipefail
+          export HOME="$(mktemp -d)"
+          trap 'rm -rf -- "$HOME"' EXIT
+          bash install.sh
+          test -x "$HOME/.local/bin/muse-gateway"
+          bash -n "$HOME/.local/bin/muse-gateway"
+          "$HOME/.local/share/muse-gateway/venv/bin/python" -c 'import server, muse; print(muse.__version__)'
+          if "$HOME/.local/bin/muse-gateway" 2>"$HOME/error"; then exit 1; fi
+          grep -q 'Configure os cookies' "$HOME/error"
 
   docker:
     runs-on: ubuntu-latest

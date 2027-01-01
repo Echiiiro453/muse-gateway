@@ -8,6 +8,7 @@ versionamento SemVer.
 ## [0.11.10] - 2027-01-01
 
 - Linux: `install.sh` instala dependências em ambiente virtual do usuário, cria `~/.local/bin/muse-gateway`, mantém o estado fora do projeto e permite iniciar com `--start`. `--rtc` inclui as dependências opcionais de voz.
+- O CI no Ubuntu instala as dependências em um diretório temporário e verifica a inicialização sem cookies.
 
 ## [0.11.9] - 2027-01-01
 
