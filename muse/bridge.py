@@ -1299,10 +1299,10 @@ def build_tool_map(norm: list[dict]) -> dict:
 # ---------- conversao de schema OpenAI/Anthropic -> device_commands ----------
 
 # Codigos device_commands: 1=string, 2=integer, 3=number (float),
-# 4=boolean, 5=object/array. number NAO pode cair em integer: o
+# 4=boolean, 5=object, 6=array. number NAO pode cair em integer: o
 # modelo truncaria argumento float para inteiro.
 _TYPE_MAP = {"string": 1, "integer": 2, "number": 3, "boolean": 4,
-             "object": 5, "array": 5, "null": 1, "any": 1}
+             "object": 5, "array": 6, "null": 1, "any": 1}
 
 _ID_CLEAN = re.compile(r"[^A-Za-z0-9._:-]")
 
@@ -1330,7 +1330,10 @@ def _resolve_schema(spec: dict, defs: dict, depth: int = 0) -> dict:
     for key in ("anyOf", "oneOf"):
         alts = spec.get(key)
         if isinstance(alts, list) and alts:
-            first = next((a for a in alts if isinstance(a, dict)), None)
+            first = next((a for a in alts if isinstance(a, dict)
+                          and a.get("type") != "null"), None)
+            if first is None:
+                first = next((a for a in alts if isinstance(a, dict)), None)
             if first is not None:
                 resolved = _resolve_schema(first, defs, depth + 1)
                 merged = dict(resolved)
@@ -1339,6 +1342,86 @@ def _resolve_schema(spec: dict, defs: dict, depth: int = 0) -> dict:
                         merged[k] = v
                 return merged
     return spec
+
+
+def invalid_array_argument(params, arguments):
+    """Check explicit array shapes without coercion or guessing union branches."""
+    if not isinstance(params, dict):
+        return False
+    defs = params.get("$defs") or params.get("definitions") or {}
+    budget = 20000
+
+    def invalid(spec, value, depth):
+        nonlocal budget
+        budget -= 1
+        if depth > 48 or budget < 0:
+            return True
+        if not isinstance(spec, dict):
+            return False
+        # Registration chooses a representative union branch. Validation
+        # must preserve alternatives, including null behind a local ref.
+        ref = spec.get("$ref")
+        if isinstance(ref, str) and ref.startswith(("#/$defs/", "#/definitions/")):
+            target = defs.get(ref.split("/", 2)[2]) if isinstance(defs, dict) else None
+            if isinstance(target, dict) and invalid(target, value, depth + 1):
+                return True
+        for key in ("oneOf", "anyOf"):
+            choices = spec.get(key)
+            if isinstance(choices, list) and len(choices) == 2:
+                for i, branch in enumerate(choices):
+                    if isinstance(branch, dict) and branch.get("type") == "null":
+                        if value is not None and invalid(choices[1-i], value, depth + 1):
+                            return True
+        typ = spec.get("type")
+        if isinstance(typ, list):
+            if value is None and "null" in typ:
+                return False
+            typ = "array" if [t for t in typ if t != "null"] == ["array"] else None
+        if typ == "array" and not isinstance(value, list):
+            return True
+        if isinstance(value, list) and isinstance(spec.get("items"), dict) and spec["items"]:
+            return any(invalid(spec["items"], v, depth + 1) for v in value)
+        props = spec.get("properties")
+        if isinstance(value, dict) and isinstance(props, dict):
+            return any(invalid(props[k], v, depth + 1) for k, v in value.items() if k in props)
+        return False
+
+    return invalid(params, arguments, 0)
+
+
+def _array_description(spec, defs):
+    """The native descriptor is flat. Include a bounded item schema for Muse."""
+    description = str(spec.get("description", ""))
+    items = spec.get("items")
+    if not isinstance(items, dict):
+        return description[:500]
+    # Only expose structure, never embedded examples/defaults. Bound ref
+    # expansion as well as the final string, including recursive schemas.
+    remaining = 32
+
+    def shape(node, depth):
+        nonlocal remaining
+        remaining -= 1
+        node = _resolve_schema(node, defs)
+        typ = node.get("type", "object" if "properties" in node else "any")
+        out = {"type": typ if isinstance(typ, str) else "any"}
+        if depth and remaining > 0:
+            if isinstance(node.get("items"), dict):
+                out["items"] = shape(node["items"], depth - 1)
+            props = node.get("properties")
+            if isinstance(props, dict):
+                out["properties"] = {}
+                for key, child in props.items():
+                    if remaining <= 0:
+                        break
+                    out["properties"][key] = shape(child, depth - 1)
+        return out
+
+    hint = json.dumps(shape(items, 4), ensure_ascii=False, separators=(",", ":"))
+    if len(hint) > 460:
+        return description[:500]
+    suffix = "Items: " + hint
+    return (description[:499-len(suffix)] + " " + suffix).strip()
 
 
 def openai_schema_to_command(fn: dict) -> dict:
@@ -1367,7 +1450,8 @@ def openai_schema_to_command(fn: dict) -> dict:
         else:
             typ = str(raw_typ)
         arg = {"type": _TYPE_MAP.get(typ, 1),
-               "description": str(spec.get("description", ""))[:500],
+               "description": (_array_description(spec, defs) if typ == "array"
+                               else str(spec.get("description", ""))[:500]),
                "enum_values": list(spec.get("enum", []) or [])}
         (required if name in required_list else optional)[name] = arg
         tag = "required" if name in required_list else "optional"
