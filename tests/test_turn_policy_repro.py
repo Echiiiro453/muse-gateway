@@ -1728,7 +1728,7 @@ def test_p0_E12_schema(p0):
 @pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
 @pytest.mark.parametrize("case", ["missing_id", "blank_id", "invalid_id", "no_tools",
                                   "empty_tools", "unlisted", "stale_alias", "restricted",
-                                  "valid", "duplicate"])
+                                  "valid", "duplicate", "mixed_case"])
 def test_p0_json_rescue_authorized_and_correlated(p0, monkeypatch, continuation, stream, case):
     rejected, remembered = [], []
     original = server._remember_invokes
@@ -1752,7 +1752,9 @@ def test_p0_json_rescue_authorized_and_correlated(p0, monkeypatch, continuation,
         body.update(stream=stream, response_format={"type": "json_object"})
         events = _invoke_events("json-id")
         payload = events[0]["payload"]
-        if case == "missing_id":
+        if case == "mixed_case":
+            payload["command_id"] = "RUN_Tests"
+        elif case == "missing_id":
             del payload["invoke_id"]
         elif case == "blank_id":
             payload["invoke_id"] = "  "
@@ -1783,7 +1785,7 @@ def test_p0_json_rescue_authorized_and_correlated(p0, monkeypatch, continuation,
     assert len(p0.recorded_chats) == 2
     assert len(p0.recorded_continues) == int(continuation)
     assert result["recovery_attempts"] == 1
-    if case in ("valid", "duplicate"):
+    if case in ("valid", "duplicate", "mixed_case"):
         assert remembered == ["json-id"] and not rejected
         assert [(c["id"], c["name"]) for c in result["calls"]] == [("json-id", "run_tests")]
         assert set(server.state["pending_invokes"]) == {"json-id"}

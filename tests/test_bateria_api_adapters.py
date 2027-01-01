@@ -450,6 +450,71 @@ async def _collect_oa_sse(body: dict) -> tuple[list[dict], bool]:
 # ----------------------------------------------------------------------
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
+@pytest.mark.parametrize("nudge", [False, True])
+def test_tool_case_across_turns(gateway_env, adapter, nudge):
+    if nudge:
+        gateway_env.chat_script.append(_text_events(PROMISE))
+    gateway_env.chat_script.append([_invoke_event("first", "RUN_TESTS", {})])
+    gateway_env.continue_script.append([_invoke_event("second", "Run_Tests", {})])
+    text = "Rode os testes duas vezes."
+
+    async def go():
+        first = await _call_json(adapter, _make_turn1_body(adapter, text))
+        calls = _extract_calls(adapter, first)
+        assert [(c["id"], c["name"]) for c in calls] == [("first", "run_tests")]
+        body = _make_turn2_body(adapter, text, first, calls, [("first", "ok")])
+        second = await _call_json(adapter, body)
+        calls = _extract_calls(adapter, second)
+        assert [(c["id"], c["name"]) for c in calls] == [("second", "run_tests")]
+        assert server.state["pending_invokes"]["second"]["tool_name"] == "run_tests"
+
+    asyncio.run(go())
+    assert len(gateway_env.recorded_continues) == 1
+    assert len(gateway_env.recorded_chats) == 1 + int(nudge)
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_ambiguous_command_does_not_hide_exact_call(gateway_env, adapter):
+    body = _make_turn1_body(adapter, "Use run_tests")
+    other = _tools_for(adapter)[0]
+    other.get("function", other)["name"] = "Run_Tests"
+    body["tools"].append(other)
+    gateway_env.chat_script.append([_invoke_event("bad", "RUN_TESTS", {}),
+                                     _invoke_event("good", "run_tests", {})])
+    data = asyncio.run(_call_json(adapter, body))
+    calls = _extract_calls(adapter, data)
+    assert [(c["id"], c["name"]) for c in calls] == [("good", "run_tests")]
+    assert set(server.state["pending_invokes"]) == {"good"}
+
+
+@pytest.mark.parametrize("invoked", ["Run_Tests", "RUN_TESTS"])
+def test_responses_excluded_name_cannot_be_remapped(gateway_env, invoked):
+    body = _make_turn1_body("responses", "Use run_tests")
+    body["tools"].append({**body["tools"][0], "name": "Run_Tests"})
+    body["tool_choice"] = {"type": "allowed_tools", "mode": "auto",
+                           "tools": [{"type": "function", "name": "run_tests"}]}
+    gateway_env.chat_script.append([_invoke_event("bad", invoked, {})])
+    data = asyncio.run(_call_json("responses", body))
+    assert not _extract_calls("responses", data)
+    assert not server.state["pending_invokes"]
+
+
+@pytest.mark.parametrize("cid,expected", [
+    ("Bash", "Bash"), ("bash", None), ("BASH", None), ("unknown", None),
+    ("mcp__PROJ__read", "mcp__Proj__Read"), ("Read_File", "Read/File"),
+    ("read_file", "Read/File"), ("Key", None), ([], None),
+])
+def test_command_case_before_permissions(cid, expected):
+    names = ["Bash", "bash", "mcp__Proj__Read", "Read/File", "Read_File", "Key"]
+    body = {"tools": [{"name": name} for name in names],
+            "tool_choice": {"type": "allowed_tools", "tools": [
+                {"name": name} for name in names if name != "bash"]}}
+    commands = server._request_commands(body, "anthropic")
+    allowed = server._allowed_commands(body, commands)
+    assert server._resolve_command(cid, commands, allowed) == expected
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
 def test_f01_promise_promise_call_then_result(gateway_env, adapter):
     user_text = f"Rode os testes F01 ({adapter})"
     gateway_env.chat_script.append(_text_events(PROMISE))

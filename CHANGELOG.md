@@ -5,6 +5,10 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.10.2] - 2026-12-31
+
+- Corrige a capitalização de ferramentas no Claude Code e nos demais adaptadores (#12). O Gateway usa os nomes do pedido atual, prioriza o ID exato e só aceita variações de caixa sem ambiguidade. Chamadas fora da lista autorizada são rejeitadas.
+
 ## [0.10.1] - 2026-12-31
 
 - Integração experimental de voz do OpenCode por WebSocket, com credencial local de uso único e áudio PCM16 a 24 kHz. [Configuração e limites](docs/realtime.md).

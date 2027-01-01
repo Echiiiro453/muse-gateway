@@ -285,7 +285,7 @@ def _run_finalize_calls(monkeypatch, is_stream):
         yield ("event", {"type": "event", "event": "client.invoke",
                          "payload": {
                              "invoke_id": "inv-json-rescue-1",
-                             "command_id": "lookup_price",
+                             "command_id": "LOOKUP_PRICE",
                              "params_json": '{"sku": "ABC-123"}'}})
     monkeypatch.setattr(server, "chat_events", fake_chat_events)
     entry = types.SimpleNamespace(
@@ -294,11 +294,17 @@ def _run_finalize_calls(monkeypatch, is_stream):
     out: dict = {}
     emitted = []
 
+    async def resolve_invoke(owner, event):
+        assert owner is entry
+        commands = {"lookup_price": "lookup_price"}
+        return server._resolve_command(event["payload"]["command_id"], commands, commands)
+
     async def run():
         async for item in server._json_finalize(
                 _FakeRequest(), object(), "sid",
                 {"type": "json_object"}, {}, "key", entry, set(),
-                "turn", "lixo", "lixo", False, is_stream, out):
+                "turn", "lixo", "lixo", False, is_stream, out,
+                resolve_invoke=resolve_invoke):
             emitted.append(item)
     asyncio.run(run())
     return out, emitted
@@ -313,6 +319,7 @@ def test_rescue_json_com_calls_texto_e_usage_iguais_stream_e_nao(
     assert emitted == [] and emitted_plain == []
     assert out_stream["text"] == out_plain["text"] == ""
     assert out_stream["calls"] == out_plain["calls"]
+    assert out_stream["calls"][0]["name"] == "lookup_price"
     assert out_stream["calls"][0]["arguments"] == {"sku": "ABC-123"}
     # consumption/usage conta o output real entregue: so as calls
     usage_stream = server._output_usage_estimate(
