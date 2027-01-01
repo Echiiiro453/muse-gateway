@@ -662,12 +662,14 @@ class GatewayGuard:
             undelivered = "send_failed"
             raise
         finally:
-            finish = scope.pop("muse.finish_summary", None)
-            if finish is not None:
-                finish(False, undelivered)
-            finish_turn = scope.pop("muse.finish_turn", None)
-            if finish_turn is not None:
-                finish_turn(False, undelivered)
+            try:
+                finish = scope.pop("muse.finish_summary", None)
+                if finish is not None:
+                    finish(False, undelivered)
+            finally:
+                finish_turn = scope.pop("muse.finish_turn", None)
+                if finish_turn is not None:
+                    finish_turn(False, undelivered)
 
     @staticmethod
     async def _deny(send, code: int, msg: str,
@@ -786,7 +788,7 @@ async def lifespan(_app: FastAPI):
                 pass
         pool = state.get("pool")
         if pool is not None:
-            await pool.close_all()
+            await getattr(pool, "shutdown", pool.close_all)()
 
 
 app = FastAPI(title="muse-gateway", version=MUSE_GATEWAY_VERSION,
@@ -1357,18 +1359,33 @@ def compute_conv_key(body: dict, protocol: str) -> str:
     dogfood trunc 15/12 repetiu respostas por causa disso. Clientes que
     nao mandam ``user`` (OpenCode) tem hash identico ao de antes.
     """
+    messages = body.get("messages") or []
     if protocol == "openai":
-        norm = bridge.openai_messages_to_norm(body.get("messages", []))
+        norm = bridge.openai_messages_to_norm(messages, media=False)
     else:
-        norm = bridge.anthropic_messages_to_norm(
-            body.get("system"), body.get("messages", []))
+        norm = bridge.anthropic_messages_to_norm(body.get("system"), messages, media=False)
     sys_text = "\n".join(e.get("text", "").strip() for e in norm
-                         if e.get("role") == "system" and e.get("text"))
+                         if e.get("role") in ("system", "developer") and e.get("text"))
     first_user = ""
     for e in norm:
         if e.get("role") == "user" and e.get("text", "").strip():
             first_user = e["text"].strip()
             break
+    # A generic unavailable placeholder cannot distinguish two image-only
+    # conversations. Hash the original parts locally, without fetching URLs.
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        parts = message.get("content")
+        if isinstance(parts, list) and any(isinstance(p, dict) and p.get("type") in (
+                "image", "input_image", "image_url", "file", "input_file", "document",
+                "audio", "input_audio", "audio_url", "input_audio_url", "input_video", "video_url")
+                for p in parts):
+            first_user = "media:" + responses_bridge.media_seed(parts)
+        elif isinstance(message.get("_media_seed"), str) and re.fullmatch(
+                r"[a-f0-9]{64}", message["_media_seed"]):
+            first_user = "media:" + message["_media_seed"]
+        break
     user = ""
     meta = body.get("metadata")
     if isinstance(meta, dict):
@@ -1639,6 +1656,8 @@ class ConnPool:
         self.entries: dict[str, PoolEntry] = {}
         self.lock = asyncio.Lock()          # so mutacoes do dict (rapidas)
         self._slot_cond = asyncio.Condition(self.lock)
+        self._slot_waiters = 0
+        self._closed = False
         self._init_locks: dict[str, asyncio.Lock] = {}
         self._free_slots: list[int] = list(range(len(self.nodes)))
         # Summaries never compete for conversation slots, even when they
@@ -1683,6 +1702,8 @@ class ConnPool:
 
     async def _get(self, key: str, needs_node: bool) -> PoolEntry:
         async with self.lock:
+            if self._closed:
+                raise PoolBusyError("pool closed")
             e = self.entries.get(key)
             if e is not None:
                 e.in_flight += 1
@@ -1736,7 +1757,8 @@ class ConnPool:
                             # NUNCA sobrescreve sessao existente da conversa
                             # (voltou de idle/restart e ja tem sid valido)
                             sm = state.setdefault("sessions", {})
-                            if not (sm.get(key[5:]) or {}).get("sid"):
+                            saved = sm.get(key[5:])
+                            if not isinstance(saved, dict) or not saved.get("sid"):
                                 ts = time.time()
                                 sm[key[5:]] = {"sid": sid, "created_at": ts,
                                                "last_used": ts}
@@ -1764,6 +1786,8 @@ class ConnPool:
             deadline = time.monotonic() + self.SATURATED_WAIT_S
             async with self._slot_cond:
                 while True:
+                    if self._closed:
+                        raise PoolBusyError("pool closed")
                     e = self.entries.get(key)
                     if e is not None:
                         e.in_flight += 1
@@ -1800,11 +1824,14 @@ class ConnPool:
                         raise self._pool_busy_error()
                     if remaining <= 0:
                         raise self._pool_busy_error()
+                    self._slot_waiters += 1
                     try:
                         await asyncio.wait_for(
                             self._slot_cond.wait(), timeout=remaining)
                     except asyncio.TimeoutError:
                         continue
+                    finally:
+                        self._slot_waiters -= 1
             if victim is not None:
                 try:
                     await victim.client.close()
@@ -1828,6 +1855,12 @@ class ConnPool:
                 e.client.dedicated = True
             try:
                 await e.client.connect()
+                async with self.lock:
+                    if self._closed:
+                        raise PoolBusyError("pool closed")
+                    e.in_flight = 1
+                    e.last_used = time.monotonic()
+                    self.entries[key] = e
             except BaseException:
                 # muse M1 (r-obs2): CancelledError e BaseException —
                 # except Exception deixava o wait_for do probe (e o
@@ -1843,10 +1876,6 @@ class ConnPool:
                 except BaseException:
                     pass  # o raise abaixo propaga o cancelamento real
                 raise
-            async with self.lock:
-                e.in_flight = 1
-                e.last_used = time.monotonic()
-                self.entries[key] = e
             return e
 
     async def _drop(self, e: PoolEntry) -> None:
@@ -1909,14 +1938,17 @@ class ConnPool:
                     completed = True
                 finally:
                     with anyio.CancelScope(shield=True):
-                        async with self.lock:
-                            e.in_flight -= 1
-                            e.last_used = time.monotonic()
-                            discard = not e.in_flight and (not completed or not self._free_slots)
-                            if discard and self.entries.get(key) is e:
-                                del self.entries[key]
+                        e.in_flight -= 1
+                        e.last_used = time.monotonic()
+                        discard = not e.in_flight and (not completed or not self._free_slots)
+                        if discard and self.entries.get(key) is e:
+                            del self.entries[key]
                         if discard:
-                            await e.client.close()
+                            try:
+                                await e.client.close()
+                            except Exception:
+                                if completed:
+                                    raise
             finally:
                 self._summary_reserve.release()
             return
@@ -1933,11 +1965,20 @@ class ConnPool:
                 await self._drop_conv(key, e)
             raise
         finally:
+            # No await before accounting: a second cancellation while waiting
+            # for the condition must not permanently pin the connection.
+            e.in_flight = max(0, e.in_flight - 1)
+            e.last_used = time.monotonic()
+            if not e.in_flight and not e.pending_invoke_ids:
+                self._wake_slots()
+
+    def _wake_slots(self):
+        if not self._slot_waiters:
+            return
+        async def notify():
             async with self._slot_cond:
-                e.in_flight = max(0, e.in_flight - 1)
-                e.last_used = time.monotonic()
-                if e.in_flight == 0 and not e.pending_invoke_ids:
-                    self._slot_cond.notify_all()
+                self._slot_cond.notify_all()
+        _spawn_bg(notify())
 
     async def prewarm(self) -> None:
         """Mantem N conexoes standby (conectadas + Noise + sessao vazia).
@@ -2109,7 +2150,13 @@ class ConnPool:
             print(f"[pool] idle close {e.key[:20]} (slot {e.slot})",
                   flush=True)
 
+    async def shutdown(self) -> None:
+        """Stop admission permanently before releasing connections at app exit."""
+        self._closed = True
+        await self.close_all()
+
     async def close_all(self) -> None:
+        """Reset reusable slots; existing waiters may acquire a fresh connection."""
         sweeper = self._sweeper
         self._sweeper = None
         if sweeper is not None:
@@ -2160,6 +2207,16 @@ async def _send_expired_error(client, inv_id,
         pass
 
 
+def _release_invoke(entry, ident):
+    if ident not in entry.pending_invoke_ids:
+        return
+    entry.pending_invoke_ids.discard(ident)
+    pool = state.get("pool")
+    if (not entry.pending_invoke_ids and not getattr(entry, "in_flight", 0)
+            and isinstance(pool, ConnPool) and pool.entries.get(getattr(entry, "key", None)) is entry):
+        pool._wake_slots()
+
+
 def _purge_expired_invokes(pending: dict) -> None:
     """Expira invokes nunca resolvidos (cliente morreu antes do tool_result).
 
@@ -2185,7 +2242,7 @@ def _purge_expired_invokes(pending: dict) -> None:
             # fase 1: erro ao backend, entry liberada, registro mantido
             rec["notified"] = True
             if entry is not None:
-                entry.pending_invoke_ids.discard(inv_id)
+                _release_invoke(entry, inv_id)
             try:
                 if (entry is not None and entry.client.ws is not None
                         and not entry.client._closed):
@@ -2312,7 +2369,7 @@ from muse.turn_evidence import (Evidence, action_key, batch_evidence, failure_ke
 from muse.turn_policy import (Attempt, compound_intent_pt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
                               decide as _tp_decide,
                               detect_promise, is_explicit_echo, requires_permission, only_wait_notices,
-                              pending_file_work, progress_notice, COURTESY_OPENERS,
+                              pending_file_work, progress_notice, redundant_confirmation, COURTESY_OPENERS,
                               changes_forbidden, gerund_clause_pt, diagnosis_prefix,
                               file_announcement_pt,
                               pick_best as _tp_pick_best)
@@ -2333,7 +2390,33 @@ def _tp_count(action: str) -> None:
 
 _NOTIFICATION = re.compile(
     r"\s*<(background-result|task-notification|system-reminder|system-update)"
-    r"(?:\s[^>]*)?>(?:(?!</\1>).)*</\1>\s*", re.S)
+    r"(?:\s[^>]*)?>(?:(?!</\1>).)*</\1>\s*", re.S | re.I)
+
+
+_HARNESS_TAG = re.compile(
+    r"<(/?)(background-result|task-notification|system-reminder|system-update|"
+    r"conversation-checkpoint)(?:\s[^<>]*)?>", re.I)
+
+
+def _user_prose(text):
+    """Separate harness blocks from real text, including nested notifications."""
+    stack, parts = [], []
+    pos = 0
+    for match in _HARNESS_TAG.finditer(text):
+        name = match[2].casefold()
+        if not stack:
+            parts.append(text[pos:match.start()])
+        if match[1]:
+            if not stack or stack.pop() != name:
+                return ""  # malformed notification cannot grant permission
+        else:
+            stack.append(name)
+        pos = match.end()
+    if stack:
+        return ""
+    if not parts:
+        return text
+    return "\n".join([*parts, text[pos:]]).strip()
 
 
 def _trailing_background(messages):
@@ -2351,7 +2434,7 @@ def _trailing_background(messages):
             match = _NOTIFICATION.fullmatch(text) if isinstance(text, str) else None
             if not match:
                 break
-            if match[1] in ("background-result", "task-notification"):
+            if match[1].casefold() in ("background-result", "task-notification"):
                 notes.append(text)
         else:
             continue
@@ -2366,13 +2449,14 @@ def _last_user_text(body: dict, protocol: str) -> str:
     """Return the latest non-empty user message text from the request body."""
     try:
         if protocol == "openai":
-            norm = bridge.openai_messages_to_norm(body.get("messages", []))
+            norm = bridge.openai_messages_to_norm(body.get("messages", []), media=False)
         else:
             norm = bridge.anthropic_messages_to_norm(
-                body.get("system"), body.get("messages", []))
+                body.get("system"), body.get("messages", []), media=False)
     except Exception:
         return ""
-    fallback = ""
+    continuation = ""
+    synthetic = False
     for entry in reversed(norm or []):
         if entry.get("role") != "user":
             continue
@@ -2380,11 +2464,20 @@ def _last_user_text(body: dict, protocol: str) -> str:
         if isinstance(text, str) and text.strip():
             # Tool receipts and harness notifications are not new user
             # permissions. Preserve the last actual request in either direction.
-            if _NOTIFICATION.fullmatch(text):
-                fallback = fallback or text
+            prose = _user_prose(text)
+            if not prose:
+                # No user authority at all: do not treat a synthetic
+                # "authorized" in a checkpoint as permission to act.
+                synthetic = True
                 continue
-            return text
-    return fallback
+            if re.fullmatch(r"(?:ok(?:ay)?|continue|continua|prossiga|segue|go on|"
+                            r"proceed|sim|yes)[.!…]*", prose.strip(), re.I):
+                continuation = continuation or prose
+                continue
+            if continuation and not requires_permission(prose, ""):
+                return continuation
+            return prose
+    return "Aguarde minha aprovação." if synthetic else continuation
 
 
 def _round_attempt(text: str, status: str, truncated: bool,
@@ -2438,7 +2531,9 @@ _ACTION_OPENERS = (
     "executando", "testando", "editando", "implementando", "corrigindo",
     "let me", "i'll", "i’ll", "i will", "running", "reading",
     "continuando",
-    "gerando", "criando", "atualizando", "depois",
+    "gerando", "criando", "atualizando", "depois", "gravando", "salvando",
+    "escrevendo", "finalizando", "posso executar", "aguardando sua autorização",
+    "may i execute", "waiting for your authorization",
 )
 _ACTION_VERB = re.compile(
     r"\b(?:verificar|conferir|checar|ler|buscar|examinar|inspecionar|analisar|revisar|"
@@ -2737,6 +2832,9 @@ class _AnnouncementBuffer:
                 and re.search(r"\b(?:parei|falhou|timeout|tempo limite|interrompida)\b",
                               text[:-len(tail)], re.I)):
             return text, tail
+        if acting and tail == text and redundant_confirmation(user, text):
+            self.suppressed = True
+            return "", ""
         if requires_permission(user, text):
             if (not acting and tail == text and _announcement(text)
                     and not _PROSE_BREAK.search(text.strip())):
@@ -3300,11 +3398,14 @@ def _scan_vereditos_top_level(texto: str):
                     ultima_invalidade = "campo_repetido"
                 elif isinstance(obj, dict):
                     cat = _review_valida_objeto(obj)
-                    if cat is None:
+                    if (cat is None and texto[:start].rstrip().endswith(('"', '“', '«', "'"))
+                            and texto[i+1:].lstrip().startswith(('"', '”', '»', "'"))):
+                        ultima_invalidade = "quoted_example"
+                    elif cat is None:
                         # Missing and empty both mean no next action. Preserve
                         # the actual chosen object's fields on the wire.
                         sem = (obj.get("verdict"), obj.get("reason"),
-                               obj.get("next_step", ""))
+                               obj.get("next_step", "").strip())
                         if sem in semanticas:
                             semanticas[sem] = (start, i + 1, sub, obj)
                         elif len(semanticas) >= _REVIEW_MAX_SEMANTICAS:
@@ -3408,16 +3509,13 @@ def _review_verdict_calc(texto: str, *, overflow: bool = False,
         # campo_repetido): texto original — com a guarda do consumidor
         # (o parser le ate dentro de array/campo: se ele conseguiria
         # usar um objeto que o gateway nao validou, nota sem JSON).
+        if ultima_invalidade == "quoted_example":
+            return _REVIEW_ESTADO_NOTE, "invalid_json"
         cat = ultima_invalidade or "invalid_json"
         if _review_juiz_aceitaria(texto):
             return _REVIEW_ESTADO_NOTE, cat
         return texto, cat
     _start, _end, _sub, _obj = next(iter(semanticas.values()))
-    if (texto[:_start].rstrip().endswith(('"', '“', '«', "'"))
-            and texto[_end:].lstrip().startswith(('"', '”', '»', "'"))):
-        # A quotation is not a decision. Never pass a parseable example
-        # to the downstream judge when refusing it here.
-        return _REVIEW_ESTADO_NOTE, "invalid_json"
     return _sub, "valid"
 
 
@@ -4950,12 +5048,12 @@ async def build_prompt(body: dict, protocol: str,
     if protocol == "openai":
         tools = [] if compaction else bridge.normalize_tools_openai(
             body.get("tools"))
-        norm = bridge.openai_messages_to_norm(body.get("messages", []))
+        norm = bridge.openai_messages_to_norm(body.get("messages", []), media=not compaction)
     else:
         tools = [] if compaction else bridge.normalize_tools_anthropic(
             body.get("tools"))
         norm = bridge.anthropic_messages_to_norm(
-            body.get("system"), body.get("messages", []))
+            body.get("system"), body.get("messages", []), media=not compaction)
     # G07: montagem especifica de revisao — o juiz NAO recebe a
     # disciplina de execucao do executor (AGENT_DISCIPLINE/TURN_REMINDER
     # sao instrucoes de agir) nem a lista de ferramentas registradas.
@@ -5830,6 +5928,10 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # encerra sozinho (StopAsyncIteration -> completed acima).
                 # Fechar no 1o invoke descartava o 2o (review 15/12)
                 # ---- dashboard /live ----
+                if name == "delta.text_append" and not isinstance(ev.get("payload"), dict):
+                    if not render_media:
+                        raise _SummaryError("invalid_summary_terminal")
+                    continue
                 if name == "delta.text_append" and (render_media or not ev["payload"].get("media")):
                     if (ev.get("payload") or {}).get("text"):
                         # ping_until_output (GOAL-REVIEW): turno
@@ -7231,6 +7333,9 @@ async def _generate_summary(request: Request, body: dict,
                             if not isinstance(ev, dict):
                                 continue
                             if ev.get("type") == "event":
+                                if (ev.get("event") in ("delta.message_done", "delta.text_append")
+                                        and not isinstance(ev.get("payload"), dict)):
+                                    raise _SummaryError("invalid_summary_terminal")
                                 if status is not None and ev.get("event") in (
                                         "delta.message_done", "delta.text_append"):
                                     raise _SummaryError("invalid_summary_terminal")
@@ -8017,7 +8122,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 rec["notified"] = True
                 e = rec.get("entry")
                 if e is not None:
-                    e.pending_invoke_ids.discard(k)
+                    _release_invoke(e, k)
                 try:
                     if (e is not None and e.client.ws is not None
                             and not e.client._closed):
@@ -8158,7 +8263,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             for r in known:
                 e = r.get("entry")
                 if e is not None:
-                    e.pending_invoke_ids.discard(r["invoke_id"])
+                    _release_invoke(e, r["invoke_id"])
         # caminho alive: discard DENTRO do pool.acquire — antes do lock a
         # entry ficaria com in_flight=0 + pending vazio numa janela em que
         # LRU/idle-close podia evita-la e o continue_turn abriria conn nova
@@ -8203,7 +8308,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             async with pool.acquire(r0["key"],
                                     drop_on_session_error=True) as entry:
                 for r in known:
-                    entry.pending_invoke_ids.discard(r["invoke_id"])
+                    _release_invoke(entry, r["invoke_id"])
                 # A04: evidencia local so e associada a instancia resolvida
                 # DESTA perna, revalidada depois do await do pool. Nao
                 # basta sid igual: mesmo sid pode ser reintroduzido em
@@ -11170,7 +11275,7 @@ async def _discard_responses_invokes(calls, reason: str) -> None:
         entry = record.get("entry") if isinstance(record, dict) else None
         if entry is None:
             continue
-        entry.pending_invoke_ids.discard(invoke_id)
+        _release_invoke(entry, invoke_id)
         client = entry.client
         if client.ws is not None and not client._closed:
             await _send_expired_error(client, invoke_id, reason)
@@ -11352,9 +11457,11 @@ async def responses_api(request: Request):
             _remember_sent_summary, request.scope, meta["response_id"], chat["messages"], text, calls))
     if _web_mode(chat):
         return _after_summary_send(request, response)
-    responses_bridge.remember_response(
+    stored = responses_bridge.remember_response(
         meta["response_id"],
         responses_bridge.messages_for_store(chat["messages"], text, calls))
+    if stored is False:
+        response["gateway_history_available"] = False
     return _after_summary_send(request, response)
 
 
@@ -11382,7 +11489,7 @@ async def _resp_stream(request: Request, chat: dict, meta: dict, prepared=None):
         # continuavel com calls que ele nao viu.
         if _responses_tool_call_violation(meta, calls, result.get("rejected_tool")):
             return
-        responses_bridge.remember_response(
+        return responses_bridge.remember_response(
             meta["response_id"],
             responses_bridge.messages_for_store(
                 chat["messages"], text, calls))
@@ -11991,7 +12098,7 @@ async def debug_tasks():
     S10 do review seguranca: expoe caminhos absolutos (co_filename) —
     desligado por padrao; ligar com MUSE_DEBUG_ROUTES=1 quando diagnosticar.
     """
-    if not os.environ.get("MUSE_DEBUG_ROUTES"):
+    if os.environ.get("MUSE_DEBUG_ROUTES") != "1":
         return {"error": "rota desativada; ligue com MUSE_DEBUG_ROUTES=1",
                 "enabled": False}
     import asyncio

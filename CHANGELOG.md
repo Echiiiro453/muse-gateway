@@ -5,6 +5,17 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.4] - 2027-01-01
+
+- Transporte: encerra a conexão após falha de decodificação, limita buffers de eventos, preserva deltas idênticos em frames distintos e tolera reenvio de fragmento idêntico durante montagem. O cancelamento de uma leitura de presença mantém a vaga ocupada até o fim da leitura.
+- Responses: quando o armazenamento de uma resposta normal falha, o terminal informa `gateway_history_available: false`. Nesse caso, envie o histórico no próximo pedido.
+- Pool: libera a vaga mesmo com cancelamento duplo, avisa quem espera quando sai a última pendência e trata registros inválidos na adoção de uma sessão.
+- Permissões: separa checkpoints e notificações do pedido, preserva restrições em confirmações genéricas e retoma anúncios de gravação de relatório ou pedidos repetidos de autorização após ordem explícita.
+- Contexto: histórico de Responses guarda marcadores de mídia em vez de dados inline; anexos antigos e resumos evitam resolução de mídia. A chave de conversa distingue mensagens developer e anexos, o que pode iniciar uma nova sessão para essas entradas na atualização.
+- Entrega: recusa corpos de sucesso incompletos, evita encaminhar chamadas de outra sessão ou repetir IDs no roteamento estrito, reconhece mais recibos de timeout e separadores de milhar. Ajustes de validação de tarefas e vereditos citados.
+- Voz e web: descarta áudio pré-admissão sem repetir a leitura, valida CRC das páginas Ogg, limita o tempo de upload e mantém citações intercaladas separadas por mensagem.
+- Operação: scripts locais exigem loopback e bloqueiam redirects, o menu Windows evita encerrar processos por porta, a regeneração usa aleatoriedade do sistema e a rota de depuração exige `MUSE_DEBUG_ROUTES=1`.
+
 ## [0.11.3] - 2027-01-01
 
 - Compactação: separa até duas conexões de resumo das vagas de conversa, inclusive quando o resumo começa antes do último agente. A espera por resumo tem aviso próprio.

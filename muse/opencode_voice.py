@@ -191,6 +191,8 @@ async def relay(ws, stream, incoming, outgoing, authorized):
                     pending_update = True
             elif kind == "input_audio_buffer.append":
                 if not ready:
+                    # Drop pre-admission audio once; do not spin on a completed task.
+                    reader = asyncio.create_task(ws.receive())
                     continue
                 pcm = base64.b64decode(data["audio"], validate=True)
                 if not pcm or len(pcm) % 2 or len(pcm) > 19200:

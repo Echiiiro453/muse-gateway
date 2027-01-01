@@ -536,6 +536,9 @@ _DEFERRED = re.compile(
     r"mas não (?:agora|tenho permissão)|só (?:se|quando) você (?:aprovar|autorizar))\b", re.I)
 _SHORT_PROGRESS = re.compile(
     r"(?:um instante,? estou pesquisando|só um segundo,? já te respondo|"
+    r"(?:gravando|salvando|escrevendo|finalizando) (?:o |um )?"
+    r"(?:relat[oó]rio|arquivo|documento)(?: completo| final)?(?: da parte \d+)?"
+    r"(?: agora| no disco| com (?:achados|resultados)(?:, severidade)?(?: e reproduções)?)?|"
     r"(?:estou )?(?:verificando|analisando|analisarei) (?:o |os )?(?:arquivos?|logs?|testes?)"
     r"(?: agora)?|executarei (?:os )?testes(?: agora)?|"
     r"(?:(?:i am|i['’]m) )?checking (?:the )?(?:file|log|tests?) now|"
@@ -673,7 +676,7 @@ def is_explicit_echo(response_text: str, user_text: str) -> bool:
 
 _NO_ACTION = re.compile(
     r"\b(?:sem executar|(?:s[oó]|apenas) planej(?:e|ar)|n[aã]o (?:execute|rode|"
-    r"aja|use ferramentas|fa[çc]a nada)|aguarde (?:minha )?(?:aprovação|autorização)|"
+    r"aja|use ferramentas|fa[çc]a nada)|aguarde (?:minha )?(?:aprova|autoriza)[çc][ãa]o|"
     r"do not (?:execute|run|use tools|act)|don['’]t (?:execute|run|use tools)|plan only)\b", re.I)
 _AWAIT_APPROVAL = re.compile(
     r"\b(?:(?:ap[oó]s|com|mediante|aguardando|preciso d[ae]) (?:a )?(?:sua )?"
@@ -718,6 +721,16 @@ def requires_permission(user: str, answer: str) -> bool:
                 file_locale.READ_ONLY.search(prompt) or file_locale.NO_EXEC.search(prompt) or
                 file_locale.APPROVAL.search(prompt) or file_locale.APPROVAL.search(reply) or
                 _AWAIT_APPROVAL.search(reply))
+
+
+def redundant_confirmation(user: str, answer: str) -> bool:
+    """Only an unconditional go-ahead and a bare repeat of the same question."""
+    return bool(re.fullmatch(
+        r"(?:autorizo (?:explicitamente )?(?:executar|a execução)|pode executar|"
+        r"i authorize execution)(?: agora| now)?[.!]*", user.strip(), re.I)
+        and re.fullmatch(r"(?:posso executar\s*\?|aguardando sua autorização[.…]*|"
+                         r"may i execute\s*\?|waiting for your authorization[.…]*)",
+                         answer.strip(), re.I))
 
 
 def _is_pending_promise(a: Attempt) -> bool:
@@ -766,6 +779,10 @@ def decide(a: Attempt, attempts_used: int) -> tuple[str, str]:
         return ("blocked", "blocked")
     if a.truncated or a.status not in _VALID_RUN_STATUSES:
         return ("incomplete", "truncated_or_failed")
+    if (a.tools_available and not a.saw_media and not a.saw_tool_result
+            and redundant_confirmation(a.user_text, a.text)):
+        return (("recover", "pending_promise") if attempts_used == 0
+                else ("incomplete", "orcamento esgotado"))
     if (a.tools_available and requires_permission(a.user_text, a.text)
             and (not a.text.strip() or detect_promise(a.text) or a.status == "interrupted"
                  or _is_missing_proof(a))):

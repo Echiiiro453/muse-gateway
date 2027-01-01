@@ -13,6 +13,7 @@ invoke nativo, schema aninhado achatado, etc.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -64,9 +65,7 @@ def estimate_tokens(text: str) -> int:
     """
     if not text:
         return 0
-    ws = (text.count(" ") + text.count("\n")
-          + text.count("\t") + text.count("\r"))
-    return max(1, (len(text) - ws + 3) // 4)
+    return (len(text) + 3) // 4
 
 
 # ---------- store de previous_response_id ----------
@@ -105,9 +104,9 @@ def _set_store(store: ResponseStore | None) -> ResponseStore | None:
         return old
 
 
-def remember_response(response_id: str, messages: list) -> None:
+def remember_response(response_id: str, messages: list) -> bool:
     """Guarda o history convertido pra um previous_response_id futuro."""
-    _get_store().put(response_id, messages)
+    return _get_store().put(response_id, messages)
 
 
 def _lookup_response(response_id: str):
@@ -141,6 +140,12 @@ def _is_audio_part(part: dict) -> bool:
             .endswith(_AUDIO_FILE_EXTS))
 
 
+def media_seed(parts):
+    """Stable conversation identity without retaining binary data or URLs."""
+    encoded = json.dumps(parts, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def messages_for_store(messages: list, text: str, calls) -> list:
     """History convertido + turno do assistant, pra guardar no store."""
     out = []
@@ -160,7 +165,13 @@ def messages_for_store(messages: list, text: str, calls) -> list:
                             str(part.get("file_data", ""))[:16].lower().startswith("data:video/")
                             or str(part.get("filename", "")).lower().endswith(".mp4")))):
                     part = {"type": "text", "text": "[previous video]"}
+                elif isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                    part = {"type": "text", "text": "[previous image]"}
+                elif isinstance(part, dict) and part.get("type") in ("file", "input_file"):
+                    part = {"type": "text", "text": "[previous file]"}
                 content.append(part)
+            if content != message["content"]:
+                message = {**message, "_media_seed": media_seed(message["content"])}
             message = {**message, "content": content}
         out.append(message)
     if calls:
@@ -1020,12 +1031,15 @@ async def response_stream_events(agen, result: dict, meta: dict,
     meta["final_text"] = emitted
     meta["calls"] = calls
     on_complete = meta.get("on_complete")
+    stored = None
     if on_complete is not None:
         try:
-            on_complete(emitted, calls)
+            stored = on_complete(emitted, calls)
         except Exception as e:
+            stored = False
             _log(f"on_complete falhou: {e!r}")
-    yield emit("response.completed",
-               response=build_response(
-                   meta, output, "completed",
-                   usage=_usage(meta, emitted, calls, estimator)))
+    response = build_response(meta, output, "completed",
+                              usage=_usage(meta, emitted, calls, estimator))
+    if stored is False:
+        response["gateway_history_available"] = False
+    yield emit("response.completed", response=response)

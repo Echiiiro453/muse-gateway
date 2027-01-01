@@ -99,8 +99,8 @@ goto PAUSE_MENU
 
 :STOP
 echo.
-echo [parar] parando tarefa agendada e matando processo na porta %GWPORT%...
-powershell -NoProfile -Command "Stop-ScheduledTask -TaskName '%GWTASK%' -ErrorAction SilentlyContinue; $c = Get-NetTCPConnection -LocalPort %GWPORT% -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { Stop-Process -Id $c.OwningProcess -Force; Write-Host 'processo morto (PID' $c.OwningProcess ')' } else { Write-Host 'nada escutando na porta' }"
+echo [parar] parando tarefa agendada do gateway...
+powershell -NoProfile -Command "Stop-ScheduledTask -TaskName $env:GWTASK -ErrorAction SilentlyContinue; if (Get-NetTCPConnection -LocalPort ([int]$env:GWPORT) -State Listen -ErrorAction SilentlyContinue) { Write-Host 'Ainda ha um processo na porta. Se iniciou manualmente, feche a janela do gateway.' }"
 goto PAUSE_MENU
 
 :STATUS
@@ -129,7 +129,8 @@ echo ATENCAO: regenerar a chave quebra TODOS os clientes configurados
 echo (OpenCode, Codex, scripts) ate voce atualizar a chave neles.
 choice /m "Regenerar mesmo assim"
 if errorlevel 2 goto PAUSE_MENU
-powershell -NoProfile -Command "$k = 'o_' + (-join ((48..57)+(97..122) | Get-Random -Count 43 | ForEach-Object {[char]$_})); Set-Content -LiteralPath '%KEYFILE%' -Value $k -NoNewline -Encoding ascii; setx MUSE_GATEWAY_API_KEY $k | Out-Null; Write-Host 'nova chave:' $k"
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $bytes=New-Object byte[] 32; $rng=[Security.Cryptography.RandomNumberGenerator]::Create(); try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }; $k='o_'+[Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+','-').Replace('/','_'); Set-Content -LiteralPath $env:KEYFILE -Value $k -NoNewline -Encoding ascii; [Environment]::SetEnvironmentVariable('MUSE_GATEWAY_API_KEY',$k,'User')"
+if errorlevel 1 goto PAUSE_MENU
 echo [ok] gateway-api-key.txt e MUSE_GATEWAY_API_KEY (usuario) atualizados.
 echo      Agora: reinicie o gateway (opcao 3 depois 1) e atualize os clientes.
 goto PAUSE_MENU

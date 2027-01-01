@@ -815,6 +815,54 @@ def test_openai_new_attachment_after_tool_result_opens_new_round(
     assert "compare com a v2" in chat2["prompt"]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_large_response_image_keeps_previous_id(gateway_env, stream):
+    import base64
+    import struct
+    import zlib
+    from muse import responses_bridge
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind+data))
+
+    size = 900
+    image = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+             + chunk(b"IDAT", zlib.compress(b"\0" * (size * (1 + 3*size)), 0)) + chunk(b"IEND", b""))
+    assert len(image) > 2 * 1024 * 1024
+    data = base64.b64encode(image).decode()
+    gateway_env.chat_script.extend([_text_events("ok"), _text_events("continued")])
+
+    async def scenario():
+        async with _make_openai()[1] as client:
+            response = await client.responses.create(model="muse", stream=stream, input=[
+                {"role": "user", "content": [{"type": "input_text", "text": "inspect"},
+                 {"type": "input_image", "image_url": "data:image/png;base64," + data}]}])
+            if stream:
+                response, = [e.response async for e in response if e.type == "response.completed"]
+            stored = responses_bridge._lookup_response(response.id)
+            assert stored and "previous image" in str(stored) and data[:128] not in str(stored)
+            after = await client.responses.create(model="muse", previous_response_id=response.id,
+                                                  input="continue")
+            assert after.output_text == "continued"
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_refused_store_marks_history_unavailable(gateway_env, stream, monkeypatch):
+    from muse import responses_bridge
+    monkeypatch.setattr(responses_bridge._get_store(), "put", lambda *args: False)
+    gateway_env.chat_script.append(_text_events("ok"))
+
+    async def scenario():
+        async with _make_openai()[1] as client:
+            response = await client.responses.create(model="muse", stream=stream, input="hello")
+            if stream:
+                response, = [e.response async for e in response if e.type == "response.completed"]
+            assert response.output_text == "ok"
+            assert response.gateway_history_available is False
+    asyncio.run(scenario())
+
+
 def test_openai_responses_tool_call_round_trip(gateway_env):
     gateway_env.chat_script.append(_invoke_events(
         invoke_id="inv-resp-1",

@@ -11,6 +11,7 @@ from fastapi import WebSocketDisconnect
 from websockets.asyncio.client import connect
 
 from .client import MuseClient
+from .audio_input import _ogg_page_crc_ok
 
 
 MAX_SECONDS = 180
@@ -76,7 +77,7 @@ class Audio:
             raise ValueError
         offset = 27 + data[26]
         if (offset >= len(data) or offset + sum(data[27:offset]) != len(data)
-                or data[offset - 1] == 255):
+                or data[offset - 1] == 255 or not _ogg_page_crc_ok(data, 0, len(data))):
             raise ValueError
         payload = data[offset:]
         granule = int.from_bytes(data[6:14], "little")

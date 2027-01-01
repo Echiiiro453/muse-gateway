@@ -34,6 +34,7 @@ _HOST_RE = re.compile(r"(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}")
 _HIDDEN_STYLE_RE = re.compile(
     r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)"
     r"|content-visibility\s*:\s*hidden"
+    r"|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?=\s*(?:!important)?\s*(?:;|$))"
     r"|opacity\s*:\s*0(?:\.0+)?(?=\s*(?:!important)?\s*(?:;|$)))\b", re.I)
 _INVISIBLE_CHARS_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 
@@ -147,6 +148,7 @@ class _LinkParser(HTMLParser):
         self.links = []
         self._by_url = {}
         self._stack = []  # (tag, hidden) for open non-void elements
+        self._open_counts = {}
         self._hidden_depth = 0
         self._anchor = None  # {href, fallback, parts, raw_len}
         self._tags = self._anchors = 0
@@ -211,17 +213,19 @@ class _LinkParser(HTMLParser):
             self._append_text(" ")
         if tag not in _VOID_TAGS:
             self._stack.append((tag, hidden))
+            self._open_counts[tag] = self._open_counts.get(tag, 0) + 1
             if hidden:
                 self._hidden_depth += 1
 
     def handle_endtag(self, tag):
         self._count_tag()
-        for index in range(len(self._stack) - 1, -1, -1):
-            if self._stack[index][0] == tag:
-                popped = self._stack[index:]
-                del self._stack[index:]
-                self._hidden_depth -= sum(1 for _, hidden in popped if hidden)
-                break
+        if self._open_counts.get(tag):
+            while self._stack:
+                name, hidden = self._stack.pop()
+                self._open_counts[name] -= 1
+                self._hidden_depth -= int(hidden)
+                if name == tag:
+                    break
         if tag == "a":
             self._finish_anchor()
 

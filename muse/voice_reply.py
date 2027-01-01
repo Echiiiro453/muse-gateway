@@ -46,7 +46,7 @@ async def _speak(client, text, send):
 
 
 async def _answer(ws, client, session, transcript, spoken):
-    if not transcript.strip() or len(transcript) > 4000:
+    if not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 4000:
         raise ValueError
     sid = await session
     prompt = ("Voz: responda direto no idioma da pessoa, de preferência em até oito "
@@ -62,7 +62,7 @@ async def _answer(ws, client, session, transcript, spoken):
             if kind in ("client.invoke", "delta.stream_truncated", "error", "delta.error"):
                 raise ValueError
             if kind == "delta.text_append":
-                if completed:
+                if completed or not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
                     raise ValueError
                 text += payload.get("text", "")
                 if len(text) > 1200:

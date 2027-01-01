@@ -110,13 +110,15 @@ class NativeSources:
                 self._add(data, "presentation")
         elif event == "delta.message_done":
             mid = payload.get("message_id")
+            retained = []
             for prior, link, explicit in self.pending:
                 if prior and mid and prior != mid:
+                    retained.append((prior, link, explicit))
                     continue
                 self.presented[link] = None
                 if explicit:
                     self._add({"url": link}, "presentation")
-            self.pending.clear()
+            self.pending = retained
             resources = payload.get("resources")
             if isinstance(resources, list):
                 valid = [item for item in resources[:64] if isinstance(item, dict)
@@ -149,14 +151,15 @@ class _Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        style = (attrs.get("style") or "").lower()
+        from .web_extract import _HIDDEN_CLASSES, _HIDDEN_STYLE_RE
         if self.hidden:
             if tag == self.hidden["tag"]:
                 self.hidden["depth"] += 1
             return
         if (tag in ("script", "style", "template", "noscript", "iframe", "svg", "nav")
                 or "hidden" in attrs or (attrs.get("aria-hidden") or "").strip().lower() == "true"
-                or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", style)):
+                or _HIDDEN_CLASSES.intersection((attrs.get("class") or "").lower().split())
+                or _HIDDEN_STYLE_RE.search(attrs.get("style") or "")):
             if tag not in self.VOID:
                 self.hidden = {"tag": tag, "depth": 1}
             return

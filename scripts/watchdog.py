@@ -28,6 +28,10 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+if __package__:
+    from .local_http import local_opener, require_local
+else:
+    from local_http import local_opener, require_local
 
 ROOT = Path(__file__).resolve().parent.parent
 _LOGDIR_ENV = os.environ.get("MUSE_STATE_DIR")
@@ -42,7 +46,7 @@ CHAT_TIMEOUT_S = 90.0
 # muse M5 (r-obs): sem proxy do ambiente — o Bearer de loopback nunca
 # deve sair da maquina (se um no_proxy faltar, o urlopen mandaria pro
 # proxy HTTP do registro)
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_OPENER = local_opener()
 
 
 def _ler_key() -> str:
@@ -56,14 +60,14 @@ def _ler_key() -> str:
 
 def _get(path: str, key: str, timeout: float) -> tuple[int, bytes]:
     req = urllib.request.Request(
-        BASE + path, headers={"Authorization": f"Bearer {key}"})
+        require_local(BASE + path), headers={"Authorization": f"Bearer {key}"})
     with _OPENER.open(req, timeout=timeout) as r:
         return r.status, r.read()
 
 
 def _post(path: str, key: str, body: dict, timeout: float) -> tuple[int, bytes]:
     req = urllib.request.Request(
-        BASE + path, method="POST",
+        require_local(BASE + path), method="POST",
         headers={"Authorization": f"Bearer {key}",
                  "Content-Type": "application/json"},
         data=json.dumps(body).encode("utf-8"))

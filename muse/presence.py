@@ -694,8 +694,21 @@ async def _run_invoke(client, executor: PresenceExecutor, payload: dict,
     # rate-limit continua dentro de executor.execute: mover mudaria
     # a semantica dos contadores; o semaforo sozinho ja impede a
     # rajada de memoria.
-    async with _get_invoke_semaphore():
-        result = await asyncio.to_thread(executor.execute, command, params)
+    gate = _get_invoke_semaphore()
+    await gate.acquire()
+    try:
+        worker = asyncio.create_task(asyncio.to_thread(executor.execute, command, params))
+    except BaseException:
+        gate.release()
+        raise
+
+    def finished(task):
+        gate.release()
+        if not task.cancelled():
+            task.exception()
+
+    worker.add_done_callback(finished)
+    result = await asyncio.shield(worker)
     if invoke_id:
         _cache_store(cache, _dedup_key(payload), result)
         try:

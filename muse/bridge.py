@@ -1027,9 +1027,29 @@ def _anthropic_inner_to_text(inner) -> str:
 
 # ---------- normalizacao do historico ----------
 
-def openai_messages_to_norm(messages: list) -> list[dict]:
+def _active_attachment_message(messages):
+    """Only the latest real user turn may materialize media."""
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") in ("assistant", "tool"):
+            break
+        if msg.get("role", "user") != "user":
+            continue
+        if _synthetic_message(msg):
+            continue
+        blocks = msg.get("content")
+        if isinstance(blocks, list) and all(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+            continue
+        return msg
+    return None
+
+
+def openai_messages_to_norm(messages: list, *, media=True) -> list[dict]:
     """[{role, content, tool_calls?, tool_call_id?}] -> norm."""
     norm = []
+    active = _active_attachment_message(messages) if media else None
     for m in messages or []:
         if not isinstance(m, dict):
             continue
@@ -1038,14 +1058,16 @@ def openai_messages_to_norm(messages: list) -> list[dict]:
         attachments: list[dict] = []
         if isinstance(content, list):  # conteudo multimodal
             content, attachments = _content_parts_to_text(
-                content, native=(role == "user"))
+                content, native=(role == "user" and m is active))
         entry = {"role": role, "text": content if isinstance(content, str) else ""}
         if role == "user" and attachments:
             entry["attachments"] = attachments
             entry["images"] = [a for a in attachments if a.get("type") == "image"]
-        if role == "assistant" and m.get("tool_calls"):
+        if role == "assistant" and isinstance(m.get("tool_calls"), list) and m["tool_calls"]:
             calls = []
             for tc in m["tool_calls"]:
+                if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+                    continue
                 fn = tc.get("function", {})
                 args = fn.get("arguments", "{}")
                 if isinstance(args, str):
@@ -1062,14 +1084,16 @@ def openai_messages_to_norm(messages: list) -> list[dict]:
     return norm
 
 
-def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
+def anthropic_messages_to_norm(system, messages: list, *, media=True) -> list[dict]:
     """system + [{role, content: str | blocks}] -> norm."""
     norm = []
     if system:
         if isinstance(system, list):
-            system = "\n".join(b.get("text", "") for b in system
-                               if isinstance(b, dict))
+            system = "\n".join(b if isinstance(b, str) else b["text"] for b in system
+                               if isinstance(b, str) or (isinstance(b, dict)
+                                                        and isinstance(b.get("text"), str)))
         norm.append({"role": "system", "text": str(system)})
+    active = _active_attachment_message(messages) if media else None
     for m in messages or []:
         if not isinstance(m, dict):
             continue
@@ -1093,7 +1117,7 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
                     if isinstance(b.get("text"), str):
                         text_parts.append(b["text"])
                 elif btype in ("image", "document", "audio") \
-                        and role != "user":
+                        and (role != "user" or m is not active):
                     text_parts.append(f"[{btype} unavailable]")
                 elif btype in ("image", "document", "audio"):
                     if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
@@ -1345,6 +1369,11 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
                     elif kept:
                         gap = "[Earlier conversation omitted in part.]"
                         spare = real_budget - used - len(gap) - 2
+                        while spare < 0 and len(kept) > 1:
+                            spare += len(kept.pop()) + 2
+                        if spare < 0 and real_budget > len(gap) + 32:
+                            kept[0] = _keep_edges(kept[0], real_budget - len(gap) - 2)
+                            spare = 0
                         if spare >= 0:
                             kept.append(gap)
                             opening = real_parts[0]

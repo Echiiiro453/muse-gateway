@@ -14,6 +14,12 @@ import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 from urllib.parse import urlparse
+if __package__:
+    from .local_http import local_opener, require_local
+else:
+    from local_http import local_opener, require_local
+
+_OPENER = local_opener()
 
 # P13: overrides de teste (defaults identicos ao contrato de producao —
 # a automacao nao define estas variaveis e segue usando 18081/key real).
@@ -39,9 +45,9 @@ except Exception as e:
 
 
 def get(path):
-    req = urllib.request.Request(BASE + path,
+    req = urllib.request.Request(require_local(BASE + path),
                                  headers={"Authorization": "Bearer " + KEY})
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with _OPENER.open(req, timeout=15) as r:
         return json.loads(r.read().decode())
 
 
@@ -117,11 +123,11 @@ try:
         "stream": False,
     }).encode()
     req = urllib.request.Request(
-        BASE + "/v1/chat/completions", data=body,
+        require_local(BASE + "/v1/chat/completions"), data=body,
         headers={"Authorization": "Bearer " + KEY,
                  "Content-Type": "application/json"}, method="POST")
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with _OPENER.open(req, timeout=120) as r:
         resp = json.loads(r.read().decode())
     dt = round(time.time() - t0, 2)
     parsed = json.loads(resp["choices"][0]["message"]["content"])

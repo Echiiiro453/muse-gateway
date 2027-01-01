@@ -182,6 +182,12 @@ def parse_details(text: str) -> tuple[bool, bool, int | None,
             exit_codes.add(fields["exit_code"])
 
     normalized = _normalize(remainder)
+    # Grouping is locale-specific. Only normalize a whole grouped count
+    # immediately followed by an unambiguous result label.
+    normalized = re.sub(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?=\s+(?:passed|failed|skipped|errors?)\b)",
+                        lambda m: m[0].replace(",", ""), normalized)
+    normalized = re.sub(r"(?<![\d.,])\d{1,3}(?:\.\d{3})+(?=\s+(?:testes?\s+)?(?:passaram|aprovados|falharam|ignorados)\b)",
+                        lambda m: m[0].replace(".", ""), normalized)
     # NFKD pode criar digitos que a guarda do texto original nao viu
     # (ex.: sobrescrito repetido vira sequencia longa de digitos).
     if len(normalized) > _MAX_TEXT or re.search(r"\d{10}", normalized):
