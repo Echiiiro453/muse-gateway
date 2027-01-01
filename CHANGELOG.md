@@ -11,6 +11,8 @@ versionamento SemVer.
 - Autorizações: notificações de tarefas não substituem o pedido do usuário. A política distingue restrições revogadas explicitamente de restrições ainda ativas, recusas e condições.
 - Retomada: novos casos de anúncios informais após ferramentas, preservação de diagnósticos, filtros de voz e web, JSON estrito e proteção contra vereditos citados.
 - Contexto: pedidos repetidos e fragmentos iniciais de assistente em Responses, erros de ferramenta Anthropic e estimativa de tokens antes do corte incluindo ferramentas.
+- Histórico: preserva a ordem dos blocos de texto e ferramentas, sinaliza cortes após 200 partes, mantém a abertura diante de um bloco intermediário excessivo e remove apenas a sobreposição entre o fim do histórico e o início do novo turno em Responses.
+- Retomada em oito idiomas com testes de negações e resultados concluídos. A revisão diferencia um conflito real de um `next_step` vazio ou ausente.
 
 ## [0.10.4] - 2027-01-01
 

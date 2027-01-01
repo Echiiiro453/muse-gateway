@@ -2288,7 +2288,7 @@ from muse.turn_evidence import (Evidence, action_key, batch_evidence, failure_ke
 from muse.turn_policy import (Attempt, compound_intent_pt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
                               decide as _tp_decide,
                               detect_promise, is_explicit_echo, requires_permission, only_wait_notices,
-                              pending_file_work, progress_notice,
+                              pending_file_work, progress_notice, COURTESY_OPENERS,
                               changes_forbidden, gerund_clause_pt, diagnosis_prefix,
                               file_announcement_pt,
                               pick_best as _tp_pick_best)
@@ -2397,7 +2397,10 @@ TURN_READ_ONLY_NOTE = ("[gateway] Alterações proibidas. Não foi possível gar
 # Only plain work announcements are disposable. The policy can request
 # recovery for a broader set of texts than we can safely remove.
 _ACTION_OPENERS = (
-    "claro,", "entendido,", "sure,", "of course,", "um instante", "só um segundo",
+    *COURTESY_OPENERS, "um instante", "só um segundo",
+    "i am checking", "i'm checking", "i’m checking", "executarei", "estoy",
+    "je vais", "je vérifie", "ich werde", "ich prüfe", "verificherò",
+    "sto verificando", "我来检查", "ファイルを確認",
     "já já", "partindo", "checking", "voy a", "analisarei",
     *file_locale.OPENERS,
     "copiando", "organizando", "retomando", "extraindo", "transferindo",
@@ -3274,8 +3277,10 @@ def _scan_vereditos_top_level(texto: str):
                 elif isinstance(obj, dict):
                     cat = _review_valida_objeto(obj)
                     if cat is None:
+                        # Missing and empty both mean no next action. Preserve
+                        # the actual chosen object's fields on the wire.
                         sem = (obj.get("verdict"), obj.get("reason"),
-                               obj.get("next_step"))
+                               obj.get("next_step", ""))
                         if sem in semanticas:
                             semanticas[sem] = (start, i + 1, sub, obj)
                         elif len(semanticas) >= _REVIEW_MAX_SEMANTICAS:

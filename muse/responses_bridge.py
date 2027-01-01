@@ -201,9 +201,13 @@ def _parts_to_text_and_images(parts: list, *, for_tool: bool = False):
     aceita): placeholder unavailable honesto, sem base64 no texto.
     """
     texts, images, order = [], [], []
+    opaque = 0
     for p in parts[:200]:
         if not isinstance(p, dict):
-            _log(f"part nao-dict ignorada: {type(p).__name__}")
+            if for_tool:
+                t = _strip_sensitive(p) if isinstance(p, str) else "[unsupported tool output part]"
+                texts.append(t)
+                order.append(("text", t))
             continue
         ptype = p.get("type")
         if ptype in ("input_text", "text", "output_text"):
@@ -225,6 +229,7 @@ def _parts_to_text_and_images(parts: list, *, for_tool: bool = False):
             url = _image_url_of(p)
             if url:
                 images.append(url)
+                texts.append("[image unavailable]")
                 order.append(("image", url))
             else:
                 t = "[image unavailable]"
@@ -299,9 +304,23 @@ def _parts_to_text_and_images(parts: list, *, for_tool: bool = False):
             t = f"[{ptype.split('_')[-1]} unavailable]"
             texts.append(t)
             order.append(("text", t))
+        elif for_tool:
+            # Opaque parts cannot safely be echoed alongside ordinary text.
+            texts.append("[unsupported tool output part redacted]")
+            opaque += 1
         else:
-            _log(f"part desconhecida ignorada: {ptype!r}")
-    return "".join(texts), images, order
+            _log("unknown response content part")
+    if opaque and opaque == len(texts):
+        # Retain the existing sanitized JSON fallback for structured results
+        # that are not a sequence of text/media parts at all.
+        texts = [json.dumps(_strip_sensitive(parts), ensure_ascii=False, default=str)]
+    if len(parts) > 200:
+        marker = "[content truncated: too many parts]"
+        texts.append(marker)
+        order.append(("text", marker))
+    # Tool output fragments can be slices of a single wire value (JSON,
+    # path, etc.). Keep their existing byte-for-byte concatenation.
+    return ("" if for_tool else "\n").join(texts), images, order
 
 
 def _message_content(role: str, content):
@@ -325,11 +344,6 @@ def _message_content(role: str, content):
                 else:
                     out.append(v)
             return out
-        if images:
-            # system/assistant com imagem: placeholder sem ecoar a URL
-            # (userinfo/query assinada nao vazam pro prompt)
-            ph = "\n".join("[image unavailable]" for _ in images)
-            return f"{text}\n{ph}" if text else ph
         return text
     _log(f"content de tipo inesperado ignorado: {type(content).__name__}")
     return ""
@@ -589,6 +603,36 @@ def _normalize_tool_choice(raw):
 
 # ---------- request ----------
 
+def _merge_history(stored, messages, has_history):
+    """Remove only a contiguous replay at the boundary, never global matches."""
+    prefix = []
+    pos = 0
+    while pos < len(messages) and messages[pos].get("role") in ("system", "developer"):
+        if pos >= len(stored) or stored[pos] != messages[pos]:
+            prefix.append(messages[pos])
+        pos += 1
+    incoming = messages[pos:]
+    # Even a literal repeat of the last user input is a legitimate new turn.
+    count = len(incoming) - int(bool(incoming) and incoming[-1].get("role") == "user")
+    if not count:
+        return [*stored, *prefix, *incoming]
+    history = [m for m in stored if m.get("role") not in ("system", "developer")
+               and (has_history or m.get("role") != "assistant")]
+    # Prefix function: longest prefix of the replay matching the saved tail.
+    # Linear even for thousands of identical "continue" messages.
+    sequence = incoming[:count] + [None] + history[-count:]
+    lengths = [0] * len(sequence)
+    for i in range(1, len(sequence)):
+        n = lengths[i - 1]
+        while n and sequence[n] != sequence[i]:
+            n = lengths[n - 1]
+        lengths[i] = n + int(sequence[n] == sequence[i])
+    overlap = lengths[-1]
+    if overlap == 1 and incoming[0].get("role") == "user":
+        overlap = 0
+    return [*stored, *prefix, *incoming[overlap:]]
+
+
 def responses_request_to_openai(body) -> dict:
     """Body Responses -> body Chat Completions + _responses_meta.
 
@@ -668,44 +712,13 @@ def responses_request_to_openai(body) -> dict:
         # not a complete replay. Keep the originating user request.
         first_role = next((m.get("role") for m in messages
                            if m.get("role") not in ("system", "developer")), None)
-        if has_history and first_role == "user":
-            _log("previous_response_id ignorado: input ja traz history")
-        else:
-            stored = _lookup_response(prev_id)
-            if stored is None:
-                raise ValueError(
-                    "previous_response_id desconhecido ou expirado; "
-                    "reenvie o history completo")
-            # Merge ANTES de conv_key e da extracao de tool results.
-            # History so-user/tool reenviado junto do prev_id nao pode
-            # duplicar turno: mensagem convertida identica a uma ja
-            # guardada (role+content+ids) e descartada do merge, com
-            # contagem (repeticao legitima alem da guardada fica).
-            # The final user request is a new turn even if its text repeats
-            # ("continue"). Deduplicate only the replayed history before it.
-            # Mensagem nova de verdade nao casa com o guardado e entra
-            # normalmente: o incremental puro segue funcionando.
-            def _sig(m):
-                return (m.get("role"),
-                        json.dumps(m.get("content"), sort_keys=True,
-                                   ensure_ascii=False, default=str),
-                        m.get("tool_call_id") or "",
-                        json.dumps(m.get("tool_calls"), sort_keys=True,
-                                   ensure_ascii=False, default=str))
-            remaining: dict = {}
-            for m in stored:
-                remaining[_sig(m)] = remaining.get(_sig(m), 0) + 1
-            converted = []
-            for index, m in enumerate(messages):
-                if index == len(messages) - 1 and m.get("role") == "user":
-                    converted.append(m)
-                    continue
-                sig = _sig(m)
-                if remaining.get(sig, 0) > 0:
-                    remaining[sig] -= 1
-                    continue
-                converted.append(m)
-            messages = list(stored) + converted
+        stored = _lookup_response(prev_id)
+        if stored is not None:
+            messages = _merge_history(stored, messages, has_history)
+        elif not (has_history and first_role == "user"):
+            raise ValueError(
+                "previous_response_id desconhecido ou expirado; "
+                "reenvie o history completo")
 
     if not any(m.get("role") != "system" for m in messages):
         # turno so-system: vazio e conv_key de seed vazio colide geral

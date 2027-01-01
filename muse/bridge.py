@@ -1019,6 +1019,10 @@ def _anthropic_inner_to_text(inner) -> str:
             elif t in ("image", "document", "file", "audio",
                        "input_audio"):
                 parts.append(f"[{t} unavailable: tool output]")
+            else:
+                parts.append("[unsupported tool output part]")
+    if len(inner) > 200:
+        parts.append("[content truncated: too many parts]")
     return "\n".join(parts)
 
 # ---------- normalizacao do historico ----------
@@ -1078,6 +1082,9 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
             entry["text"] = content
         elif isinstance(content, list):
             text_parts, tool_calls, tool_results = [], [], []
+            # Track where each tool block appeared among text and attachment
+            # placeholders. Preserve the normalized fields for the policy.
+            positions = []
             for b in content[:200]:
                 if not isinstance(b, dict):
                     continue
@@ -1108,14 +1115,21 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
                     else:
                         text_parts.append(ph)
                 elif btype == "tool_use":
+                    positions.append(len(text_parts))
                     tool_calls.append({"id": b.get("id", ""),
                                        "name": b.get("name", ""),
                                        "arguments": b.get("input", {})})
                 elif btype == "tool_result":
+                    positions.append(len(text_parts))
                     tool_results.append({
                         "tool_use_id": b.get("tool_use_id", ""),
                         "text": _anthropic_inner_to_text(b.get("content")),
                         "is_error": bool(b.get("is_error"))})
+            if len(content) > 200:
+                text_parts.append("[content truncated: too many parts]")
+            blocks = tool_calls if role == "assistant" else tool_results
+            if text_parts and blocks and len(positions) == len(blocks):
+                entry["block_order"] = (positions, text_parts)
             if role == "assistant":
                 if tool_calls:
                     entry["tool_calls"] = tool_calls
@@ -1168,6 +1182,24 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
     for e in norm:
         role = e.get("role", "user")
         text = e.get("text", "")
+        if "block_order" in e and role in ("assistant", "user"):
+            positions, parts = e["block_order"]
+            key = "tool_calls" if role == "assistant" else "tool_results"
+            start = 0
+            for end, block in zip(positions, e[key]):
+                if end > start:
+                    body_parts.append(f"[{role}]\n" + "\n".join(parts[start:end]))
+                if role == "assistant":
+                    ident = f" [{block['id']}]" if block.get("id") else ""
+                    body_parts.append(f"[assistant tool calls] {block['name']}"
+                                      f"({_json(block.get('arguments', {}))}){ident}")
+                else:
+                    err = " error=true" if block.get("is_error") else ""
+                    body_parts.append(f"[Tool Result name={block['tool_use_id']}{err}]\n{block['text']}")
+                start = end
+            if start < len(parts):
+                body_parts.append(f"[{role}]\n" + "\n".join(parts[start:]))
+            continue
         if role in ("system", "developer"):
             # developer (OpenAI) e instrucao de sistema, nao fala do
             # usuario: mapeia para system em vez de descartar.
@@ -1284,9 +1316,13 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
             # like a new user instruction after truncation.
             block = earlier[-1]
             label, sep, content = block.partition("\n")
-            count = room - len(label) - len("\n…") - 2
+            # An incomplete block is only an excerpt. Avoid spending the
+            # entire summary budget on a single obsolete log or padding.
+            count = min(16384, room - len(label) - len("\n…") - 2)
             if sep and count > 0:
-                recent.append(label + "\n…" + content[-count:])
+                excerpt = re.sub(r"(.)\1{255,}", "[repetition omitted]", content[-count:])
+                if excerpt.strip() != "[repetition omitted]":
+                    recent.append(label + "\n…" + excerpt)
         return "\n\n".join(filter(None, (sys_keep, opening, gap, *reversed(recent), contract)))
     kept: list[str] = []
     if body_budget > 0:
@@ -1306,6 +1342,15 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
                 else:
                     if not kept and real_budget > 0:
                         kept.append(_keep_edges(p, real_budget))
+                    elif kept:
+                        gap = "[Earlier conversation omitted in part.]"
+                        spare = real_budget - used - len(gap) - 2
+                        if spare >= 0:
+                            kept.append(gap)
+                            opening = real_parts[0]
+                            if (len(p) > real_budget and opening.startswith("[user]\n")
+                                    and len(opening) + 2 <= spare):
+                                kept.append(opening)
                     break
             kept.reverse()
             if instruction:

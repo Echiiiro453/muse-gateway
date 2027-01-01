@@ -27,6 +27,7 @@ _SINGLE_QUOTED_RE = re.compile(r"(?<!\w)'[^']+'(?!\w)|\u2018[^\u2019]+\u2019")
 # letter/digit/quote (lowercase continuations like file extensions
 # parser.py do NOT split), or a hard newline. Conservative on purpose.
 _SENT_BOUNDARY_RE = re.compile(
+    r"(?<=[.!?])\s+(?=(?:vou|vamos|estou verificando|i will|let me)\s)|"
     r'(?<=[.!?])\s+(?=["\'`\[(]|\d|[A-Z\u00c0-\u00d6\u00d8-\u00de\u3040-\u30ff\u4e00-\u9fff])'
     r"|\n+|(?<=[。！？])\s*(?=\S)"
 )
@@ -211,7 +212,7 @@ def _strip_non_prose(text: str, *, inline: str = " ") -> str:
 
 
 _WAIT_NOTICE = re.compile(
-    r"(?:obrigad[oa]|um momento,? por favor|já volto|thanks|thank you)[.!…]*|"
+    r"(?:obrigad[oa]|um momento,? por favor|já volto|thanks|thank you|one moment,? please)[.!…]*|"
     r"(?:(?:(?:isso|isto|essa operação)\s+)?(?:pode|vai)\s+(?:levar|demorar)\s+"
     r"(?:um pouco|um instante|(?:alguns|uns|\d+)\s+(?:segundos|minutos))"
     r"|(?:por favor,?\s+)?aguarde(?:\s+(?:um instante|um momento|um pouco))?"
@@ -524,7 +525,8 @@ def _implicit_file_step(text: str, user: str) -> bool:
 _COPY_COMMITMENT = re.compile(
     r"(?:^|(?<=[.!?])\s+)agora é só copiar " + _FILES_PT +
     r"(?: para a pasta nova)?\.\s+vou fazer isso já[.!…]*\s*$", re.I)
-_COURTESY = re.compile(r"^(?:claro|entendido|sure|of course)[,!:.]\s+", re.I)
+COURTESY_OPENERS = ("claro", "entendido", "perfeito", "sure", "of course", "got it")
+_COURTESY = re.compile(r"^(?:" + "|".join(COURTESY_OPENERS) + r")[,!:.]\s+", re.I)
 _DEFERRED = re.compile(
     r"^i(?: will|['’]ll)\s+(?:not|never)\b|"
     r"\b(?:if you (?:approve|authorize|allow)|when you approve|"
@@ -532,12 +534,17 @@ _DEFERRED = re.compile(
 _SHORT_PROGRESS = re.compile(
     r"(?:um instante,? estou pesquisando|só um segundo,? já te respondo|"
     r"(?:estou )?(?:verificando|analisando|analisarei) (?:o |os )?(?:arquivos?|logs?|testes?)"
-    r"(?: agora)?|checking (?:the )?(?:file|log|tests?) now|"
-    r"voy a (?:revisar|verificar) (?:el )?(?:archivo|registro)(?: ahora)?)[.!…]*", re.I)
+    r"(?: agora)?|executarei (?:os )?testes(?: agora)?|"
+    r"(?:(?:i am|i['’]m) )?checking (?:the )?(?:file|log|tests?) now|"
+    r"(?:voy a (?:revisar|verificar)|estoy (?:revisando|verificando)) (?:el )?(?:archivo|registro)(?: ahora)?|"
+    r"je (?:vais vérifier|vérifie) le fichier(?: maintenant)?|"
+    r"ich (?:werde die datei prüfen|prüfe die datei)|"
+    r"(?:verificherò|sto verificando) il file|我来检查文件|ファイルを確認します)[.!…。！]*", re.I)
 
 
 def progress_notice(text: str) -> bool:
-    return bool(_SHORT_PROGRESS.fullmatch(text.strip()) or _COPY_COMMITMENT.fullmatch(text.strip()))
+    plain = _COURTESY.sub("", text.strip(), count=1)
+    return bool(_SHORT_PROGRESS.fullmatch(plain) or _COPY_COMMITMENT.fullmatch(plain))
 
 
 def detect_promise(text: str) -> bool:
