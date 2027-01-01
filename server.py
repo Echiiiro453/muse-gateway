@@ -4396,7 +4396,7 @@ def _json_buffer_append(buf: str, chunk: str) -> tuple[str, bool]:
     return buf + chunk, False
 
 
-def _json_rescue_commands(body, protocol="openai"):
+def _request_commands(body, protocol="openai"):
     """Resolve only tools declared for this request, including continuations."""
     commands = {}
     normalize = (bridge.normalize_tools_anthropic if protocol == "anthropic"
@@ -4406,6 +4406,10 @@ def _json_rescue_commands(body, protocol="openai"):
         if isinstance(name, str) and name.strip():
             # Match commands_from_tools: the first command wins a collision.
             commands.setdefault(bridge._command_id(name), name)
+    return commands
+
+
+def _allowed_commands(body, commands):
     choice = body.get("tool_choice")
     if not isinstance(choice, dict) or choice.get("type") != "allowed_tools":
         return commands
@@ -4422,10 +4426,23 @@ def _json_rescue_commands(body, protocol="openai"):
     return {cid: name for cid, name in commands.items() if name in allowed}
 
 
+def _resolve_command(cid, commands, allowed):
+    """Match registered ASCII IDs before applying exact request permissions."""
+    if not isinstance(cid, str) or not cid.isascii():
+        return None
+    if cid not in commands:
+        folded = cid.lower()
+        matches = [key for key in commands if key.lower() == folded]
+        if len(matches) != 1:
+            return None
+        cid = matches[0]
+    return allowed.get(cid)
+
+
 async def _json_rescue_turn(request, client, session_id, spec, pending,
                             key, entry, media_seen, turn_id, out: dict,
                             review: bool = False,
-                            sess_inst=_DERIVAR_SESS_INST, reject_invoke=None):
+                            sess_inst=_DERIVAR_SESS_INST, resolve_invoke=None):
     """UM turno de rescate JSON na mesma sessao (maquinaria do nudge).
 
     Yields ('ping', None) enquanto espera; preenche out com {'text',
@@ -4469,10 +4486,8 @@ async def _json_rescue_turn(request, client, session_id, spec, pending,
                 if (not isinstance(inv_id, str) or not inv_id.strip()
                         or inv_id in pending or inv_id in entry.pending_invoke_ids):
                     continue
-                cid = p.get("command_id")
-                name = (state.get("command_names", {}).get(cid, cid)
-                        if isinstance(cid, str) else "")
-                if reject_invoke and await reject_invoke(entry, ev, name):
+                name = await resolve_invoke(entry, ev) if resolve_invoke else None
+                if not name:
                     continue
                 call = {"id": inv_id, "name": name,
                         "arguments": _parse_params(p.get("params_json"))}
@@ -4506,7 +4521,7 @@ async def _json_finalize(request, client, session_id, spec, pending,
                          review_status: str = "completed",
                          review_truncated: bool = False,
                          review_bloqueado: bool = False,
-                         review_ger: int = 0, reject_invoke=None,
+                         review_ger: int = 0, resolve_invoke=None,
                          recovery_result=None, pending_reason=None):
     """Fecha um turno com response_format: valida, resgata 1x, ou marca.
 
@@ -4650,7 +4665,7 @@ async def _json_finalize(request, client, session_id, spec, pending,
     async for item in _json_rescue_turn(
             request, client, session_id, spec, pending, key, entry,
             media_seen, turn_id, rescue, review=review,
-            sess_inst=sess_inst, reject_invoke=reject_invoke):
+            sess_inst=sess_inst, resolve_invoke=resolve_invoke):
         yield item
     if rescue.get("calls"):
         # Decisao: preamble com calls e DESCARTADO nos dois modos
@@ -5318,10 +5333,6 @@ async def ensure_tools_registered(entry: PoolEntry, tools: list[dict]) -> dict:
             client._reg_gen = client._gen
             client._reg_commands = wanted
             client._last_reg_args = (wanted, entry.node_id, display_name)
-    # mapeia command_id -> nome original da tool (deterministico, global ok)
-    names: dict = state.setdefault("command_names", {})
-    for t in tools:
-        names[bridge._command_id(t["name"])] = t["name"]
     return {"registered": len(wanted)}
 
 
@@ -7668,22 +7679,26 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         return ""
 
     # The connection may still know commands from a previous request.
-    rescue_commands = None
+    commands = _request_commands(body, protocol)
+    allowed_commands = _allowed_commands(body, commands)
+    # Responses filters registration before this round. Excluded IDs must
+    # still participate in ambiguity checks, never in authorization.
+    excluded = body.get("_excluded_command_ids")
+    if isinstance(excluded, tuple):
+        commands = {**dict.fromkeys(excluded), **commands}
 
-    async def reject_json_invoke(entry, event, name):
-        nonlocal rescue_commands
-        if rescue_commands is None:
-            rescue_commands = _json_rescue_commands(body, protocol)
+    async def resolve_invoke(entry, event):
         cid = event["payload"].get("command_id")
-        if (forbid_action or choice_none or not isinstance(cid, str)
-                or not name or rescue_commands.get(cid) != name):
+        name = _resolve_command(cid, commands, allowed_commands)
+        if forbid_action or choice_none or not name:
+            result["rejected_tool"] = True
             await reject_prohibited(entry, event)
-            return True
+            return None
         forced = wrong_forced_tool(name)
         if forced:
             await reject_wrong_tool(entry, event, name, forced)
-            return True
-        return False
+            return None
+        return name
 
     returned_ids = {tr["id"] for tr in tool_results if isinstance(tr.get("id"), str)}
     previous_action = previous_failure = None
@@ -7734,9 +7749,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         ident = payload.get("invoke_id")
         if not dispatchable_id(entry, ident):
             return None
-        cid = payload.get("command_id")
-        name = state.get("command_names", {}).get(cid, cid) if isinstance(cid, str) else ""
-        if await reject_json_invoke(entry, event, name):
+        name = await resolve_invoke(entry, event)
+        if not name:
             return None
         call = {"id": ident, "name": name, "arguments": _parse_params(payload.get("params_json"))}
         if await stop_repeat(entry, call, recovery=True):
@@ -8144,12 +8158,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 inv_id = p.get("invoke_id") or ""
                                 if _turn_policy_mode() == "on" and not dispatchable_id(entry, inv_id):
                                     continue
-                                name = state.get("command_names", {}).get(
-                                    p.get("command_id", ""), p.get("command_id", ""))
-                                forced = wrong_forced_tool(name)
-                                if forced:
-                                    await reject_wrong_tool(
-                                        entry, ev, name, forced)
+                                name = await resolve_invoke(entry, ev)
+                                if not name:
                                     continue
                                 call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
                                         "name": name,
@@ -8222,7 +8232,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 public = announcements.feed(sup)
                                 if public:
                                     yield ("text", public)
-                    if denied_invoke or (stalled and not calls):
+                    if (denied_invoke or stalled) and not calls:
                         full, public = blocked_reply(streamed)
                         streamed = full
                         yield ("text", public)
@@ -8280,7 +8290,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         yield ("text", public)
                     if (file_pending and uncertain_actions and not any(
                             name.casefold() in _INSPECTION_CANDIDATES
-                            for name in _json_rescue_commands(body, protocol).values())):
+                            for name in allowed_commands.values())):
                         # No read-only contract for shell: a retry may repeat a write.
                         result["incomplete"] = {"reason": "verify_state", "side_effect_unknown": True}
                         notice = ("\n\n" if streamed.strip() else "") + file_locale.note(locale, "unknown",
@@ -8690,7 +8700,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                 recovery_active or saw_media or (saw_commentary
                                               and not md_status),
                                 bool(body.get("stream")), jout,
-                                reject_invoke=reject_json_invoke,
+                                resolve_invoke=resolve_invoke,
                                 recovery_result=(result if policy_enabled and not review_req
                                                  else None),
                                 pending_reason=(_tp_incomplete or {}).get("reason"),
@@ -9016,11 +9026,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         inv_id = p.get("invoke_id") or ""
                         if _turn_policy_mode() == "on" and not dispatchable_id(entry, inv_id):
                             continue
-                        name = state.get("command_names", {}).get(
-                            p.get("command_id", ""), p.get("command_id", ""))
-                        forced = wrong_forced_tool(name)
-                        if forced:
-                            await reject_wrong_tool(entry, ev, name, forced)
+                        name = await resolve_invoke(entry, ev)
+                        if not name:
                             continue
                         call = {"id": inv_id or f"call_{uuid.uuid4().hex[:24]}",
                                 "name": name,
@@ -9076,7 +9083,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         public = announcements.feed(tail)
                         if public:
                             yield ("text", public)
-                if denied_invoke:
+                if denied_invoke and not calls:
                     full, public = blocked_reply(streamed)
                     yield ("text", public)
                     return
@@ -9563,7 +9570,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                         streamed, full,
                         recovery_active or saw_media or (saw_commentary and not md_status),
                         bool(body.get("stream")), jout,
-                        reject_invoke=reject_json_invoke,
+                        resolve_invoke=resolve_invoke,
                         recovery_result=(result if policy_enabled and not review_req
                                          else None),
                         pending_reason=(_tp_incomplete or {}).get("reason"),
@@ -10852,9 +10859,9 @@ def _apply_responses_tool_choice(chat: dict, meta: dict) -> str | None:
     return None
 
 
-def _responses_tool_call_violation(meta: dict, calls) -> str | None:
+def _responses_tool_call_violation(meta: dict, calls, rejected=False) -> str | None:
     """Violacao pos-turno das opcoes de tools; mensagem ASCII ou None."""
-    if not calls:
+    if not calls and not rejected:
         return None
     echo = meta.get("tool_choice") or "auto"
     if echo == "none" or (isinstance(echo, dict)
@@ -10862,6 +10869,8 @@ def _responses_tool_call_violation(meta: dict, calls) -> str | None:
                           and echo.get("mode") == "none"):
         return ("tool_choice=none was requested, but the model "
                 "attempted a tool call; the call was not delivered")
+    if not calls:
+        return None
     if meta.get("parallel_tool_calls") is False and len(calls) > 1:
         return ("parallel_tool_calls=false was requested, but the "
                 f"model attempted {len(calls)} tool calls in one "
@@ -11122,9 +11131,13 @@ async def responses_api(request: Request):
         chat["response_format"] = text_format
         meta["text_format"] = text_format
     if not compaction:
+        original_ids = _request_commands(chat)
         tool_error = _apply_responses_tool_choice(chat, meta)
         if tool_error:
             return _oa_err(400, tool_error, "invalid_request_error")
+        excluded = original_ids.keys() - _request_commands(chat).keys()
+        if excluded:
+            chat["_excluded_command_ids"] = tuple(excluded)
     # usage de input estimado sobre o prompt convertido + tools:
     # nunca zero, senao o Codex nunca compacta o contexto. O motor
     # sobrescreve com o prompt efetivo (disciplina + flatten + tools
@@ -11169,7 +11182,7 @@ async def responses_api(request: Request):
     review_req = _review_request(chat, "openai")
     if not text and not calls and not review_req:
         return _oa_err(502, "resposta vazia do Muse", "api_error")
-    violation = _responses_tool_call_violation(meta, calls)
+    violation = _responses_tool_call_violation(meta, calls, result.get("rejected_tool"))
     if violation:
         _responses_warn(violation)
         await _discard_responses_invokes(calls, violation)
@@ -11216,7 +11229,7 @@ async def _resp_stream(request: Request, chat: dict, meta: dict, prepared=None):
         # violacao de opcao de tools nao entra no store de
         # previous_response_id: o cliente recebe failed, nao um turno
         # continuavel com calls que ele nao viu.
-        if _responses_tool_call_violation(meta, calls):
+        if _responses_tool_call_violation(meta, calls, result.get("rejected_tool")):
             return
         responses_bridge.remember_response(
             meta["response_id"],
@@ -11250,7 +11263,7 @@ async def _resp_stream(request: Request, chat: dict, meta: dict, prepared=None):
             if payload is not None and \
                     payload.get("type") == "response.completed":
                 calls = result.get("calls")
-                violation = _responses_tool_call_violation(meta, calls)
+                violation = _responses_tool_call_violation(meta, calls, result.get("rejected_tool"))
                 if violation:
                     _responses_warn(violation)
                     await _discard_responses_invokes(calls, violation)

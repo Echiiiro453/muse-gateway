@@ -1,3 +1,3 @@
 """muse-gateway — sessao do browser Muse virando API OpenAI-compatible."""
 
-__version__ = "0.10.1"
+__version__ = "0.10.2"

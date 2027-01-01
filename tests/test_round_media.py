@@ -178,12 +178,13 @@ def test_round_commentary_com_invoke_sem_nudge(round_env, monkeypatch):
         _ta("oi"),
         _marker(),
         {"type": "event", "event": "client.invoke",
-         "payload": {"invoke_id": "inv-1", "command_id": "cmd-1",
+         "payload": {"invoke_id": "inv-1", "command_id": "GET_WEATHER",
                      "session_id": SID}},
     ]]))
     out, result = asyncio.run(_drive(FakeReq(), _body()))
     assert len(c.calls) == 1
     assert result.get("calls") and result["calls"][0]["id"] == "inv-1"
+    assert result["calls"][0]["name"] == "get_weather"
 
 
 def test_round_nudge_normal_dispara_sem_media(round_env, monkeypatch):
