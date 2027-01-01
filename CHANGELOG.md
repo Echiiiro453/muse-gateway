@@ -5,6 +5,10 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.3] - 2027-01-01
+
+- Compactação: separa até duas conexões de resumo das vagas de conversa, inclusive quando o resumo começa antes do último agente. A espera por resumo tem aviso próprio.
+
 ## [0.11.2] - 2027-01-01
 
 - Retomada após ferramenta: detecta anúncios informais de cópia em português e aplica a conferência de destino em caso de timeout.

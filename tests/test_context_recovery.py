@@ -164,6 +164,33 @@ def test_six_busy_slots_allow_one_summary(gateway_env, monkeypatch, mode):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("before", range(7))
+@pytest.mark.parametrize("summaries", [1, 2])
+def test_summary_never_takes_a_chat_slot(gateway_env, before, summaries):
+    pool = server.ConnPool("dummy", max_conns=6)
+    pool.SATURATED_WAIT_S = .05
+    async def scenario():
+        async with AsyncExitStack() as stack:
+            chats = []
+            for i in range(7):
+                if i == before:
+                    for n in range(summaries):
+                        entry = await stack.enter_async_context(pool.acquire(f"compact:{n}"))
+                        assert entry.slot is None and entry.node_id is None
+                if i < 6:
+                    chats.append(await stack.enter_async_context(pool.acquire(f"conv:{i}")))
+            assert {e.slot for e in chats} == set(range(6))
+            assert all(e.in_flight == 1 and not e.client._closed for e in chats)
+            with pytest.raises(server.PoolBusyError):
+                async with pool.acquire("conv:seventh"):
+                    pytest.fail("ordinary chat exceeded slot limit")
+        for i in range(10):
+            async with pool.acquire(f"compact:other{i}"):
+                assert sum(k.startswith("compact:") for k in pool.entries) <= 2
+        await pool.close_all()
+    asyncio.run(scenario())
+
+
 def test_summary_queue_survives_long_first_summary_and_cancelled_waiter(gateway_env):
     pool = server.ConnPool("dummy", max_conns=6)
     assert pool.SATURATED_WAIT_S == 10
@@ -180,7 +207,9 @@ def test_summary_queue_survives_long_first_summary_and_cancelled_waiter(gateway_
         async with AsyncExitStack() as stack:
             for n in range(6):
                 await stack.enter_async_context(pool.acquire(f"conv:{n}"))
-            async with pool.acquire("compact:first"):
+            # Fill both dedicated permits before exercising the waiting queue.
+            async with pool.acquire("compact:first"), pool.acquire("compact:parallel"):
+                assert pool._summary_reserve.locked()
                 started = asyncio.Event()
                 cancelled = asyncio.create_task(summary("cancelled", started))
                 await started.wait()

@@ -1641,9 +1641,11 @@ class ConnPool:
         self._slot_cond = asyncio.Condition(self.lock)
         self._init_locks: dict[str, asyncio.Lock] = {}
         self._free_slots: list[int] = list(range(len(self.nodes)))
-        # At most one temporary connection without a device when every
-        # ordinary slot is pinned. No device commands or shared sessions.
-        self._summary_reserve = asyncio.Semaphore(1)
+        # Summaries never compete for conversation slots, even when they
+        # arrive first. Keep two independent summaries possible.
+        self._summary_limit = min(2, max(1, max_conns))
+        self._summary_reserve = asyncio.Semaphore(self._summary_limit)
+        self._summary_init = asyncio.Lock()
         self._sweeper: asyncio.Task | None = None
         # cache de token/vm_id compartilhado entre as conexoes do pool
         # (evita TLS + /api/session + /api/hatch/token por conexao nova)
@@ -1775,7 +1777,7 @@ class ConnPool:
                     # eviction LRU de verdade: menor last_used entre idle
                     idle_cands = [
                         cand for cand in self.entries.values()
-                        if not (cand.sticky or cand.in_flight
+                        if cand.slot is not None and not (cand.sticky or cand.in_flight
                                 or cand.pending_invoke_ids)
                     ]
                     if idle_cands:
@@ -1784,9 +1786,6 @@ class ConnPool:
                         self._standby_fifo.pop(victim.key, None)
                         slot = victim.slot
                         break
-                    if key.startswith("compact:"):
-                        # Never make a pending tool wait for its own summary.
-                        raise self._pool_busy_error()
                     remaining = deadline - time.monotonic()
                     # Fail-fast (C): todas as conexoes ocupadas ha pelo
                     # menos o horizonte de espera inteiro = turnos longos,
@@ -1879,29 +1878,50 @@ class ConnPool:
         print(f"[pool] drop {key[:24]} por erro de sessao invalida",
               flush=True)
 
+    async def _summary_entry(self, key):
+        # Serialize cache replacement only; generation runs outside this lock.
+        async with self._summary_init:
+            victim = None
+            async with self.lock:
+                cached = [e for e in self.entries.values() if e.key.startswith("compact:")]
+                if key not in self.entries and len(cached) >= self._summary_limit:
+                    victim = min((e for e in cached if not e.in_flight),
+                                 key=lambda e: e.last_used)
+                    del self.entries[victim.key]
+            if victim is not None:
+                with anyio.CancelScope(shield=True):
+                    await victim.client.close()
+            return await self._get(key, needs_node=False)
+
     @asynccontextmanager
     async def acquire(self, key: str, drop_on_session_error: bool = False):
-        try:
-            e = await self._get(key, needs_node=key != "__control__")
-        except PoolBusyError:
-            if not key.startswith("compact:"):
-                raise
+        if key.startswith("compact:"):
             try:
                 await asyncio.wait_for(self._summary_reserve.acquire(),
                                        self.SATURATED_WAIT_S * self.SUMMARY_WAIT_WINDOWS)
             except asyncio.TimeoutError:
-                raise self._pool_busy_error() from None
+                raise PoolBusyError("fila de compactação ocupada") from None
             try:
-                client = MuseClient(self.cookies_file, shared=self.shared_token)
+                e = await self._summary_entry(key)
+                completed = False
                 try:
-                    await client.connect()
-                    yield PoolEntry(key, client, None, None)
+                    yield e
+                    completed = True
                 finally:
                     with anyio.CancelScope(shield=True):
-                        await client.close()
+                        async with self.lock:
+                            e.in_flight -= 1
+                            e.last_used = time.monotonic()
+                            discard = not e.in_flight and (not completed or not self._free_slots)
+                            if discard and self.entries.get(key) is e:
+                                del self.entries[key]
+                        if discard:
+                            await e.client.close()
             finally:
                 self._summary_reserve.release()
             return
+        try:
+            e = await self._get(key, needs_node=key != "__control__")
         except MuseError as ex:
             if drop_on_session_error and _is_session_invalid(ex):
                 await self._drop_conv(key, self.entries.get(key))
