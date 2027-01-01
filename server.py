@@ -600,6 +600,8 @@ class GatewayGuard:
                 await self._deny(send, 401, "api key invalida ou ausente",
                                  anthropic=anthropic, request_id=rid)
                 return
+            if path_scope == "/v1/responses":
+                scope["muse.responses_principal"] = hmac.digest(token_b, b"responses/history/v1", "sha256")
             # 2b. Rate limiting por chave (token bucket): so POST de
             # geracao pesada; /healthz, /metrics, /live e /media/*
             # nunca. Metodo diferente segue p/ o roteador (405) sem
@@ -11348,6 +11350,8 @@ def _is_responses_call_event(payload: dict) -> bool:
 
 @app.post("/v1/responses")
 async def responses_api(request: Request):
+    if not request.scope.get("muse.responses_principal"):
+        return _oa_err(401, "authentication required", "authentication_error")
     try:
         body = await request.json()
     except Exception:
@@ -11371,10 +11375,20 @@ async def responses_api(request: Request):
     if tool_error:
         return _oa_err(400, tool_error, "invalid_request_error")
     try:
-        chat = responses_bridge.responses_request_to_openai(conversion_body)
+        chat = responses_bridge.responses_request_to_openai(
+            conversion_body, principal=request.scope["muse.responses_principal"])
     except ValueError as e:
         return _oa_err(400, str(e), "invalid_request_error")
     meta = chat.pop("_responses_meta")
+    if _web_mode(body):
+        meta["save_history"] = False
+    else:
+        # Keep pool identity separate across API keys even for matching prompts.
+        label = meta["history_owner"] + ":" + chat["user"]
+        chat["user"] = hmac.digest(request.scope["muse.responses_principal"],
+                                   label.encode(), "sha256").hex()
+        if "metadata" in chat:
+            chat["metadata"].pop("user_id", None)
     if _web_mode(body):
         for option in ("web_url", "web_quote", "web_offset", "web_links"):
             if option in body:
@@ -11481,27 +11495,28 @@ async def responses_api(request: Request):
     _mark_responses_truncated(response, result)
     _apply_responses_text_format(response, meta, result)
     response.update(_gateway_turn_fields(result))
+    if not meta["save_history"]:
+        response["gateway_history_available"] = False
+        return _after_summary_send(request, response)
     if compaction:
         # JSONResponse chama o callback somente depois que send(body) retorna.
         # Cancelamento ou erro de envio não deve publicar previous_response_id.
         return JSONResponse(response, background=BackgroundTask(
-            _remember_sent_summary, request.scope, meta["response_id"], chat["messages"], text, calls))
+            _remember_sent_summary, request.scope, meta, chat["messages"], text, calls))
     if _web_mode(chat):
         return _after_summary_send(request, response)
-    stored = responses_bridge.remember_response(
-        meta["response_id"],
-        responses_bridge.messages_for_store(chat["messages"], text, calls))
+    stored = responses_bridge.save_history(meta, chat["messages"], text, calls)
     if stored is False:
+        response["store"] = False
         response["gateway_history_available"] = False
     return _after_summary_send(request, response)
 
 
-async def _remember_sent_summary(scope, response_id, messages, text, calls):
+async def _remember_sent_summary(scope, meta, messages, text, calls):
     """Grava após aceite pelo ASGI, sem inferir confirmação de leitura remota."""
     await _summary_sent(scope)
     try:
-        responses_bridge.remember_response(
-            response_id, responses_bridge.messages_for_store(messages, text, calls))
+        responses_bridge.save_history(meta, messages, text, calls)
     except Exception:
         # O terminal já saiu. Nunca emitir outro evento ou expor dados do turno.
         _responses_warn("falha ao persistir resumo após envio")
@@ -11520,10 +11535,7 @@ async def _resp_stream(request: Request, chat: dict, meta: dict, prepared=None):
         # continuavel com calls que ele nao viu.
         if _responses_tool_call_violation(meta, calls, result.get("rejected_tool")):
             return
-        return responses_bridge.remember_response(
-            meta["response_id"],
-            responses_bridge.messages_for_store(
-                chat["messages"], text, calls))
+        return responses_bridge.save_history(meta, chat["messages"], text, calls)
 
     compaction = _compaction_signal(chat) is not None
     # O bridge chama on_complete ANTES do yield do terminal. Conserve essa
@@ -11584,7 +11596,7 @@ async def _resp_stream(request: Request, chat: dict, meta: dict, prepared=None):
                     # retornar. Cancelamento, aclose e falha pulam a gravação.
                     if compaction and not truncado and response.get("status") == "completed":
                         await _remember_sent_summary(
-                            request.scope, meta["response_id"], chat["messages"],
+                            request.scope, meta, chat["messages"],
                             meta["final_text"], calls)
                     elif not compaction:
                         await _summary_sent(getattr(request, "scope", {}))

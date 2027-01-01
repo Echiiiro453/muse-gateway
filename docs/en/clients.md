@@ -64,6 +64,14 @@ model_max_output_tokens = 16384
 
 Run `codex --profile muse`. These context and output budgets are client settings. See [task state](../TASK_STATE.md) for execution tracking.
 
+## Responses history
+
+By default, `/v1/responses` saves converted history in local SQLite. `store: false` disables this write for one turn. It does not erase earlier turns or control provider retention. Previous attachments become placeholders. `muse-web` does not support continuation by ID.
+
+Send new input with `previous_response_id` and the same API key, `user` and `metadata.user_id`. Repeat any `instructions` that still apply. Use separate keys for clients requiring isolation: user fields are client assertions. After key rotation or an upgrade from before 0.11.6, resend full history without the old ID.
+
+History expires one hour after its last authorized use. The 200-entry and 2 MiB total limits can evict records earlier, starting with older snapshots of the same conversation. If `gateway_history_available` is `false`, retain and resend the history on the next request. Summary persistence happens after sending the final event, so a subsequent write failure cannot update that event.
+
 ## Tools
 
 For a safe first test, use [a fixed product catalog](../exemplos/tool_call.py) with the OpenAI SDK. It returns a synthetic price, accepts a single known SKU and caps the exchange at two requests. Run `python docs/exemplos/tool_call.py` from the project root. Both requests, when made, use your Muse account.

@@ -5,6 +5,12 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.6] - 2027-01-01
+
+- Responses: `store:false` desliga o histórico local da resposta. Cada continuação exige a mesma chave de API e identificação de usuário. IDs antigos sem vínculo exigem reenvio do histórico sem o ID.
+- Mantém a identidade de conversas incrementais, substitui instruções por turno, reconhece o ID de item de ferramenta reenviado e renova o prazo de uma hora no acesso autorizado. Sob pressão, remove primeiro versões antigas da mesma conversa.
+- Recibos de teste: reconhece código de saída negativo em JSON e descarta contagens contraditórias de erros ou códigos de saída.
+
 ## [0.11.5] - 2027-01-01
 
 - Corrige cancelamento durante troca de conexão, pré-aquecimento e encerramento de resumo. Preserva trecho do objetivo extenso na compactação.

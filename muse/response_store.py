@@ -220,7 +220,7 @@ class ResponseStore:
         self._conn.execute("DELETE FROM responses WHERE ts < ?",
                            (now - self.ttl_s,))
 
-    def _evict_fifo(self) -> None:
+    def _evict_fifo(self, response_id="") -> None:
         """FIFO ate caber nos tetos de entradas e de bytes totais."""
         while True:
             count, total = self._conn.execute(
@@ -230,9 +230,16 @@ class ResponseStore:
                 return
             # seq = ordem de insercao; re-put apaga e reinsere, entao
             # vai pro fim da fila igual ao OrderedDict antigo
-            self._conn.execute(
-                "DELETE FROM responses WHERE seq = "
-                "(SELECT MIN(seq) FROM responses)")
+            if response_id.startswith("resp_") and len(response_id) == 54:
+                # Under pressure, discard older snapshots of this chain
+                # before evicting the last usable ID of another conversation.
+                removed = self._conn.execute(
+                    "DELETE FROM responses WHERE seq = (SELECT MIN(seq) FROM responses "
+                    "WHERE substr(response_id,1,30)=? AND response_id<>?)",
+                    (response_id[:30], response_id)).rowcount
+                if removed:
+                    continue
+            self._conn.execute("DELETE FROM responses WHERE seq = (SELECT MIN(seq) FROM responses)")
 
     # ---------- API (contrato do store em memoria) ----------
 
@@ -263,7 +270,7 @@ class ResponseStore:
                         "(response_id, ts, size, payload)"
                         " VALUES (?, ?, ?, ?)",
                         (response_id, now, size, payload))
-                    self._evict_fifo()
+                    self._evict_fifo(response_id)
                     self._conn.commit()
                     return True
                 except Exception as e:
@@ -274,6 +281,18 @@ class ResponseStore:
                     _log(f"falha gravando {response_id} no store: {e!r}")
                     return False
             return False
+
+    def touch(self, response_id: str, now: float | None = None):
+        """Renew only after owner validation; never revive expired history."""
+        now = time.time() if now is None else now
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.execute("UPDATE responses SET ts=? WHERE response_id=? AND ts>=?",
+                                       (now, response_id, now - self.ttl_s))
+                    self._conn.commit()
+                except sqlite3.Error:
+                    self._rollback_quiet()
 
     def get(self, response_id: str, now: float | None = None):
         """Messages guardadas ou None (desconhecido/expirado/falha).

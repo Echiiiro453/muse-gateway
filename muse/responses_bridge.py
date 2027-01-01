@@ -14,6 +14,7 @@ invoke nativo, schema aninhado achatado, etc.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import threading
@@ -673,7 +674,20 @@ def _merge_history(stored, messages, has_history):
     return [*stored, *prefix, *incoming[overlap:]]
 
 
-def responses_request_to_openai(body) -> dict:
+def save_history(meta, messages, text, calls):
+    """Keep request instructions and credentials out of reusable history."""
+    if not meta.get("save_history", True):
+        return False
+    if (meta.get("instructions") or "").strip() and messages and messages[0].get("role") == "system":
+        messages = messages[1:]
+    saved = messages_for_store(messages, text, calls)
+    saved[0] = {**saved[0], "_gateway_history": {
+        "owner": meta.get("history_owner"), "chain": meta.get("chain"),
+        "items": meta.get("call_items", {})}}
+    return remember_response(meta["response_id"], saved)
+
+
+def responses_request_to_openai(body, *, principal=None) -> dict:
     """Body Responses -> body Chat Completions + _responses_meta.
 
     Levanta ValueError (mensagem PT) pra tudo que deve virar 400
@@ -682,6 +696,18 @@ def responses_request_to_openai(body) -> dict:
     """
     if not isinstance(body, dict):
         raise ValueError("body invalido: esperado objeto JSON")
+    if "store" in body and not isinstance(body["store"], bool):
+        raise ValueError("store deve ser booleano")
+    metadata_id = body.get("metadata")
+    identity = [body.get("user"), metadata_id.get("user_id") if isinstance(metadata_id, dict) else None]
+    if any(value is not None and not isinstance(value, str) for value in identity):
+        raise ValueError("user e metadata.user_id devem ser strings")
+    owner = None
+    if principal is not None:
+        owner = hmac.digest(principal, json.dumps([s.strip() if s else "" for s in identity]).encode(),
+                            "sha256").hex()
+    chain = uuid.uuid4().hex[:24]
+    call_items = {}
     for key in body:
         if key not in _KNOWN_FIELDS:
             _log(f"campo desconhecido ignorado: {key!r}")
@@ -754,9 +780,26 @@ def responses_request_to_openai(body) -> dict:
                            if m.get("role") not in ("system", "developer")), None)
         stored = _lookup_response(prev_id)
         if stored is not None:
+            info = stored[0].pop("_gateway_history", {}) if stored and isinstance(stored[0], dict) else {}
+            if (not isinstance(info, dict) or info.get("owner") != owner or
+                    (owner is not None and (
+                        not isinstance(info.get("chain"), str) or
+                        not re.fullmatch("[a-f0-9]{24}", info["chain"]) or
+                        not isinstance(info.get("items"), dict)))):
+                raise ValueError("previous_response_id desconhecido ou expirado; reenvie o history completo")
             if first_role is None:
                 raise ValueError("previous_response_id exige nova mensagem ou resultado")
-            messages = _merge_history(stored, messages, has_history)
+            if owner is not None:
+                chain = info["chain"]
+                _get_store().touch(prev_id)
+            call_items = info.get("items", {})
+            for message in messages:
+                for call in message.get("tool_calls", []):
+                    if isinstance(call.get("id"), str) and call["id"] in call_items:
+                        call["id"] = call_items[call["id"]]
+            # Request-level instructions apply only to this generation.
+            head = int(bool(info and instructions and instructions.strip()))
+            messages = messages[:head] + _merge_history(stored, messages[head:], has_history)
         elif not (has_history and first_role == "user"):
             raise ValueError(
                 "previous_response_id desconhecido ou expirado; "
@@ -788,7 +831,7 @@ def responses_request_to_openai(body) -> dict:
             # ordem da spec nao valeria
             metadata.pop("user_id", None)
     if not user and not str(metadata.get("user_id") or "").strip():
-        user = f"resp-{uuid.uuid4()}"
+        user = f"resp-{chain}"
 
     chat = {"model": model, "messages": messages,
             "stream": bool(body.get("stream")), "user": user}
@@ -799,7 +842,9 @@ def responses_request_to_openai(body) -> dict:
     if metadata:
         chat["metadata"] = metadata
     chat["_responses_meta"] = {
-        "response_id": f"resp_{uuid.uuid4().hex[:24]}",
+        "response_id": f"resp_{chain}_{uuid.uuid4().hex[:24]}",
+        "history_owner": owner, "chain": chain, "call_items": call_items,
+        "save_history": body.get("store", True),
         "created_at": int(time.time()),
         "model": model,
         "instructions": instructions,
@@ -816,20 +861,26 @@ def responses_request_to_openai(body) -> dict:
 
 # ---------- response object ----------
 
-def _call_item(call: dict, custom_names) -> dict:
+def _call_item(call: dict, custom_names, meta=None) -> dict:
     """Um call do motor -> item function_call/custom_tool_call."""
     name = call.get("name") or ""
     call_id = call.get("id") or f"call_{uuid.uuid4().hex[:24]}"
+    item_id = ("ctc_" if name in (custom_names or set()) else "fc_") + uuid.uuid4().hex[:24]
+    if meta is not None:
+        aliases = meta.setdefault("call_items", {})
+        aliases[item_id] = call_id
+        while len(aliases) > 256:
+            aliases.pop(next(iter(aliases)))
     arguments = call.get("arguments") or {}
     if name in (custom_names or set()):
         raw = arguments.get("input") if isinstance(arguments, dict) \
             else arguments
-        return {"id": f"ctc_{uuid.uuid4().hex[:24]}",
+        return {"id": item_id,
                 "type": "custom_tool_call", "status": "completed",
                 "call_id": call_id, "name": name,
                 "input": raw if isinstance(raw, str)
                 else normalize_tool_output(raw)}
-    return {"id": f"fc_{uuid.uuid4().hex[:24]}",
+    return {"id": item_id,
             "type": "function_call", "status": "completed",
             "call_id": call_id, "name": name,
             "arguments": arguments if isinstance(arguments, str)
@@ -883,7 +934,8 @@ def build_response(meta: dict, output: list, status: str,
             meta.get("parallel_tool_calls", True)),
         "previous_response_id": meta.get("previous_response_id"),
         "reasoning": {"effort": None, "summary": None},
-        "store": False, "temperature": 1.0, "top_p": 1.0,
+        "store": bool(meta.get("history_owner") and meta.get("save_history")),
+        "temperature": 1.0, "top_p": 1.0,
         "text": {"format": {"type": "text"}},
         "tool_choice": meta.get("tool_choice") or "auto",
         "tools": meta.get("tools") or [],
@@ -900,7 +952,7 @@ def norm_output_to_response(text: str, calls, meta: dict,
         output.append(_message_item(f"msg_{uuid.uuid4().hex[:24]}",
                                     text or "", "completed"))
     for c in calls or []:
-        output.append(_call_item(c, meta.get("custom_tools")))
+        output.append(_call_item(c, meta.get("custom_tools"), meta))
     return build_response(meta, output, "completed",
                           usage=_usage(meta, text or "", calls, estimator))
 
@@ -1032,7 +1084,7 @@ async def response_stream_events(agen, result: dict, meta: dict,
                    output_index=msg_index, item=done_item)
         output.append(done_item)
     for c in calls or []:
-        item = _call_item(c, meta.get("custom_tools"))
+        item = _call_item(c, meta.get("custom_tools"), meta)
         index = len(output)
         added = dict(item, status="in_progress")
         if item["type"] == "custom_tool_call":
@@ -1071,6 +1123,7 @@ async def response_stream_events(agen, result: dict, meta: dict,
             _log(f"on_complete falhou: {e!r}")
     response = build_response(meta, output, "completed",
                               usage=_usage(meta, emitted, calls, estimator))
-    if stored is False:
+    if stored is False or meta.get("save_history") is False:
+        response["store"] = False
         response["gateway_history_available"] = False
     yield emit("response.completed", response=response)

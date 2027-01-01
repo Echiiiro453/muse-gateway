@@ -321,6 +321,7 @@ def _make_request(body: dict, path: str) -> Request:
 
     return _ConnectedRequest(
         {"type": "http", "method": "POST", "path": path,
+         "muse.responses_principal": b"synthetic-review",
          "headers": [(b"content-type", b"application/json")],
          "query_string": b""}, receive)
 

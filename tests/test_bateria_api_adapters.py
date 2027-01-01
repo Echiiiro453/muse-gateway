@@ -168,6 +168,7 @@ def _make_request(body: dict | None = None,
         return {"type": "http.disconnect"}
 
     scope = {
+        "muse.responses_principal": b"synthetic-adapter",
         "type": "http",
         "method": "POST",
         "path": path,
