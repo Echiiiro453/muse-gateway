@@ -285,6 +285,22 @@ class _CommentaryGate:
             return min(wait_t, max(0.001, rem))
         return wait_t
 
+    async def receive(self, queue, wait_t):
+        # A timer for buffered prose can wake just before its deadline.
+        # Only the original transport deadline can signal an idle timeout.
+        deadline = time.monotonic() + wait_t
+        while True:
+            window = self.cap_wait(wait_t)
+            try:
+                return await asyncio.wait_for(queue.get(), timeout=window)
+            except asyncio.TimeoutError:
+                if window >= wait_t or not self.comm_buf or self.comm_since is None:
+                    raise
+                now = time.monotonic()
+                if now >= deadline or now - self.comm_since >= self.hold_s:
+                    raise
+                wait_t = deadline - now
+
     def safety_flush(self) -> list[dict]:
         if (self.enabled and self.comm_buf
                 and self.comm_since is not None
@@ -1169,6 +1185,14 @@ class MuseClient:
     # CURTO de graca — se o running chegar durante ele, o deadline sobe
     # pro teto cheio. Nao fica 120s pendurado num falso positivo.
     MEDIA_TAIL_GRACE_S = 8.0
+    TOOL_TAIL_GRACE_S = 60.0
+
+    def _commentary_grace(self, idle_timeout):
+        # A tool call can arrive tens of seconds after the commentary.
+        # Keep the same subscription; never submit a second generation.
+        if self._reg_commands:
+            return max(self.MEDIA_TAIL_GRACE_S, min(self.TOOL_TAIL_GRACE_S, idle_timeout))
+        return self.MEDIA_TAIL_GRACE_S
 
     # open_session: o cancel do turno throwaway ("ok") emite um
     # delta.message_done residual (interrupted, texto vazio) que, sem
@@ -3030,7 +3054,8 @@ class MuseClient:
                                 td = tail_deadline or (time.monotonic()
                                                        + self.MEDIA_TAIL_GRACE_S)
                                 rem = min(td,
-                                          last_ev_at + self.TAIL_QUIET_S,
+                                          last_ev_at + (self.TAIL_QUIET_S if tail_full or not self._reg_commands
+                                                        else self._commentary_grace(idle_timeout)),
                                           deadline) - time.monotonic()
                                 if rem <= 0:
                                     # backend morreu na geracao ou teto
@@ -3043,10 +3068,8 @@ class MuseClient:
                                 wait_t = min(idle_timeout,
                                              max(0.1,
                                                  deadline - time.monotonic()))
-                            wait_t = comm.cap_wait(wait_t)
                             try:
-                                resp = await asyncio.wait_for(
-                                    w.queue.get(), timeout=wait_t)
+                                resp = await comm.receive(w.queue, wait_t)
                             except asyncio.TimeoutError:
                                 _safety = comm.safety_flush()
                                 if _safety:
@@ -3256,7 +3279,7 @@ class MuseClient:
                                                          + (self.MEDIA_TAIL_MAX_S
                                                             if is_full
                                                             else
-                                                            self.MEDIA_TAIL_GRACE_S))
+                                                            self._commentary_grace(idle_timeout)))
                                         print(f"[{_now()}] [client.chat] done "
                                               f"de comentario (media) — tail "
                                               f"{'cheio' if is_full else 'grace'} "
@@ -3544,7 +3567,8 @@ class MuseClient:
                         td = tail_deadline or (time.monotonic()
                                                + self.MEDIA_TAIL_GRACE_S)
                         rem = min(td,
-                                  last_ev_at + self.TAIL_QUIET_S,
+                                  last_ev_at + (self.TAIL_QUIET_S if tail_full or not self._reg_commands
+                                                else self._commentary_grace(idle_timeout)),
                                   deadline) - time.monotonic()
                         if rem <= 0:
                             outcome = "done"
@@ -3553,10 +3577,8 @@ class MuseClient:
                     else:
                         wait_t = min(idle_timeout,
                                      max(0.1, deadline - time.monotonic()))
-                    wait_t = comm.cap_wait(wait_t)
                     try:
-                        resp = await asyncio.wait_for(
-                            w.queue.get(), timeout=wait_t)
+                        resp = await comm.receive(w.queue, wait_t)
                     except asyncio.TimeoutError:
                         _safety = comm.safety_flush()
                         if _safety:
@@ -3703,7 +3725,7 @@ class MuseClient:
                                                  + (self.MEDIA_TAIL_MAX_S
                                                     if is_full
                                                     else
-                                                    self.MEDIA_TAIL_GRACE_S))
+                                                    self._commentary_grace(idle_timeout)))
                                 print(f"[{_now()}] [client.continue] done de "
                                       f"comentario (media) — tail "
                                       f"{'cheio' if is_full else 'grace'} "

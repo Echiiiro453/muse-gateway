@@ -5,6 +5,11 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.8] - 2027-01-01
+
+- Evita truncar chat, compactação e continuação quando o temporizador do texto retido acorda antes do prazo.
+- Com ferramentas registradas e sem tarefa de mídia em andamento, aguarda até 60 s após o comentário pela próxima ação na mesma conexão, sem reenviar o pedido. A espera continua sujeita ao prazo global.
+
 ## [0.11.7] - 2027-01-01
 
 - Mantém o início e o fim de uma instrução longa na compactação e conclui o fechamento da conexão substituída no cache de resumos mesmo sob cancelamento repetido.
