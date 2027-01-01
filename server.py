@@ -2901,7 +2901,7 @@ class _AnnouncementBuffer:
                 break
         # A held opening can also contain useful prose and a final promise.
         # Inspect the unsent suffix only; never retract a streamed prefix.
-        if acting and rest and rest != tail:
+        if acting and rest and (rest != tail or progress_notice(_PROSE_BREAK.split(rest.rstrip())[-1])):
             for br in reversed(list(_PROSE_BREAK.finditer(rest))):
                 if not rest[br.end():].strip():
                     continue
@@ -2932,8 +2932,10 @@ def _inventory_key(text):
 def _pending_context(text):
     if progress_notice(text):
         return ""
+    tail = _PROSE_BREAK.split(text.rstrip())[-1]
+    if tail and progress_notice(tail):
+        return text.rstrip()[:-len(tail)].rstrip()
     if pending_file_work(text):
-        tail = _PROSE_BREAK.split(text.rstrip())[-1]
         if tail and file_announcement_pt(tail):
             return text.rstrip()[:-len(tail)].rstrip()
     # A named target identifies what remains unconfirmed in the warning.

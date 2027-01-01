@@ -5,6 +5,11 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.9] - 2027-01-01
+
+- Bloqueia chamadas enquanto o usuário pede para aguardar confirmação em português ou inglês, inclusive após checkpoint. Reconhece revogações explícitas de somente leitura seguidas de autorização para editar os arquivos.
+- Preserva o diagnóstico e remove o anúncio de escrita pendente em cópia isolada. Ao esgotar retomadas, mantém o aviso de tarefa incompleta sem repetir o anúncio após o diagnóstico.
+
 ## [0.11.8] - 2027-01-01
 
 - Evita truncar chat, compactação e continuação quando o temporizador do texto retido acorda antes do prazo.

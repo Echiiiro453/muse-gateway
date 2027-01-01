@@ -551,6 +551,8 @@ _SHORT_PROGRESS = re.compile(
 
 
 _ARTIFACT_WRITE = re.compile(
+    r"(?:escrevendo|gravando|i will write|writing) (?:`[^`\n]{1,200}`|[\w./\\-]+\.[a-z0-9]{1,8})"
+    r" (?:na cópia isolada|in the isolated copy)[.!…]*|"
     r"(?:writing|creating|saving) (?:the |a )?(?:new )?(?:matrix|report|test suite|script)"
     r"(?: \(offline (?:fake|mock) provider\))? (?:in|to) "
     r"(?:`[^`\n]{1,200}`|[\w./\\-]+\.[a-z0-9]{1,8})(?: in copy \d+)?[.!…]*|"
@@ -715,7 +717,8 @@ def is_explicit_echo(response_text: str, user_text: str) -> bool:
 
 _NO_ACTION = re.compile(
     r"\b(?:(?:revogo|retiro|cancelo) (?:a )?(?:minha )?(?:autoriza[çc][ãa]o|permiss[ãa]o)|"
-    r"deixo de autorizar|ap[oó]s (?:a )?(?:minha )?confirma[çc][ãa]o|after (?:my )?confirmation|"
+    r"deixo de autorizar|(?:ap[oó]s|aguarde|espere)(?: pela)? (?:a )?(?:minha )?confirma[çc][ãa]o|"
+    r"(?:after|wait for) (?:my )?confirmation|"
     r"n[ãa]o (?:autorizo|continue|prossiga)|i (?:revoke|withdraw) (?:my )?(?:authorization|permission)|"
     r"(?:authorization|permission) (?:is |has been )?(?:revoked|withdrawn)|i (?:do not|don't) authorize|"
     r"do not continue)\b|"
@@ -745,9 +748,9 @@ def _current_restrictions(user: str) -> str:
         r"não vale mais a restrição de somente leitura|deixo de exigir somente leitura|"
         r"the read-only restriction has been lifted|read-only is lifted|"
         r"i revoke the read-only restriction)[.!;,]\s*"
-        r"(?=(?:agora )?(?:autorizo (?:a edição|alterações|o uso de ferramentas|editar(?: os arquivos)?)|"
-        r"pode (?:editar|fazer alterações)|edite os arquivos|(?:you may )?edit files|"
-        r"i authorize (?:edits|changes|tool use))(?: agora)?\s*(?:[.!;]|$))", " ", prompt)
+        r"(?=(?:agora )?(?:autorizo (?:a edição(?: dos arquivos)?|alterações|o uso de ferramentas|editar(?: os arquivos)?)|"
+        r"pode (?:editar(?: os arquivos)?|fazer alterações)|edite os arquivos|(?:you may )?edit files|"
+        r"i authorize (?:edits|changes|tool use))(?: agora| now)?\s*(?:[.!;]|$))", " ", prompt)
     prompt = re.sub(
         r"(?:^|(?<=[.!;]))\s*(?:autorizo alterações e revogo a restrição de somente leitura|"
         r"autorizo executar;\s*não aguarde minha aprovação)(?=[.!;]|$)", " ", prompt)
