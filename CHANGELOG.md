@@ -8,6 +8,7 @@ versionamento SemVer.
 ## [0.11.1] - 2027-01-01
 
 - Compactação concorrente: a espera pela conexão temporária exclusiva passa de 10 para 60 segundos. Os turnos comuns mantêm a espera anterior e nenhum pedido é reenviado.
+- Permissões: reconhece mais formas explícitas de revogar somente leitura e dispensar espera por aprovação em português e inglês, preservando restrições adicionais.
 
 ## [0.11.0] - 2027-01-01
 

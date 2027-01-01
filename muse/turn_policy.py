@@ -689,11 +689,17 @@ def _current_restrictions(user: str) -> str:
     # Only remove an explicitly revoked, historical clause. A generic
     # "autorizo" must never cancel a separate restriction in the same request.
     prompt = re.sub(
-        r"(?:^|(?<=[.!;]))\s*(?:a restrição de somente leitura foi (?:removida|revogada)|"
+        r"(?:^|(?<=[.!;]))\s*(?:a restrição de somente leitura (?:foi (?:removida|revogada)|acabou)|"
         r"revogo (?:a )?restrição de somente leitura|"
-        r"the read-only restriction has been lifted)[.!;]\s*"
-        r"(?=(?:agora )?(?:autorizo (?:a edição|alterações|o uso de ferramentas)|"
-        r"i authorize (?:edits|changes|tool use))\b)", " ", prompt)
+        r"não vale mais a restrição de somente leitura|deixo de exigir somente leitura|"
+        r"the read-only restriction has been lifted|read-only is lifted|"
+        r"i revoke the read-only restriction)[.!;,]\s*"
+        r"(?=(?:agora )?(?:autorizo (?:a edição|alterações|o uso de ferramentas|editar(?: os arquivos)?)|"
+        r"pode (?:editar|fazer alterações)|you may edit files|"
+        r"i authorize (?:edits|changes|tool use))(?: agora)?\s*(?:[.!;]|$))", " ", prompt)
+    prompt = re.sub(
+        r"(?:^|(?<=[.!;]))\s*(?:autorizo alterações e revogo a restrição de somente leitura|"
+        r"autorizo executar;\s*não aguarde minha aprovação)(?=[.!;]|$)", " ", prompt)
     return re.sub(r"^após (?:a )?minha aprovação anterior,\s*(?=execute agora\b)", "", prompt)
 
 
