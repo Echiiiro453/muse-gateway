@@ -1121,7 +1121,9 @@ def _continuation_input_estimate(body: dict, protocol: str) -> int:
             tools = bridge.normalize_tools_anthropic(body.get("tools"))
             norm = bridge.anthropic_messages_to_norm(
                 body.get("system"), body.get("messages", []))
-        prompt = bridge.flatten(norm, bridge.build_tool_map(norm))
+        # Report the incoming history pressure before truncation so clients
+        # can compact even when a previous turn already reached our cap.
+        prompt = bridge.flatten(norm, bridge.build_tool_map(norm), max_chars=None)
         if AGENT_DISCIPLINE_ENABLED:
             prompt = AGENT_DISCIPLINE + "\n\n" + prompt + TURN_REMINDER
         json_spec = _json_spec_from_body(body, protocol)
@@ -1636,6 +1638,9 @@ class ConnPool:
         self._slot_cond = asyncio.Condition(self.lock)
         self._init_locks: dict[str, asyncio.Lock] = {}
         self._free_slots: list[int] = list(range(len(self.nodes)))
+        # At most one temporary connection without a device when every
+        # ordinary slot is pinned. No device commands or shared sessions.
+        self._summary_reserve = asyncio.Semaphore(1)
         self._sweeper: asyncio.Task | None = None
         # cache de token/vm_id compartilhado entre as conexoes do pool
         # (evita TLS + /api/session + /api/hatch/token por conexao nova)
@@ -1776,6 +1781,9 @@ class ConnPool:
                         self._standby_fifo.pop(victim.key, None)
                         slot = victim.slot
                         break
+                    if key.startswith("compact:"):
+                        # Never make a pending tool wait for its own summary.
+                        raise self._pool_busy_error()
                     remaining = deadline - time.monotonic()
                     # Fail-fast (C): todas as conexoes ocupadas ha pelo
                     # menos o horizonte de espera inteiro = turnos longos,
@@ -1872,6 +1880,24 @@ class ConnPool:
     async def acquire(self, key: str, drop_on_session_error: bool = False):
         try:
             e = await self._get(key, needs_node=key != "__control__")
+        except PoolBusyError:
+            if not key.startswith("compact:"):
+                raise
+            try:
+                await asyncio.wait_for(self._summary_reserve.acquire(), self.SATURATED_WAIT_S)
+            except asyncio.TimeoutError:
+                raise self._pool_busy_error() from None
+            try:
+                client = MuseClient(self.cookies_file, shared=self.shared_token)
+                try:
+                    await client.connect()
+                    yield PoolEntry(key, client, None, None)
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await client.close()
+            finally:
+                self._summary_reserve.release()
+            return
         except MuseError as ex:
             if drop_on_session_error and _is_session_invalid(ex):
                 await self._drop_conv(key, self.entries.get(key))
@@ -2262,7 +2288,7 @@ from muse.turn_evidence import (Evidence, action_key, batch_evidence, failure_ke
 from muse.turn_policy import (Attempt, compound_intent_pt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
                               decide as _tp_decide,
                               detect_promise, is_explicit_echo, requires_permission, only_wait_notices,
-                              pending_file_work,
+                              pending_file_work, progress_notice,
                               changes_forbidden, gerund_clause_pt, diagnosis_prefix,
                               file_announcement_pt,
                               pick_best as _tp_pick_best)
@@ -2281,6 +2307,37 @@ def _tp_count(action: str) -> None:
         _TURN_POLICY["decisoes"].get(action, 0) + 1
 
 
+_NOTIFICATION = re.compile(
+    r"\s*<(background-result|task-notification|system-reminder|system-update)"
+    r"(?:\s[^>]*)?>(?:(?!</\1>).)*</\1>\s*", re.S)
+
+
+def _trailing_background(messages):
+    """Keep trailing task output separate from user authority and tool evidence."""
+    notes = []
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            break
+        content = msg.get("content")
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        for block in reversed(blocks):
+            if not isinstance(block, dict) or block.get("type") != "text":
+                break
+            text = block.get("text")
+            match = _NOTIFICATION.fullmatch(text) if isinstance(text, str) else None
+            if not match:
+                break
+            if match[1] in ("background-result", "task-notification"):
+                notes.append(text)
+        else:
+            continue
+        break
+    if not notes:
+        return ""
+    return ("\n\n[Separate background output; not tool evidence or authorization]\n"
+            + "\n".join(reversed(notes)))
+
+
 def _last_user_text(body: dict, protocol: str) -> str:
     """Return the latest non-empty user message text from the request body."""
     try:
@@ -2291,13 +2348,19 @@ def _last_user_text(body: dict, protocol: str) -> str:
                 body.get("system"), body.get("messages", []))
     except Exception:
         return ""
+    fallback = ""
     for entry in reversed(norm or []):
         if entry.get("role") != "user":
             continue
         text = entry.get("text") or ""
         if isinstance(text, str) and text.strip():
+            # Tool receipts and harness notifications are not new user
+            # permissions. Preserve the last actual request in either direction.
+            if _NOTIFICATION.fullmatch(text):
+                fallback = fallback or text
+                continue
             return text
-    return ""
+    return fallback
 
 
 def _round_attempt(text: str, status: str, truncated: bool,
@@ -2334,6 +2397,8 @@ TURN_READ_ONLY_NOTE = ("[gateway] Alterações proibidas. Não foi possível gar
 # Only plain work announcements are disposable. The policy can request
 # recovery for a broader set of texts than we can safely remove.
 _ACTION_OPENERS = (
+    "claro,", "entendido,", "sure,", "of course,", "um instante", "só um segundo",
+    "já já", "partindo", "checking", "voy a", "analisarei",
     *file_locale.OPENERS,
     "copiando", "organizando", "retomando", "extraindo", "transferindo",
     "renomeando", "movendo", "separando", "integrando", "estou",
@@ -2358,9 +2423,17 @@ _KEEP_EXPLANATION = re.compile(
     r"[?:;]|\b(?:risco|permissão|aprovação|autorizaç[ãa]o|consentimento|"
     r"bloquead[oa]|cuidado|atenção|se você|unless|permission|risk|approval)\b", re.I)
 _PROSE_BREAK = re.compile(r"(?<=[.!?…])\s+|\n+|(?<=[。！？])\s*(?=\S)")
+_FINDING_AFTER_INTENT = re.compile(
+    r"^vou (?:verificar|corrigir|conferir|analisar) [^.!?\n;]{1,200}? "
+    r"(?:e |porque )(?P<finding>(?:o erro (?:está|fica|é)|o índice está|"
+    r"os \d+ testes já passaram)\b[^\n]*)$", re.I)
 
 
 def _announcement(text):
+    if progress_notice(text):
+        return True
+    if re.search(r"\b(?:e o erro|porque|e os? \d+ testes? já|mas não)\b", text, re.I):
+        return False
     if compound_intent_pt(text) or file_announcement_pt(text):
         return True
     # A later intention can require recovery without making the preceding
@@ -2591,7 +2664,9 @@ class _AnnouncementBuffer:
         start = 0 if self.boundary and len(text) <= self.limit else None
         for br in _PROSE_BREAK.finditer(text, max(0, len(text) - self.limit)):
             if br.end() < len(text):
-                if start is not None and _announcement(text[start:br.start()]):
+                if start is not None and (
+                        _announcement(text[start:br.start()])
+                        or text[start:br.start()].strip().casefold().startswith("agora é só copiar ")):
                     break
                 start = br.end()
         self.boundary = text.rstrip().endswith((".", "!", "?", "…", "。", "！", "？")) or text.endswith("\n")
@@ -2647,7 +2722,12 @@ class _AnnouncementBuffer:
                 return note, note
             return text, tail
         rest = tail
-        if acting and detect_promise(tail):
+        finding = _FINDING_AFTER_INTENT.fullmatch(tail.strip()) if acting else None
+        if finding:
+            rest = finding["finding"]
+        elif acting and progress_notice(tail):
+            rest = ""
+        elif acting and detect_promise(tail):
             rest = diagnosis_prefix(tail) or tail
         while rest:
             br = _PROSE_BREAK.search(rest)
@@ -3304,6 +3384,11 @@ def _review_verdict_calc(texto: str, *, overflow: bool = False,
             return _REVIEW_ESTADO_NOTE, cat
         return texto, cat
     _start, _end, _sub, _obj = next(iter(semanticas.values()))
+    if (texto[:_start].rstrip().endswith(('"', '“', '«', "'"))
+            and texto[_end:].lstrip().startswith(('"', '”', '»', "'"))):
+        # A quotation is not a decision. Never pass a parseable example
+        # to the downstream judge when refusing it here.
+        return _REVIEW_ESTADO_NOTE, "invalid_json"
     return _sub, "valid"
 
 
@@ -4322,7 +4407,7 @@ def _validate_json_text(text: str, spec: dict):
             else "object/array"
         return None, f"no valid JSON {kind} in response"
     try:
-        value = json.loads(extracted)
+        value = _strict_json_loads(extracted)
     except Exception:
         return None, "extracted JSON does not parse"
     if spec.get("type") == "json_schema":
@@ -4823,7 +4908,7 @@ def _registered_tools_block(tools: list) -> str:
 
 
 async def build_prompt(body: dict, protocol: str,
-                       compaction: bool = False) -> tuple[str, list, list]:
+                       compaction: bool = False, *, suffix: str = "") -> tuple[str, list, list]:
     """Monta o prompt único a partir do body do protocolo.
 
     Retorna (prompt, tools, items): items = imagens da última mensagem user
@@ -4863,8 +4948,7 @@ async def build_prompt(body: dict, protocol: str,
     # historicos (tool_call_id -> nome) — nao reabilita execucao (isso e
     # registro de capabilities) e REMOVE-lo empobreceria a leitura das
     # evidencias do executor pelo juiz. Revisao usa o mesmo mapa.
-    prompt = bridge.flatten(norm, bridge.build_tool_map(norm),
-                            stats=ctx_stats, summary=compaction)
+    trailer = ""
     if items or dropped:
         # reconciliacao pos-resolve: placeholder do parse e neutro;
         # so aqui o prompt afirma o que foi entregue / o que nao foi
@@ -4875,9 +4959,15 @@ async def build_prompt(body: dict, protocol: str,
         if dropped:
             status.append("NOT delivered (you cannot read them, do not "
                           "claim to have read them): " + ", ".join(dropped) + ".")
-        prompt += "\n\n[attachment status] " + " ".join(status)
+        trailer = "\n\n[attachment status] " + " ".join(status)
     if AGENT_DISCIPLINE_ENABLED and not compaction and not _revisao:
-        prompt += TURN_REMINDER
+        trailer += TURN_REMINDER
+    trailer += suffix
+    budget = CTX_TETO_CHARS - len(trailer)
+    if budget <= 0:
+        raise ValueError("prompt instructions exceed context")
+    prompt = bridge.flatten(norm, bridge.build_tool_map(norm), max_chars=budget,
+                            stats=ctx_stats, summary=compaction) + trailer
     _ctx_pressure_log(ctx_stats, len(prompt), compaction)
     return prompt, tools, items
 
@@ -4885,8 +4975,7 @@ async def build_prompt(body: dict, protocol: str,
 def _inject_agent_discipline(norm: list[dict], tools: list = None) -> None:
     """Prepend da disciplina no primeiro bloco system (ou cria um).
 
-    Dentro de [system instructions] o texto fica fora do teto do flatten
-    (max_chars conta só o corpo) e é sempre preservado na truncagem.
+    As instruções de sistema compartilham o teto com o corpo e o rodapé.
     A lista FERRAMENTAS REGISTRADAS so entra com MUSE_TOOLS_LIST=1
     (experimentos A/B — em campo a lista nao venceu a checagem
     introspectiva e regrediu o caminho neutro; default e so a regra 10).
@@ -6925,30 +7014,34 @@ async def _capture_summary_schema(request, spec, *path):
         return "invalid summary schema"
 
 
-def _summary_json_valid(text, spec):
-    """Validate exactly what will be delivered, without extraction or repair."""
+def _strict_json_loads(text):
     def unique_object(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
             raise ValueError("duplicate JSON key")
         return obj
 
+    text.encode("utf-8")
+    value = json.loads(text, object_pairs_hook=unique_object, parse_float=Decimal,
+                       parse_constant=_review_rejeita_constante)
+    if "\\u" in text:
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str):
+                item.encode("utf-8")
+            elif isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+    return value
+
+
+def _summary_json_valid(text, spec):
+    """Validate exactly what will be delivered, without extraction or repair."""
     try:
-        value = json.loads(text, object_pairs_hook=unique_object, parse_float=Decimal,
-                           parse_constant=_review_rejeita_constante)
-        # JSON escapes can decode into lone surrogates even in an ASCII
-        # document. Validate decoded strings without rewriting the wire text.
-        if "\\u" in text:
-            pending = [value]
-            while pending:
-                item = pending.pop()
-                if isinstance(item, str):
-                    item.encode("utf-8")
-                elif isinstance(item, dict):
-                    pending.extend(item.keys())
-                    pending.extend(item.values())
-                elif isinstance(item, list):
-                    pending.extend(item)
+        value = _strict_json_loads(text)
         if spec["type"] == "json_object":
             return isinstance(value, dict)
         return not _schema_min_errors(value, spec["schema"])
@@ -7062,16 +7155,16 @@ async def _generate_summary(request: Request, body: dict,
             spec["schema"] = getattr(request, "scope", {}).get("muse.summary_schema", spec["schema"])
     for field in ("tools", "tool_choice", "gateway_task", "request_kind"):
         clean_body.pop(field, None)
+    suffix = "\n\n" + (_SUMMARY_FIDELITY if alias else COMPACTAO_GUIA)
+    if spec:
+        suffix += "\n\nRetorne somente JSON valido, sem Markdown nem texto adicional."
+        suffix += (_json_schema_prompt_block(spec, exact=True) if spec["type"] == "json_schema"
+                   else " O JSON deve ser um unico objeto.")
     try:
         prompt, _tools, items = await build_prompt(
-            clean_body, protocol, compaction=True)
+            clean_body, protocol, compaction=True, suffix=suffix)
     except ValueError:
         raise _SummaryError("invalid_summary_context") from None
-    prompt += "\n\n" + (_SUMMARY_FIDELITY if alias else COMPACTAO_GUIA)
-    if spec:
-        prompt += "\n\nRetorne somente JSON valido, sem Markdown nem texto adicional."
-        prompt += (_json_schema_prompt_block(spec, exact=True) if spec["type"] == "json_schema"
-                   else " O JSON deve ser um unico objeto.")
     result["input_tokens"] = _input_usage_estimate(prompt, [], items)
     pool: ConnPool = state["pool"]
     lock = state.setdefault("conv_locks", {}).setdefault(
@@ -8066,8 +8159,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                             r0.get("previous_failure") == previous_failure)
             session_id = r0["session_id"]
             pre_text = known[-1].get("pre_text") or ""
-            to_send = [(r["invoke_id"], tr["text"])
+            # Keep raw receipts intact for timeout and evidence checks above.
+            to_send = [(r["invoke_id"], ("[tool_result is_error=true]\n"
+                        if tr.get("is_error") else "") + tr["text"])
                        for r, tr in zip(inv_recs, tool_results) if r]
+            background = _trailing_background(body.get("messages"))
+            if background and to_send:
+                ident, output = to_send[-1]
+                to_send[-1] = (ident, output + background)
             print(f"[{_now()}] [round] tool_results={[i[:8] for i, _ in to_send]} "
                   f"session={session_id[:8]} conn={r0['key'][:16]}", flush=True)
             result["input_tokens"] = _continuation_input_estimate(
@@ -11600,12 +11699,28 @@ async def count_tokens(request: Request):
     if not isinstance(body, dict):
         return _anth_err(400, "body invalido: objeto esperado",
                          "invalid_request_error")
+    # Count without resolving URLs, decoding media, or clipping the input to
+    # the outbound prompt budget. Include tool registration in the estimate.
     parts: list[str] = []
+    items = []
     _collect_text_blocks(body.get("system"), parts)
     for msg in body.get("messages") or []:
-        if isinstance(msg, dict):
-            _collect_text_blocks(msg.get("content"), parts)
-    return {"input_tokens": estimate_tokens("\n".join(parts))}
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        _collect_text_blocks(content, parts)
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("image", "audio", "document"):
+                    source = block.get("source")
+                    if isinstance(source, dict):
+                        items.append({"type": block["type"], "mime_type": source.get("media_type"),
+                                      "data_base64": source.get("data")})
+    if AGENT_DISCIPLINE_ENABLED:
+        parts.extend([AGENT_DISCIPLINE, TURN_REMINDER])
+    raw_tools = body.get("tools")
+    tools = bridge.normalize_tools_anthropic(raw_tools if isinstance(raw_tools, list) else [])
+    return {"input_tokens": _input_usage_estimate("\n".join(parts), tools, items)}
 
 
 # ---------------- infra ----------------

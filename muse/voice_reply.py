@@ -4,6 +4,7 @@ import json
 from contextlib import aclosing, asynccontextmanager
 
 from .client import MuseClient, detect_promise, _done_is_commentary
+from .turn_policy import pending_file_work
 
 
 async def _speak(client, text, send):
@@ -71,7 +72,7 @@ async def _answer(ws, client, session, transcript, spoken):
                     raise ValueError
                 completed = True
     text = text.strip()
-    if not completed or not text or detect_promise(text):
+    if not completed or not text or detect_promise(text) or pending_file_work(text):
         raise ValueError
     if not spoken:
         await ws.send_json({"type": "reply", "text": text})

@@ -1146,6 +1146,18 @@ def flatten(norm: list[dict], tools_by_id: dict | None = None,
     return result
 
 
+def _keep_edges(text: str, budget: int) -> str:
+    """Preserve the start of an instruction and its most recent constraints."""
+    if len(text) <= budget:
+        return text
+    marker = "\n[… omitted …]\n"
+    if budget <= len(marker) + 2:
+        return text[:budget]
+    available = budget - len(marker)
+    head = (available + 1) // 2
+    return text[:head] + marker + text[-(available - head):]
+
+
 def _flatten(norm: list[dict], tools_by_id: dict | None = None,
              max_chars: int = 500_000,
              stats: dict | None = None, *, summary: bool = False) -> str:
@@ -1230,7 +1242,7 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
             if len(sys_text) + 2 + reserve > max_chars:
                 raise ValueError("summary instructions exceed context")
         sys_budget = max(0, max_chars - 2 - reserve)
-        sys_keep = sys_text[:sys_budget]
+        sys_keep = _keep_edges(sys_text, sys_budget)
         body_budget = max(0, max_chars - len(sys_keep) - 2)
     elif sys_text:
         return sys_text[:max_chars]
@@ -1241,13 +1253,48 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
             raise ValueError("summary instructions exceed context")
     instruction = body_clean[-1] if body_clean else ""
     real_parts = body_clean[:-1]
+    if summary and len(real_parts) > 1:
+        # The last request and protocol footer are indivisible. Reserve a
+        # visible gap *before* filling the rest with recent evidence.
+        contract = "\n\n".join((real_parts[-1], instruction))
+        room = body_budget - len(contract) - 2
+        gap = "[Earlier conversation omitted in part; do not infer missing results.]"
+        if room < len(gap):
+            if room >= len("[omitted]"):
+                contract = "[omitted]\n\n" + contract
+            elif room >= 1:
+                contract = "…\n\n" + contract
+            if stats is not None:
+                stats["summary_omitted"] = True
+            return "\n\n".join(filter(None, (sys_keep, contract)))
+        room -= len(gap)
+        earlier = real_parts[:-1]
+        recent = []
+        while earlier and len(earlier[-1]) + 2 <= room:
+            block = earlier.pop()
+            room -= len(block) + 2
+            recent.append(block)
+        opening = ""
+        if (len(earlier) > 1 and earlier[0].startswith("[user]\n")
+                and len(earlier[0]) + 2 <= room // 2):
+            opening = earlier[0]
+            room -= len(opening) + 2
+        if earlier:
+            # Keep the role with the suffix: a tool output must never look
+            # like a new user instruction after truncation.
+            block = earlier[-1]
+            label, sep, content = block.partition("\n")
+            count = room - len(label) - len("\n…") - 2
+            if sep and count > 0:
+                recent.append(label + "\n…" + content[-count:])
+        return "\n\n".join(filter(None, (sys_keep, opening, gap, *reversed(recent), contract)))
     kept: list[str] = []
     if body_budget > 0:
         instr_cost = len(instruction) + 2 if instruction else 0
         real_budget = body_budget - instr_cost
         if real_budget <= 0 and real_parts:
             # Sem espaco para instrucao + fala: a fala recente vence.
-            kept = [real_parts[-1][-body_budget:]]
+            kept = [_keep_edges(real_parts[-1], body_budget)]
             instruction = ""
         else:
             used = 0
@@ -1258,19 +1305,9 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
                     used += sep + len(p)
                 else:
                     if not kept and real_budget > 0:
-                        kept.append(p[-real_budget:])
+                        kept.append(_keep_edges(p, real_budget))
                     break
             kept.reverse()
-            if summary and len(kept) < len(real_parts):
-                # A large intermediate block can leave room for the opening
-                # request. Never evict recent evidence or split the contract.
-                gap = "[Earlier conversation omitted in part; do not infer missing results.]"
-                remaining = real_budget - used - len(gap) - 2
-                if remaining >= 0:
-                    kept.insert(0, gap)
-                    opening = real_parts[0]
-                    if opening.startswith("[user]\n") and len(opening) + 2 <= remaining:
-                        kept.insert(0, opening)
             if instruction:
                 kept.append(instruction)
     body_keep = "\n\n".join(kept)[:body_budget]
@@ -1597,8 +1634,11 @@ def trailing_tool_results_anthropic(messages: list) -> list[dict]:
         fala_real = False
         for b in content:
             if isinstance(b, dict) and b.get("type") == "tool_result":
-                out.append({"id": b.get("tool_use_id", ""),
-                            "text": _anthropic_inner_to_text(b.get("content"))})
+                result = {"id": b.get("tool_use_id", ""),
+                          "text": _anthropic_inner_to_text(b.get("content"))}
+                if b.get("is_error") is True:
+                    result["is_error"] = True
+                out.append(result)
             elif (isinstance(b, dict) and b.get("type") == "text"
                     and _synthetic_text(str(b.get("text", "")))):
                 continue  # system-reminder etc junto do result: ok

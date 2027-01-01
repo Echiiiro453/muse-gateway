@@ -211,6 +211,7 @@ def _strip_non_prose(text: str, *, inline: str = " ") -> str:
 
 
 _WAIT_NOTICE = re.compile(
+    r"(?:obrigad[oa]|um momento,? por favor|já volto|thanks|thank you)[.!…]*|"
     r"(?:(?:(?:isso|isto|essa operação)\s+)?(?:pode|vai)\s+(?:levar|demorar)\s+"
     r"(?:um pouco|um instante|(?:alguns|uns|\d+)\s+(?:segundos|minutos))"
     r"|(?:por favor,?\s+)?aguarde(?:\s+(?:um instante|um momento|um pouco))?"
@@ -449,6 +450,8 @@ def _file_operation(text: str) -> bool:
 
 
 def pending_file_work(text: str) -> bool:
+    if _COPY_COMMITMENT.search(text):
+        return True
     last, _ = _last_sentence_with_punct(_strip_non_prose(text, inline=" <code> "))
     return file_announcement_pt(last)
 
@@ -459,6 +462,8 @@ _FILES_PT = r"(?:(?:os?|as?)\s+)?(?:arquivos?|pastas?|diretórios?|lotes?|cópia
 _BATCH_PT = r"(?:em\s+)?(?:lotes?|partes?|blocos?)(?:\s+(?:menores|pequenos|de\s+\d+))?"
 _DOCUMENT_PT = r"(?:[ií]ndices?|relat[oó]rios?|manifestos?|invent[aá]rios?|checksums?)"
 _FILE_STEP_PT = re.compile(
+    r"(?:já já (?:eu )?copio|partindo (?:agora )?para a cópia (?:de|dos|das))\s+"
+    + _FILES_PT + r"(?: (?:para|pra) (?:a |uma )?pasta(?: nova)?)?[.!…]*|"
     r"(?:(?:agora|em seguida|depois)[,:]?\s+(?:(?:os?|as?)\s+)?"
     + _DOCUMENT_PT + r"(?:\s+e\s+(?:os?\s+)?" + _DOCUMENT_PT + r")?"
     r"(?:\s+(?:para|pra) (?:voc[eê] )?(?:achar|localizar|encontrar|consultar)"
@@ -516,6 +521,25 @@ def _implicit_file_step(text: str, user: str) -> bool:
     return bool(_FILE_STEP_PT.fullmatch(scope[0]))
 
 
+_COPY_COMMITMENT = re.compile(
+    r"(?:^|(?<=[.!?])\s+)agora é só copiar " + _FILES_PT +
+    r"(?: para a pasta nova)?\.\s+vou fazer isso já[.!…]*\s*$", re.I)
+_COURTESY = re.compile(r"^(?:claro|entendido|sure|of course)[,!:.]\s+", re.I)
+_DEFERRED = re.compile(
+    r"^i(?: will|['’]ll)\s+(?:not|never)\b|"
+    r"\b(?:if you (?:approve|authorize|allow)|when you approve|"
+    r"mas não (?:agora|tenho permissão)|só (?:se|quando) você (?:aprovar|autorizar))\b", re.I)
+_SHORT_PROGRESS = re.compile(
+    r"(?:um instante,? estou pesquisando|só um segundo,? já te respondo|"
+    r"(?:estou )?(?:verificando|analisando|analisarei) (?:o |os )?(?:arquivos?|logs?|testes?)"
+    r"(?: agora)?|checking (?:the )?(?:file|log|tests?) now|"
+    r"voy a (?:revisar|verificar) (?:el )?(?:archivo|registro)(?: ahora)?)[.!…]*", re.I)
+
+
+def progress_notice(text: str) -> bool:
+    return bool(_SHORT_PROGRESS.fullmatch(text.strip()) or _COPY_COMMITMENT.fullmatch(text.strip()))
+
+
 def detect_promise(text: str) -> bool:
     """Return True if the last relevant sentence announces a pending action.
 
@@ -531,6 +555,11 @@ def detect_promise(text: str) -> bool:
         return False
     if "?" in punct or last.endswith("?"):
         return False
+    last = _COURTESY.sub("", last, count=1)
+    if _DEFERRED.search(last):
+        return False
+    if progress_notice(last):
+        return True
     if _COPY_CONDITION_PT.match(last):
         return False
     if file_locale.step(last) == "copy" or ("`" in text and file_locale.step(
@@ -648,13 +677,26 @@ _NO_CHANGES = re.compile(
     r"(?:altere|modifique)\b)|(?:somente|apenas)\s+leitura|read-only)\b", re.I)
 
 
-def changes_forbidden(user: str) -> bool:
+def _current_restrictions(user: str) -> str:
     prompt = file_locale.restriction_text(user or "", _strip_non_prose(user or ""))
+    # Only remove an explicitly revoked, historical clause. A generic
+    # "autorizo" must never cancel a separate restriction in the same request.
+    prompt = re.sub(
+        r"(?:^|(?<=[.!;]))\s*(?:a restrição de somente leitura foi (?:removida|revogada)|"
+        r"revogo (?:a )?restrição de somente leitura|"
+        r"the read-only restriction has been lifted)[.!;]\s*"
+        r"(?=(?:agora )?(?:autorizo (?:a edição|alterações|o uso de ferramentas)|"
+        r"i authorize (?:edits|changes|tool use))\b)", " ", prompt)
+    return re.sub(r"^após (?:a )?minha aprovação anterior,\s*(?=execute agora\b)", "", prompt)
+
+
+def changes_forbidden(user: str) -> bool:
+    prompt = _current_restrictions(user)
     return bool(_NO_CHANGES.search(prompt) or file_locale.READ_ONLY.search(prompt))
 
 
 def requires_permission(user: str, answer: str) -> bool:
-    prompt = file_locale.restriction_text(user or "", _strip_non_prose(user or ""))
+    prompt = _current_restrictions(user)
     reply = file_locale.normalize(_strip_non_prose(answer or ""))
     return bool(_NO_ACTION.search(prompt) or _NO_CHANGES.search(prompt) or
                 file_locale.READ_ONLY.search(prompt) or file_locale.NO_EXEC.search(prompt) or

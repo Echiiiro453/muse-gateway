@@ -5,6 +5,13 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.0] - 2027-01-01
+
+- Compactação: uma conexão temporária extra, exclusiva para resumos quando as vagas estão ocupadas, sem registro de ferramentas. O corte preserva a instrução final e reserva espaço para indicar omissões e manter o fim de evidências extensas.
+- Autorizações: notificações de tarefas não substituem o pedido do usuário. A política distingue restrições revogadas explicitamente de restrições ainda ativas, recusas e condições.
+- Retomada: novos casos de anúncios informais após ferramentas, preservação de diagnósticos, filtros de voz e web, JSON estrito e proteção contra vereditos citados.
+- Contexto: pedidos repetidos e fragmentos iniciais de assistente em Responses, erros de ferramenta Anthropic e estimativa de tokens antes do corte incluindo ferramentas.
+
 ## [0.10.4] - 2027-01-01
 
 - Corrigido o registro de parâmetros `array` em ferramentas como `AskUserQuestion`, `question` e `TodoWrite` (#15). Listas usam o código nativo 6 e objetos continuam com 5. O Gateway preserva listas aninhadas e rejeita objetos no lugar de listas declaradas antes de encaminhar a chamada ao cliente.

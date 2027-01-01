@@ -664,7 +664,11 @@ def responses_request_to_openai(body) -> dict:
     if prev_id is not None and not isinstance(prev_id, str):
         raise ValueError("previous_response_id deve ser string")
     if prev_id:
-        if has_history:
+        # An assistant/tool fragment at the beginning is a continuation,
+        # not a complete replay. Keep the originating user request.
+        first_role = next((m.get("role") for m in messages
+                           if m.get("role") not in ("system", "developer")), None)
+        if has_history and first_role == "user":
             _log("previous_response_id ignorado: input ja traz history")
         else:
             stored = _lookup_response(prev_id)
@@ -677,7 +681,8 @@ def responses_request_to_openai(body) -> dict:
             # duplicar turno: mensagem convertida identica a uma ja
             # guardada (role+content+ids) e descartada do merge, com
             # contagem (repeticao legitima alem da guardada fica).
-            # Ambiguo (mesmo texto de novo) resolve para NAO duplicar.
+            # The final user request is a new turn even if its text repeats
+            # ("continue"). Deduplicate only the replayed history before it.
             # Mensagem nova de verdade nao casa com o guardado e entra
             # normalmente: o incremental puro segue funcionando.
             def _sig(m):
@@ -691,7 +696,10 @@ def responses_request_to_openai(body) -> dict:
             for m in stored:
                 remaining[_sig(m)] = remaining.get(_sig(m), 0) + 1
             converted = []
-            for m in messages:
+            for index, m in enumerate(messages):
+                if index == len(messages) - 1 and m.get("role") == "user":
+                    converted.append(m)
+                    continue
                 sig = _sig(m)
                 if remaining.get(sig, 0) > 0:
                     remaining[sig] -= 1
