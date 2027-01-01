@@ -18,7 +18,8 @@ Você precisa de uma sessão ativa do Muse e de um **arquivo privado de cookies 
 | Ambiente | Por onde começar |
 | --- | --- |
 | Windows | Abra [Muse.cmd](Muse.cmd) na pasta extraída. Clique em **Procurar** → selecione os cookies → **Iniciar**. [Guia do Windows](docs/muse-facil.md) |
-| Linux ou macOS | Siga os comandos abaixo com Python 3.11+ e pip. |
+| Linux | [Instalação rápida](docs/pt-BR/setup.md#linux): `bash install.sh --cookies "$HOME/cookies-muse.txt" --start` |
+| macOS | Siga os comandos abaixo com Python 3.11+ e pip. |
 | Docker Compose | [Monte o arquivo de cookies, inicie o serviço e confira a conexão](docs/pt-BR/setup.md#docker-compose). |
 
 ```bash

@@ -18,7 +18,8 @@ You need an active Muse session and a **private Netscape cookie file** for that 
 | Environment | Start here |
 | --- | --- |
 | Windows | Open [Muse.cmd](Muse.cmd) from the extracted project. Select **Procurar** → your cookie file → **Iniciar**. [Windows guide](docs/muse-facil.md) (PT-BR) |
-| Linux or macOS | Follow the commands below with Python 3.11+ and pip. |
+| Linux | [Quick install](docs/en/setup.md#linux): `bash install.sh --cookies "$HOME/cookies-muse.txt" --start` |
+| macOS | Follow the commands below with Python 3.11+ and pip. |
 | Docker Compose | [Mount the cookie file, start the service and check readiness](docs/en/setup.md#docker-compose). |
 
 ```bash

@@ -5,6 +5,10 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.10] - 2027-01-01
+
+- Linux: `install.sh` instala dependências em ambiente virtual do usuário, cria `~/.local/bin/muse-gateway`, mantém o estado fora do projeto e permite iniciar com `--start`. `--rtc` inclui as dependências opcionais de voz.
+
 ## [0.11.9] - 2027-01-01
 
 - Bloqueia chamadas enquanto o usuário pede para aguardar confirmação em português ou inglês, inclusive após checkpoint. Reconhece revogações explícitas de somente leitura seguidas de autorização para editar os arquivos.

@@ -22,6 +22,25 @@ py -3.11 -m venv .venv
 
 Troque `-3.11` pela versão instalada, se necessário. Em outro terminal, execute `.\.venv\Scripts\python.exe scripts\watchdog.py --verbose`. O resultado esperado começa com `[watchdog] ok`.
 
+## Linux
+
+Com Bash, GNU coreutils e Python 3.11+ com `venv`, execute na pasta extraída como usuário comum. No Debian/Ubuntu, se necessário, instale `sudo apt install python3 python3-venv`. Ajuste o caminho para seu arquivo Netscape:
+
+```bash
+bash install.sh --cookies "$HOME/cookies-muse.txt" --start
+```
+
+O instalador restringe o arquivo a `600` e salva apenas seu caminho em `~/.config/muse-gateway/cookies.path`. Mantenha o arquivo e a pasta do código no lugar. Sem `--start`, instala sem iniciar. Use `--rtc` para incluir as dependências opcionais de voz. Para iniciar novamente, use `~/.local/bin/muse-gateway`. Pare com Ctrl+C. O servidor escuta em `127.0.0.1:18081`; para trocar a porta use `PORT=18082 ~/.local/bin/muse-gateway`.
+
+Em outro terminal, com as configurações padrão, confira a prontidão:
+
+```bash
+export MUSE_STATE_DIR="$HOME/.local/state/muse-gateway"
+"$HOME/.local/share/muse-gateway/venv/bin/python" scripts/watchdog.py --verbose
+```
+
+A chave fica em `~/.local/state/muse-gateway/gateway-api-key.txt`. `MUSE_COOKIES`, `MUSE_STATE_DIR` e `MUSE_API_KEY` têm prioridade sobre os padrões. Para atualizar, pare o processo e rode `bash install.sh` na nova pasta. O ambiente virtual em `~/.local/share/muse-gateway/venv` é reutilizado e a chave e o caminho dos cookies são preservados. Se já usa a instalação manual, indique o diretório de estado anterior em `MUSE_STATE_DIR` antes de iniciar.
+
 ## Linux e macOS
 
 Use Python 3.11+ com pip e `venv`. Ajuste o caminho e restrinja o acesso ao arquivo antes de iniciar:
