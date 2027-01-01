@@ -1,11 +1,10 @@
-Muse Gateway • Assistente para Windows
+Muse Gateway | Windows
 
-Este pacote acrescenta um assistente ao projeto existente.
+Você precisa de Python 3.11 ou superior com pip e Tcl/Tk e de uma sessão
+ativa do Muse. O serviço remoto processa suas mensagens.
 
-1. Extraia o ZIP na raiz de uma cópia do Muse Gateway.
-   Muse.cmd e server.py devem ficar lado a lado.
+1. Extraia o projeto. Muse.cmd e server.py devem ficar lado a lado.
 2. Abra Muse.cmd com dois cliques.
-   A versão em código-fonte usa Python 3.11+ com pip e Tcl/Tk.
 3. Clique em Procurar, escolha o .txt privado de sua própria sessão
    em formato Netscape e clique em Iniciar.
 4. Aguarde “Conectado ao Muse”. Para utilizar o OpenCode,
@@ -15,12 +14,11 @@ Se o gateway já estiver rodando, aguarde a tarefa atual terminar antes
 de testar na mesma porta. Para um teste separado, use outra cópia do
 projeto com porta e diretório de estado próprios.
 
-Para o mantenedor
-- O guia docs/muse-facil.md explica o que é gravado no computador.
-- Os atalhos existentes e os READMEs já estão integrados neste repositório.
-- O fluxo manual em .github/workflows gera o portátil em um executor
-  Windows. Revise e valide a compilação antes de publicar.
-- O programa não toca no código de server.py ou muse/client.py.
-- Os testes rodam com o comando abaixo a partir da raiz do projeto.
+Guarde os cookies fora do projeto. Nunca compartilhe os cookies,
+a chave do Gateway, os arquivos de estado ou URLs de mídia privadas.
 
-.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_muse_facil.py" -v
+Ajuda
+- README.pt-BR.md: visão geral e primeiros passos.
+- docs/muse-facil.md: instalação e diagnóstico no Windows.
+- docs/pt-BR/clients.md: OpenCode, Claude Code, Codex e Python.
+- docs/README.md: índice da documentação.

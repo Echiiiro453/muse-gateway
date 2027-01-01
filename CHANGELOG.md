@@ -5,6 +5,12 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.10.3] - 2027-01-01
+
+- Páginas iniciais em inglês e português com [guias por assunto](docs/README.md), exemplos de clientes, mídia, voz e diagnóstico. Os relatórios e patches antigos ficam no [arquivo histórico](docs/archive/README.md).
+- Exemplo de ferramenta com catálogo fictício e configuração do OpenCode V1 por referência à variável de ambiente. Corrigida a documentação dos limites de anexos e do acesso à mídia.
+- [Guia de contribuição](CONTRIBUTING.md), formulários de issues, modelo de pull request e testes de navegação e exemplos.
+
 ## [0.10.2] - 2026-12-31
 
 - Corrige a capitalização de ferramentas no Claude Code e nos demais adaptadores (#12). O Gateway usa os nomes do pedido atual, prioriza o ID exato e só aceita variações de caixa sem ambiguidade. Chamadas fora da lista autorizada são rejeitadas.
@@ -108,7 +114,7 @@ versionamento SemVer.
   32 consumidores com pool de 6 (mesma conversa serializa, pico 1).
 - Base de funcionalidades validada em `1fa2523`: 2004 testes passaram,
   4 skips no Windows; carga simulada de 1000 pedidos sem erros; CI 8/8.
-  Detalhes e limites em `docs/AUDITORIA-NOITE-PUBLICACAO.md`.
+  Detalhes e limites na [auditoria de publicação](docs/archive/stability/AUDITORIA-NOITE-PUBLICACAO.md).
 
 ## [0.7.0] — 2026-12-18
 
@@ -168,7 +174,7 @@ via tunnel Noise + protobuf, sem browser automático em runtime.
   fail-closed; API key nunca em stdout.
 - Hardening adversarial de presence/media/auth (denylist, cache,
   validação de traversal, CSP sandbox p/ SVG).
-- Limitações documentadas em `docs/PENDENCIAS.md` (LIMITACOES) e
+- Limitações documentadas no [histórico de pendências](docs/archive/reviews/PENDENCIAS.md) (LIMITACOES) e
   `docs/SECURITY.md`.
 
 ### Observabilidade e operação

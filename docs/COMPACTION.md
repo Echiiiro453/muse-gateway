@@ -1,4 +1,4 @@
-# Compactacao isolada
+# Compactação isolada
 
 Pedidos de resumo/compactacao podem rodar em uma rota isolada para nao
 interferir em um turno principal que ainda aguarda `tool_result`. A rota
@@ -305,8 +305,9 @@ o retorno ao modelo da sessão se o agente não for resolvido.
 
 ## Verificação reproduzível da revisão P0
 
-**Validação da correção de Responses:** [delta, manifesto atualizado e execuções](P0-42765a8c.md).
-O [auditor](auditar_p0_42765a8c.py) aceita `check`, `core`, `matrix`, `suite` e `probe`.
+Para executar os auditores originais, consulte as [instruções do arquivo histórico](archive/README.md).
+**Validação da correção de Responses:** [delta, manifesto atualizado e execuções](archive/compaction/P0-42765a8c.md).
+O [auditor](archive/compaction/auditar_p0_42765a8c.py) aceita `check`, `core`, `matrix`, `suite` e `probe`.
 O teste `test_responses_response_format_requires_alias` compara os mesmos campos
 com e sem alias, em HTTP e SSE.
 
@@ -319,11 +320,11 @@ precisão decimal, incluindo Chat Completions, Responses e Messages em HTTP e SS
 O núcleo passou com 93 testes e 27 subtestes. Os quatro testes pulados
 na suíte dependem de permissões de symlink ou de modos POSIX no Windows.
 
-[Saídas completas, IDs individuais, manifesto e conferência reproduzível](VALIDACAO-P0-ATUAL.md)
+[Saídas completas, IDs individuais, manifesto e conferência reproduzível](archive/compaction/VALIDACAO-P0-ATUAL.md)
 
-[Diff da implementação e dos testes, com reconstrução do manifesto](P0-6373062f.md)
+[Diff da implementação e dos testes, com reconstrução do manifesto](archive/compaction/P0-6373062f.md)
 
-[Auditoria 9a1a4978: comparação com o checkout, saídas das sondas e versão do Desktop](AUDITORIA-P0-9a1a4978.md)
+[Auditoria 9a1a4978: comparação com o checkout, saídas das sondas e versão do Desktop](archive/compaction/AUDITORIA-P0-9a1a4978.md)
 
 ```text
 2026-12-27T12:08:08.685253+00:00
@@ -340,7 +341,7 @@ exit = 0
 SHA-256 de `server.py`: `43be1674a8e8549bfa0362f8bf8465045bffd1c3212a29f503ee3c48a5ebca1d`.
 SHA-256 de `tests/test_compaction_http.py`: `0799e3ffc86137b1bb09109058a4e45f8f0e94a1a5df287e3e780cc6fd678ca5`.
 O manifesto dos 25 arquivos conferidos permaneceu idêntico antes e depois
-de cada comando. A [reprodução inicial](PROVA-P0-f2afc797.md) documenta
+de cada comando. A [reprodução inicial](archive/compaction/PROVA-P0-f2afc797.md) documenta
 os 79 casos da referência com o apêndice A. O núcleo atual inclui mais
 dois casos de isolamento e doze do assistente.
 

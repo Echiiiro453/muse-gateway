@@ -1,0 +1,49 @@
+name: Bug report / Relatar erro
+description: Report a reproducible problem with Muse Gateway. English or Portuguese.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Public issue. Never paste credentials, cookies, logs, private URLs or real messages.
+        Não envie dados pessoais, chaves, cookies, logs ou conversas reais.
+        [Report security issues privately](https://github.com/Echiiiro453/muse-gateway/blob/main/SECURITY.md#reporting-a-vulnerability).
+  - type: input
+    id: version
+    attributes:
+      label: Gateway version / Versão
+      description: Use the version field from /healthz or a commit ID.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, installation and client / Ambiente e cliente
+      placeholder: "Windows 11, Python 3.13, Claude Code 2.x"
+    validations:
+      required: true
+  - type: input
+    id: interface
+    attributes:
+      label: Endpoint and mode / Rota e modo
+      placeholder: "POST /v1/messages, stream=true"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / Como reproduzir
+      description: Use synthetic data. Use apenas dados fictícios.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual results / Resultado esperado e observado
+      description: Include HTTP status and a short, redacted error if relevant.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy / Privacidade
+      options:
+        - label: I removed secrets and private data. Removi os segredos e dados privados.
+          required: true

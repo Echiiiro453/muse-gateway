@@ -242,6 +242,28 @@ def _make_anthropic(api_key: str = TEST_API_KEY):
 # ======================================================================
 
 
+def test_documented_tool_example(gateway_env, monkeypatch, capsys):
+    """Run the published example through the SDK and ASGI without a network."""
+    import runpy
+    from fastapi.testclient import TestClient
+    openai = pytest.importorskip("openai")
+    sdk = openai.OpenAI
+
+    def local_sdk(**kwargs):
+        return sdk(http_client=TestClient(server.app), **kwargs)
+
+    monkeypatch.setattr(openai, "OpenAI", local_sdk)
+    monkeypatch.setenv("MUSE_API_KEY", TEST_API_KEY)
+    gateway_env.chat_script.append(_invoke_events("example", "lookup_price", {"sku": "ABC-123"}))
+    gateway_env.continue_script.append(_text_events("The demo price is USD 12.50."))
+    script = Path(__file__).resolve().parents[1] / "docs/exemplos/tool_call.py"
+    runpy.run_path(str(script), run_name="__main__")
+    assert len(gateway_env.recorded_chats) == 1
+    assert len(gateway_env.recorded_continues) == 1
+    assert gateway_env.recorded_continues[0]["invoke_results"] == [("example", "USD 12.50")]
+    assert "The demo price is USD 12.50." in capsys.readouterr().out
+
+
 def test_openai_models_list(gateway_env):
     _, client = _make_openai()
 

@@ -40,11 +40,11 @@ Este é um inventário das pendências conhecidas após leitura do código e do 
 
 - [Plano detalhado de Goals](PLANO-GOALS-PENDENCIAS.md): detalhamento de G01–G12.
 - [Backlog histórico](PENDENCIAS.md): resultados anteriores e decisões por ciclo.
-- [Estado de tarefas](TASK_STATE.md): contrato `gateway_task`.
-- [Compactação](COMPACTION.md): rota isolada.
-- [Operação Windows](muse-facil.md).
-- [Modelo de segurança](SECURITY.md).
-- [Backup e restore de estado](BACKUP-RESTORE.md).
+- [Estado de tarefas](../../TASK_STATE.md): contrato `gateway_task`.
+- [Compactação](../../COMPACTION.md): rota isolada.
+- [Operação Windows](../../muse-facil.md).
+- [Modelo de segurança](../../SECURITY.md).
+- [Backup e restore de estado](../../BACKUP-RESTORE.md).
 - [Evidências da revisão após `5dfed77`](VALIDACAO-5dfed77.md).
 
 O backlog histórico contém descrições antigas de problemas seguidas de notas de correção. Não usar uma frase antiga isolada para concluir que o bug continua aberto.

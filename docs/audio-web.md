@@ -1,4 +1,6 @@
-# Áudio e extração de links — 0.10.0
+# Áudio e extração de links
+
+[Documentação](README.md) · [Anexos, MP4 e consultas web](pt-BR/media.md) · [Voz ao vivo](realtime.md)
 
 Use a chave do Gateway no header `Authorization: Bearer …`. Os dados enviados
 para síntese, chat e transcrição são processados pelo provedor. As conversas

@@ -1,6 +1,6 @@
 # Segurança e modelo de ameaças
 
-Este documento complementa o `SECURITY.md` da raiz, com foco no contexto do modelo, na proteção da memória da conta e nos riscos operacionais de exposição do gateway.
+Este documento complementa a [política de segurança](../SECURITY.md), com foco no contexto do modelo, na proteção da memória da conta e nos riscos operacionais de exposição do Gateway. [Comunique vulnerabilidades em privado](../SECURITY.md#reporting-a-vulnerability).
 
 ## Modelo de ameaças do operador
 
@@ -75,4 +75,5 @@ Essa proteção não é garantia absoluta. É defesa em nível de prompt: um mod
 - A memória guardada e injetada pelo backend, fora do controle do gateway, incluindo o que outras conversas da conta gravarem nela.
 - Links externos que o modelo emita no texto: só as URLs de mídia da VM são validadas e reescritas; o restante do texto não é filtrado.
 - Retomada por prefixo sem identificador de usuário: conversas distintas com mesmo sistema e primeira mensagem podem cair na mesma sessão; o gateway apenas registra um aviso de segurança no log.
-- As limitações já aceitas em [PENDENCIAS.md](PENDENCIAS.md), na seção de limitações: Windows ignora a permissão restrita de arquivo e herda a ACL do diretório; a gravação de cookies não tem trava entre processos; o cliente de keepalive não tem trava de concorrência; e o smoke test local aceita o nome localhost, com risco teórico se o arquivo de hosts for adulterado. Sobre transporte: queda SEM emissão observável pode ser repetida sem efeito; queda COM emissão parcial já sinaliza término incompleto (`delta.stream_truncated`, VISTORIA-01 onda 2) — não há garantia de entrega única (exactly-once) para geração possivelmente aceita pelo backend antes da queda.
+- Chamadas diretas transmitem áudio à Meta inclusive durante pausas. O provedor pode manter histórico. Consulte o [guia de voz](realtime.md) antes de habilitar a função.
+- Consulte o [registro histórico de limitações](archive/reviews/PENDENCIAS.md). No Windows, restrinja a ACL do diretório. Não compartilhe arquivos de cookies entre processos. Uma queda após o envio ao provedor pode deixar o resultado incerto. Confira o destino antes de repetir uma operação.

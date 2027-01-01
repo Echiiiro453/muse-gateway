@@ -496,7 +496,7 @@ revisão e subagentes. Uma configuração nova já escolhe o alias para resumos.
 A V1 continua usando `provider` e `options`, sem o agente V2.
 
 Se já existe JSON ou JSONC, o assistente grava um fragmento separado
-`muse-v2-*.exemplo.jsonc` ([exemplo completo](../opencode-v2.example.jsonc)).
+`muse-v2-*.exemplo.jsonc` ([exemplo completo](../../../opencode-v2.example.jsonc)).
 Na V2, o assistente verifica `agents.compaction.model` nos arquivos `opencode.json`,
 `opencode.jsonc`, `config.json` e `config.jsonc` da pasta selecionada. A janela e
 o fragmento exibem **CONFLITO DETECTADO** quando encontram uma seleção fora de

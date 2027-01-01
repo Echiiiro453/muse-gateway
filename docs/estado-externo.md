@@ -6,12 +6,9 @@ Sem o novo comando, servidor, Docker e portátil mantêm os caminhos anteriores.
 
 ## Antes de escolher a origem
 
-Nesta instalação, a inspeção somente leitura do processo que escutava em 18081
-mostrou: raiz do projeto para `sessions.json`, chave, `cookies-muse.txt` e
-`responses_store.db`; cache em `%LOCALAPPDATA%\muse-gateway\media`. Não havia
-segundo estado em `%LOCALAPPDATA%\muse-gateway\state`. Isso é um retrato, não uma
-suposição para outras instalações. A tarefa do serviço chama o VBS, que chama
-`scripts\start_gateway.cmd`; o watchdog tem ação própria com `pythonw.exe`.
+Confira a instância ativa antes de copiar dados. O assistente, o serviço
+agendado e a versão portátil podem usar pastas de estado diferentes. Verifique
+também a ação do watchdog e o caminho configurado para o cache de mídia.
 
 | Entrada | Sem perfil | Com perfil |
 |---|---|---|
@@ -30,11 +27,12 @@ históricos plausíveis, pare e identifique o ativo: não some diretórios.
 
 ## Prévia sem copiar ou inicializar o serviço
 
-Exemplo em PowerShell **após a integração**, na raiz da instalação correta:
+Exemplo em PowerShell na raiz da instalação correta. Ajuste `$py` se o seu
+ambiente virtual estiver em outra pasta:
 
 ```powershell
 $root = (Get-Location).Path
-$py = (Resolve-Path '..\.venv\Scripts\python.exe').Path
+$py = (Resolve-Path '.\.venv\Scripts\python.exe').Path
 $tool = Join-Path $root 'scripts\estado_externo.py'
 $instance = Join-Path $env:LOCALAPPDATA 'muse-gateway\instances\principal'
 $state = Join-Path $instance 'state'

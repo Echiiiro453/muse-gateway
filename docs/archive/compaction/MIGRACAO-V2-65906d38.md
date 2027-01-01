@@ -3,7 +3,7 @@
 Estes exemplos pressupõem que `muse/muse` já funciona no Gateway correto.
 São recortes da configuração. Edite apenas os campos indicados no arquivo
 ativo. Para instalar o provedor do zero, consulte o
-[exemplo V2 completo](../opencode-v2.example.jsonc). Mantenha a V1 intacta.
+[exemplo V2 completo](../../../opencode-v2.example.jsonc). Mantenha a V1 intacta.
 
 1. Faça uma cópia do arquivo ativo. Confira também se há sobreposição de
    projeto ou outra configuração em `opencode.json`, `opencode.jsonc`,

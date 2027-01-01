@@ -36,10 +36,11 @@ Cada prova mostra um contrato:
 
 ## Imagem por URL e Base64 (exemplo fictício)
 
-Pedido com `response_format` `"url"`:
+Pedido com `response_format` `"url"` em Bash, com a [chave local no ambiente](pt-BR/setup.md#verificar-o-acesso):
 
 ```bash
-curl -X POST http://127.0.0.1:18081/v1/images/generations \
+curl --noproxy '*' -X POST http://127.0.0.1:18081/v1/images/generations \
+  -H "Authorization: Bearer $MUSE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"prompt":"um quadrado azul","size":"1024x1024","response_format":"url"}'
 ```

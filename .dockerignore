@@ -19,9 +19,21 @@ gateway-nodes*.json
 gateway-node*.json
 gateway-tokens.json
 sessions*.json
+gateway-tasks.json
+responses_store.db*
+presence-node.json
+media_map.json*
+metrics_history.jsonl*
+turns_journal.jsonl*
+watchdog_state.json
+watchdog.jsonl*
+**/*.key
+**/*.pem
+backups/
 
 # Logs e artefatos
 *.log
+*.log.old
 *.bak
 *.tmp
 probe*.json
@@ -31,3 +43,9 @@ docs/
 tests/
 .github/
 opencode.example.json
+opencode-v2.example.jsonc
+opencode.json
+opencode.jsonc
+.pytest_cache/
+dist/
+build/
