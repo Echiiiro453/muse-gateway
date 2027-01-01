@@ -10,15 +10,16 @@ from . import file_locale
 _ERROR = re.compile(
     r"^\s*(?:errors?\b|erros?\b|failed:|permission denied|permissão negada|"
     r"timeout\b|timed out\b|exit code[: ]+[1-9])", re.I)
-_RUNNERS = {"run_tests", "pytest", "shell", "bash", "powershell"}
+_SHELLS = {"shell", "bash", "powershell", "execute", "run_command", "terminal"}
+_RUNNERS = {"run_tests", "pytest"} | _SHELLS
 _NOT_RUNNERS = {"read", "read_file", "file_read", "glob", "grep", "list_files",
                 "edit_file", "write_file", "apply_patch"}
 
 
 _TIMEOUT_RESULT = re.compile(
-    r"^(?:(?:error|erro)\s*:\s*)?(?:(?:bash|shell|command|comando|process|tool)\s+)?"
+    r"^(?:(?:error|erro)\s*:\s*)?(?:the )?(?:(?:bash|shell|command|comando|process|operation|tool)\s+)?"
     r"(?:timed out|timeout|outcome_unknown|tempo limite (?:excedido|esgotado))"
-    r"(?:[.!:]|\s+(?:after|após|de|em)\s+\d|$)", re.I)
+    r"(?:[.!:]|\s+(?:expired|exceeded|ao copiar)\b|\s+(?:after|após|de|em)\s+\d|$)", re.I)
 _BASH_TIMEOUT = re.compile(
     r"(?:^|\n)<bash_metadata>\s*bash tool terminated command after exceeding "
     r"timeout\s+\d+\s*ms\s*</bash_metadata>\s*$", re.I)
@@ -26,18 +27,18 @@ _BASH_TIMEOUT = re.compile(
 
 def uncertain_timeout(tool, output):
     """Only a correlated tool receipt, never the model's explanation."""
-    if not isinstance(tool, str) or tool.casefold() not in {
-            "bash", "shell", "powershell", "write", "write_file", "edit",
+    if not isinstance(tool, str) or tool.casefold() not in _SHELLS | {
+            "write", "write_file", "edit",
             "edit_file", "apply_patch", "patch"} or not isinstance(output, str):
         return False
-    if len(output) <= 65536 and output.lstrip().startswith("{"):
+    if len(output) <= 1048576 and output.lstrip().startswith("{"):
         try:
             receipt = json.loads(output)
         except (ValueError, RecursionError):
             receipt = None
         if isinstance(receipt, dict) and (
                 receipt.get("timed_out") is True or
-                receipt.get("status") in ("timeout", "timed_out", "outcome_unknown")):
+                str(receipt.get("status")).casefold() in ("timeout", "timed_out", "outcome_unknown")):
             return True
     return bool(file_locale.timeout(output) or _TIMEOUT_RESULT.match(output[:512].strip()) or
                 _BASH_TIMEOUT.search(output[-1024:]))
@@ -52,10 +53,10 @@ def action_key(call):
 def timeout_key(call):
     """A label or a longer timeout does not make a shell command new."""
     args = call.get("arguments")
-    if (str(call.get("name")).casefold() in {"shell", "bash", "powershell"}
+    if (str(call.get("name")).casefold() in _SHELLS
             and isinstance(args, dict) and isinstance(args.get("command"), str)):
         args = {k: v for k, v in args.items() if k not in {"description", "timeout"}}
-        return action_key({"name": call["name"], "arguments": args})
+        return action_key({"name": call["name"].casefold(), "arguments": args})
     return action_key(call)
 
 
@@ -147,6 +148,8 @@ def batch_evidence(records):
     counts = []
     unknown = False
     for name, text in records:
+        if isinstance(name, str):
+            name = name.casefold()
         if name in _NOT_RUNNERS:
             continue
         if name not in _RUNNERS or not isinstance(text, str):

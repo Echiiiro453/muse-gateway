@@ -24,6 +24,10 @@ from pathlib import Path
 from typing import Optional
 
 import requests
+if __package__:
+    from .local_http import require_local
+else:
+    from local_http import require_local
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -134,6 +138,7 @@ def run_round(
             headers=headers,
             json=payload,
             stream=True,
+            allow_redirects=False,
             timeout=timeout_s,
         ) as resp:
             if resp.status_code != 200:
@@ -308,6 +313,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
 
     try:
+        require_local(args.url)
+    except ValueError:
+        print("Error: gateway URL must be loopback", file=sys.stderr)
+        return 2
+    try:
         api_key = load_api_key(args.key_file)
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -321,6 +331,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     results: list[RoundResult] = []
     with requests.Session() as session:
+        session.trust_env = False
         for idx in range(1, args.rounds + 1):
             result = run_round(
                 session=session,

@@ -22,6 +22,25 @@ py -3.11 -m venv .venv
 
 Replace `-3.11` with the installed Python version if necessary. Use `.\.venv\Scripts\python.exe scripts\watchdog.py --verbose` in a second terminal to verify.
 
+## Linux
+
+Run as a regular user from the extracted folder with Bash, GNU coreutils and Python 3.11+ with `venv`. On Debian/Ubuntu, install missing prerequisites with `sudo apt install python3 python3-venv`. Adjust the path to your Netscape cookie file:
+
+```bash
+bash install.sh --cookies "$HOME/cookies-muse.txt" --start
+```
+
+The installer sets the cookie file mode to `600` and records only its path in `~/.config/muse-gateway/cookies.path`. Keep the file and source directory in place. Omit `--start` to install only. Add `--rtc` for optional voice dependencies. Start again with `~/.local/bin/muse-gateway` and stop with Ctrl+C. The default address is `127.0.0.1:18081`. To change the port, run `PORT=18082 ~/.local/bin/muse-gateway`.
+
+Check readiness from a second terminal using the default settings:
+
+```bash
+export MUSE_STATE_DIR="$HOME/.local/state/muse-gateway"
+"$HOME/.local/share/muse-gateway/venv/bin/python" scripts/watchdog.py --verbose
+```
+
+The key is stored in `~/.local/state/muse-gateway/gateway-api-key.txt`. `MUSE_COOKIES`, `MUSE_STATE_DIR` and `MUSE_API_KEY` override the defaults. To update, stop the process and run `bash install.sh` from the new directory. This reuses `~/.local/share/muse-gateway/venv`, the key and the saved cookie path. To reuse a manual installation's state, set `MUSE_STATE_DIR` to its directory before starting.
+
 ## Linux and macOS
 
 Use Python 3.11+ with pip and `venv`. Adjust the cookie path and restrict access to the file before starting:

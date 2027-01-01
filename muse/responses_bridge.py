@@ -13,6 +13,8 @@ invoke nativo, schema aninhado achatado, etc.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
 import threading
@@ -64,9 +66,7 @@ def estimate_tokens(text: str) -> int:
     """
     if not text:
         return 0
-    ws = (text.count(" ") + text.count("\n")
-          + text.count("\t") + text.count("\r"))
-    return max(1, (len(text) - ws + 3) // 4)
+    return (len(text) + 3) // 4
 
 
 # ---------- store de previous_response_id ----------
@@ -105,9 +105,9 @@ def _set_store(store: ResponseStore | None) -> ResponseStore | None:
         return old
 
 
-def remember_response(response_id: str, messages: list) -> None:
+def remember_response(response_id: str, messages: list) -> bool:
     """Guarda o history convertido pra um previous_response_id futuro."""
-    _get_store().put(response_id, messages)
+    return _get_store().put(response_id, messages)
 
 
 def _lookup_response(response_id: str):
@@ -141,6 +141,12 @@ def _is_audio_part(part: dict) -> bool:
             .endswith(_AUDIO_FILE_EXTS))
 
 
+def media_seed(parts):
+    """Stable conversation identity without retaining binary data or URLs."""
+    encoded = json.dumps(parts, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def messages_for_store(messages: list, text: str, calls) -> list:
     """History convertido + turno do assistant, pra guardar no store."""
     out = []
@@ -160,7 +166,13 @@ def messages_for_store(messages: list, text: str, calls) -> list:
                             str(part.get("file_data", ""))[:16].lower().startswith("data:video/")
                             or str(part.get("filename", "")).lower().endswith(".mp4")))):
                     part = {"type": "text", "text": "[previous video]"}
+                elif isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                    part = {"type": "text", "text": "[previous image]"}
+                elif isinstance(part, dict) and part.get("type") in ("file", "input_file"):
+                    part = {"type": "text", "text": "[previous file]"}
                 content.append(part)
+            if content != message["content"]:
+                message = {**message, "_media_seed": media_seed(message["content"])}
             message = {**message, "content": content}
         out.append(message)
     if calls:
@@ -201,9 +213,13 @@ def _parts_to_text_and_images(parts: list, *, for_tool: bool = False):
     aceita): placeholder unavailable honesto, sem base64 no texto.
     """
     texts, images, order = [], [], []
+    opaque = 0
     for p in parts[:200]:
         if not isinstance(p, dict):
-            _log(f"part nao-dict ignorada: {type(p).__name__}")
+            if for_tool:
+                t = _strip_sensitive(p) if isinstance(p, str) else "[unsupported tool output part]"
+                texts.append(t)
+                order.append(("text", t))
             continue
         ptype = p.get("type")
         if ptype in ("input_text", "text", "output_text"):
@@ -225,6 +241,7 @@ def _parts_to_text_and_images(parts: list, *, for_tool: bool = False):
             url = _image_url_of(p)
             if url:
                 images.append(url)
+                texts.append("[image unavailable]")
                 order.append(("image", url))
             else:
                 t = "[image unavailable]"
@@ -299,9 +316,23 @@ def _parts_to_text_and_images(parts: list, *, for_tool: bool = False):
             t = f"[{ptype.split('_')[-1]} unavailable]"
             texts.append(t)
             order.append(("text", t))
+        elif for_tool:
+            # Opaque parts cannot safely be echoed alongside ordinary text.
+            texts.append("[unsupported tool output part redacted]")
+            opaque += 1
         else:
-            _log(f"part desconhecida ignorada: {ptype!r}")
-    return "".join(texts), images, order
+            _log("unknown response content part")
+    if opaque and opaque == len(texts):
+        # Retain the existing sanitized JSON fallback for structured results
+        # that are not a sequence of text/media parts at all.
+        texts = [json.dumps(_strip_sensitive(parts), ensure_ascii=False, default=str)]
+    if len(parts) > 200:
+        marker = "[content truncated: too many parts]"
+        texts.append(marker)
+        order.append(("text", marker))
+    # Tool output fragments can be slices of a single wire value (JSON,
+    # path, etc.). Keep their existing byte-for-byte concatenation.
+    return ("" if for_tool else "\n").join(texts), images, order
 
 
 def _message_content(role: str, content):
@@ -325,11 +356,6 @@ def _message_content(role: str, content):
                 else:
                     out.append(v)
             return out
-        if images:
-            # system/assistant com imagem: placeholder sem ecoar a URL
-            # (userinfo/query assinada nao vazam pro prompt)
-            ph = "\n".join("[image unavailable]" for _ in images)
-            return f"{text}\n{ph}" if text else ph
         return text
     _log(f"content de tipo inesperado ignorado: {type(content).__name__}")
     return ""
@@ -589,7 +615,79 @@ def _normalize_tool_choice(raw):
 
 # ---------- request ----------
 
-def responses_request_to_openai(body) -> dict:
+def _unique_arguments(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate argument")
+    return obj
+
+
+def _replay_key(message):
+    """Compare stored and replayed media without restoring inline data."""
+    if isinstance(message.get("content"), list):
+        message = messages_for_store([message], "", None)[0]
+    if message.get("tool_calls"):
+        calls = []
+        for call in message["tool_calls"]:
+            fn = call.get("function", {})
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    obj = json.loads(args, object_pairs_hook=_unique_arguments)
+                    args = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+                except (ValueError, RecursionError, OverflowError):
+                    pass
+                call = {**call, "function": {**fn, "arguments": args}}
+            calls.append(call)
+        message = {**message, "tool_calls": calls}
+    return message
+
+
+def _merge_history(stored, messages, has_history):
+    """Remove only a contiguous replay at the boundary, never global matches."""
+    prefix = []
+    pos = 0
+    while pos < len(messages) and messages[pos].get("role") in ("system", "developer"):
+        if pos >= len(stored) or stored[pos] != messages[pos]:
+            prefix.append(messages[pos])
+        pos += 1
+    incoming = messages[pos:]
+    # Even a literal repeat of the last user input is a legitimate new turn.
+    count = len(incoming) - int(bool(incoming) and incoming[-1].get("role") == "user")
+    if not count:
+        return [*stored, *prefix, *incoming]
+    history = [m for m in stored if m.get("role") not in ("system", "developer")
+               and (has_history or m.get("role") != "assistant")]
+    # Prefix function: longest prefix of the replay matching the saved tail.
+    # Linear even for thousands of identical "continue" messages.
+    sequence = ([_replay_key(m) for m in incoming[:count]] + [None] +
+                [_replay_key(m) for m in history[-count:]])
+    lengths = [0] * len(sequence)
+    for i in range(1, len(sequence)):
+        n = lengths[i - 1]
+        while n and sequence[n] != sequence[i]:
+            n = lengths[n - 1]
+        lengths[i] = n + int(sequence[n] == sequence[i])
+    overlap = lengths[-1]
+    if overlap == 1 and incoming[0].get("role") == "user":
+        overlap = 0
+    return [*stored, *prefix, *incoming[overlap:]]
+
+
+def save_history(meta, messages, text, calls):
+    """Keep request instructions and credentials out of reusable history."""
+    if not meta.get("save_history", True):
+        return False
+    if (meta.get("instructions") or "").strip() and messages and messages[0].get("role") == "system":
+        messages = messages[1:]
+    saved = messages_for_store(messages, text, calls)
+    saved[0] = {**saved[0], "_gateway_history": {
+        "owner": meta.get("history_owner"), "chain": meta.get("chain"),
+        "items": meta.get("call_items", {})}}
+    return remember_response(meta["response_id"], saved)
+
+
+def responses_request_to_openai(body, *, principal=None) -> dict:
     """Body Responses -> body Chat Completions + _responses_meta.
 
     Levanta ValueError (mensagem PT) pra tudo que deve virar 400
@@ -598,6 +696,18 @@ def responses_request_to_openai(body) -> dict:
     """
     if not isinstance(body, dict):
         raise ValueError("body invalido: esperado objeto JSON")
+    if "store" in body and not isinstance(body["store"], bool):
+        raise ValueError("store deve ser booleano")
+    metadata_id = body.get("metadata")
+    identity = [body.get("user"), metadata_id.get("user_id") if isinstance(metadata_id, dict) else None]
+    if any(value is not None and not isinstance(value, str) for value in identity):
+        raise ValueError("user e metadata.user_id devem ser strings")
+    owner = None
+    if principal is not None:
+        owner = hmac.digest(principal, json.dumps([s.strip() if s else "" for s in identity]).encode(),
+                            "sha256").hex()
+    chain = uuid.uuid4().hex[:24]
+    call_items = {}
     for key in body:
         if key not in _KNOWN_FIELDS:
             _log(f"campo desconhecido ignorado: {key!r}")
@@ -656,7 +766,7 @@ def responses_request_to_openai(body) -> dict:
                 has_history = True
             messages.extend(_item_to_messages(item))
     elif raw_input is None and body.get("previous_response_id"):
-        pass  # incremental puro: history vem do store
+        raise ValueError("previous_response_id exige nova mensagem ou resultado")
     else:
         raise ValueError("input obrigatorio: string ou lista de items")
 
@@ -664,40 +774,36 @@ def responses_request_to_openai(body) -> dict:
     if prev_id is not None and not isinstance(prev_id, str):
         raise ValueError("previous_response_id deve ser string")
     if prev_id:
-        if has_history:
-            _log("previous_response_id ignorado: input ja traz history")
-        else:
-            stored = _lookup_response(prev_id)
-            if stored is None:
-                raise ValueError(
-                    "previous_response_id desconhecido ou expirado; "
-                    "reenvie o history completo")
-            # Merge ANTES de conv_key e da extracao de tool results.
-            # History so-user/tool reenviado junto do prev_id nao pode
-            # duplicar turno: mensagem convertida identica a uma ja
-            # guardada (role+content+ids) e descartada do merge, com
-            # contagem (repeticao legitima alem da guardada fica).
-            # Ambiguo (mesmo texto de novo) resolve para NAO duplicar.
-            # Mensagem nova de verdade nao casa com o guardado e entra
-            # normalmente: o incremental puro segue funcionando.
-            def _sig(m):
-                return (m.get("role"),
-                        json.dumps(m.get("content"), sort_keys=True,
-                                   ensure_ascii=False, default=str),
-                        m.get("tool_call_id") or "",
-                        json.dumps(m.get("tool_calls"), sort_keys=True,
-                                   ensure_ascii=False, default=str))
-            remaining: dict = {}
-            for m in stored:
-                remaining[_sig(m)] = remaining.get(_sig(m), 0) + 1
-            converted = []
-            for m in messages:
-                sig = _sig(m)
-                if remaining.get(sig, 0) > 0:
-                    remaining[sig] -= 1
-                    continue
-                converted.append(m)
-            messages = list(stored) + converted
+        # An assistant/tool fragment at the beginning is a continuation,
+        # not a complete replay. Keep the originating user request.
+        first_role = next((m.get("role") for m in messages
+                           if m.get("role") not in ("system", "developer")), None)
+        stored = _lookup_response(prev_id)
+        if stored is not None:
+            info = stored[0].pop("_gateway_history", {}) if stored and isinstance(stored[0], dict) else {}
+            if (not isinstance(info, dict) or info.get("owner") != owner or
+                    (owner is not None and (
+                        not isinstance(info.get("chain"), str) or
+                        not re.fullmatch("[a-f0-9]{24}", info["chain"]) or
+                        not isinstance(info.get("items"), dict)))):
+                raise ValueError("previous_response_id desconhecido ou expirado; reenvie o history completo")
+            if first_role is None:
+                raise ValueError("previous_response_id exige nova mensagem ou resultado")
+            if owner is not None:
+                chain = info["chain"]
+                _get_store().touch(prev_id)
+            call_items = info.get("items", {})
+            for message in messages:
+                for call in message.get("tool_calls", []):
+                    if isinstance(call.get("id"), str) and call["id"] in call_items:
+                        call["id"] = call_items[call["id"]]
+            # Request-level instructions apply only to this generation.
+            head = int(bool(info and instructions and instructions.strip()))
+            messages = messages[:head] + _merge_history(stored, messages[head:], has_history)
+        elif not (has_history and first_role == "user"):
+            raise ValueError(
+                "previous_response_id desconhecido ou expirado; "
+                "reenvie o history completo")
 
     if not any(m.get("role") != "system" for m in messages):
         # turno so-system: vazio e conv_key de seed vazio colide geral
@@ -725,7 +831,7 @@ def responses_request_to_openai(body) -> dict:
             # ordem da spec nao valeria
             metadata.pop("user_id", None)
     if not user and not str(metadata.get("user_id") or "").strip():
-        user = f"resp-{uuid.uuid4()}"
+        user = f"resp-{chain}"
 
     chat = {"model": model, "messages": messages,
             "stream": bool(body.get("stream")), "user": user}
@@ -736,7 +842,9 @@ def responses_request_to_openai(body) -> dict:
     if metadata:
         chat["metadata"] = metadata
     chat["_responses_meta"] = {
-        "response_id": f"resp_{uuid.uuid4().hex[:24]}",
+        "response_id": f"resp_{chain}_{uuid.uuid4().hex[:24]}",
+        "history_owner": owner, "chain": chain, "call_items": call_items,
+        "save_history": body.get("store", True),
         "created_at": int(time.time()),
         "model": model,
         "instructions": instructions,
@@ -753,20 +861,26 @@ def responses_request_to_openai(body) -> dict:
 
 # ---------- response object ----------
 
-def _call_item(call: dict, custom_names) -> dict:
+def _call_item(call: dict, custom_names, meta=None) -> dict:
     """Um call do motor -> item function_call/custom_tool_call."""
     name = call.get("name") or ""
     call_id = call.get("id") or f"call_{uuid.uuid4().hex[:24]}"
+    item_id = ("ctc_" if name in (custom_names or set()) else "fc_") + uuid.uuid4().hex[:24]
+    if meta is not None:
+        aliases = meta.setdefault("call_items", {})
+        aliases[item_id] = call_id
+        while len(aliases) > 256:
+            aliases.pop(next(iter(aliases)))
     arguments = call.get("arguments") or {}
     if name in (custom_names or set()):
         raw = arguments.get("input") if isinstance(arguments, dict) \
             else arguments
-        return {"id": f"ctc_{uuid.uuid4().hex[:24]}",
+        return {"id": item_id,
                 "type": "custom_tool_call", "status": "completed",
                 "call_id": call_id, "name": name,
                 "input": raw if isinstance(raw, str)
                 else normalize_tool_output(raw)}
-    return {"id": f"fc_{uuid.uuid4().hex[:24]}",
+    return {"id": item_id,
             "type": "function_call", "status": "completed",
             "call_id": call_id, "name": name,
             "arguments": arguments if isinstance(arguments, str)
@@ -820,7 +934,8 @@ def build_response(meta: dict, output: list, status: str,
             meta.get("parallel_tool_calls", True)),
         "previous_response_id": meta.get("previous_response_id"),
         "reasoning": {"effort": None, "summary": None},
-        "store": False, "temperature": 1.0, "top_p": 1.0,
+        "store": bool(meta.get("history_owner") and meta.get("save_history")),
+        "temperature": 1.0, "top_p": 1.0,
         "text": {"format": {"type": "text"}},
         "tool_choice": meta.get("tool_choice") or "auto",
         "tools": meta.get("tools") or [],
@@ -837,7 +952,7 @@ def norm_output_to_response(text: str, calls, meta: dict,
         output.append(_message_item(f"msg_{uuid.uuid4().hex[:24]}",
                                     text or "", "completed"))
     for c in calls or []:
-        output.append(_call_item(c, meta.get("custom_tools")))
+        output.append(_call_item(c, meta.get("custom_tools"), meta))
     return build_response(meta, output, "completed",
                           usage=_usage(meta, text or "", calls, estimator))
 
@@ -969,7 +1084,7 @@ async def response_stream_events(agen, result: dict, meta: dict,
                    output_index=msg_index, item=done_item)
         output.append(done_item)
     for c in calls or []:
-        item = _call_item(c, meta.get("custom_tools"))
+        item = _call_item(c, meta.get("custom_tools"), meta)
         index = len(output)
         added = dict(item, status="in_progress")
         if item["type"] == "custom_tool_call":
@@ -999,12 +1114,16 @@ async def response_stream_events(agen, result: dict, meta: dict,
     meta["final_text"] = emitted
     meta["calls"] = calls
     on_complete = meta.get("on_complete")
+    stored = None
     if on_complete is not None:
         try:
-            on_complete(emitted, calls)
+            stored = on_complete(emitted, calls)
         except Exception as e:
+            stored = False
             _log(f"on_complete falhou: {e!r}")
-    yield emit("response.completed",
-               response=build_response(
-                   meta, output, "completed",
-                   usage=_usage(meta, emitted, calls, estimator)))
+    response = build_response(meta, output, "completed",
+                              usage=_usage(meta, emitted, calls, estimator))
+    if stored is False or meta.get("save_history") is False:
+        response["store"] = False
+        response["gateway_history_available"] = False
+    yield emit("response.completed", response=response)

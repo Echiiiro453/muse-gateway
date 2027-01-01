@@ -212,10 +212,11 @@ o retorno ao modelo da sessão se o agente não for resolvido.
 
 ## Limites operacionais
 
-- A conexao `compact:<conv_key>` e separada, mas compartilha a
-  capacidade total do pool e seus limites normais. Se todas as conexoes
-  estiverem ocupadas por turnos/pendencias nao evacuaveis, o resumo
-  pode aguardar ou receber o erro normal de pool ocupado.
+- As conexões `compact:<conv_key>` ficam separadas das vagas de conversa.
+  Há até duas conexões extras de resumo por processo (uma se `MUSE_MAX_CONNS=1`),
+  sem dispositivo nem ferramentas. Podem ser reutilizadas com sessões novas.
+  Se todas estiverem em uso, a espera é de até 60 segundos e ainda pode
+  ocorrer HTTP 429 `pool_busy`. Nenhum turno em andamento é reenviado.
 - Como cada resumo usa sessao nova, o pedido precisa trazer o historico
   que deve ser resumido; a rota nao le a sessao principal para completa-lo.
   Se o histórico exceder o teto, o Gateway prioriza as instruções de sistema,

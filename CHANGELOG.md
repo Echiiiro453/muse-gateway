@@ -5,6 +5,74 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.10] - 2027-01-01
+
+- Linux: `install.sh` instala dependências em ambiente virtual do usuário, cria `~/.local/bin/muse-gateway`, mantém o estado fora do projeto e permite iniciar com `--start`. `--rtc` inclui as dependências opcionais de voz.
+- O CI no Ubuntu instala as dependências em um diretório temporário e verifica a inicialização sem cookies.
+
+## [0.11.9] - 2027-01-01
+
+- Bloqueia chamadas enquanto o usuário pede para aguardar confirmação em português ou inglês, inclusive após checkpoint. Reconhece revogações explícitas de somente leitura seguidas de autorização para editar os arquivos.
+- Preserva o diagnóstico e remove o anúncio de escrita pendente em cópia isolada. Ao esgotar retomadas, mantém o aviso de tarefa incompleta sem repetir o anúncio após o diagnóstico.
+
+## [0.11.8] - 2027-01-01
+
+- Evita truncar chat, compactação e continuação quando o temporizador do texto retido acorda antes do prazo.
+- Com ferramentas registradas e sem tarefa de mídia em andamento, aguarda até 60 s após o comentário pela próxima ação na mesma conexão, sem reenviar o pedido. A espera continua sujeita ao prazo global.
+
+## [0.11.7] - 2027-01-01
+
+- Mantém o início e o fim de uma instrução longa na compactação e conclui o fechamento da conexão substituída no cache de resumos mesmo sob cancelamento repetido.
+- Reconhece outras formas de revogação, confirmação e retomada de tarefas em português e inglês. Suprime anúncios de gravação pendente ao esgotar tentativas.
+- Recompõe invocações órfãs divididas entre frames e entrega repetições ao cache de presença.
+
+## [0.11.6] - 2027-01-01
+
+- Responses: `store:false` desliga o histórico local da resposta. Cada continuação exige a mesma chave de API e identificação de usuário. IDs antigos sem vínculo exigem reenvio do histórico sem o ID.
+- Mantém a identidade de conversas incrementais, substitui instruções por turno, reconhece o ID de item de ferramenta reenviado e renova o prazo de uma hora no acesso autorizado. Sob pressão, remove primeiro versões antigas da mesma conversa.
+- Recibos de teste: reconhece código de saída negativo em JSON e descarta contagens contraditórias de erros ou códigos de saída.
+
+## [0.11.5] - 2027-01-01
+
+- Corrige cancelamento durante troca de conexão, pré-aquecimento e encerramento de resumo. Preserva trecho do objetivo extenso na compactação.
+- Transporte: isola invocações órfãs inválidas, deduplica após roteamento, limita linhas completas e preserva deltas iguais completos no mesmo frame.
+- Responses: compara mídia e argumentos ao reconhecer histórico reenviado e recusa continuação vazia.
+- Bloqueia chamadas após revogação explícita em português e inglês, inclusive com confirmação genérica posterior. Reconhece dispensas de somente leitura com autorização explícita e anúncios de escrita em inglês.
+- Retoma anúncios de escrita de artefatos com destino explícito e sequências de ações após “Retomando do ponto salvo”, mantendo os controles de autorização.
+
+## [0.11.4] - 2027-01-01
+
+- Transporte: encerra a conexão após falha de decodificação, limita buffers de eventos, preserva deltas idênticos em frames distintos e tolera reenvio de fragmento idêntico durante montagem. O cancelamento de uma leitura de presença mantém a vaga ocupada até o fim da leitura.
+- Responses: quando o armazenamento de uma resposta normal falha, o terminal informa `gateway_history_available: false`. Nesse caso, envie o histórico no próximo pedido.
+- Pool: libera a vaga mesmo com cancelamento duplo, avisa quem espera quando sai a última pendência e trata registros inválidos na adoção de uma sessão.
+- Permissões: separa checkpoints e notificações do pedido, preserva restrições em confirmações genéricas e retoma anúncios de gravação de relatório ou pedidos repetidos de autorização após ordem explícita.
+- Contexto: histórico de Responses guarda marcadores de mídia em vez de dados inline; anexos antigos e resumos evitam resolução de mídia. A chave de conversa distingue mensagens developer e anexos, o que pode iniciar uma nova sessão para essas entradas na atualização.
+- Entrega: recusa corpos de sucesso incompletos, evita encaminhar chamadas de outra sessão ou repetir IDs no roteamento estrito, reconhece mais recibos de timeout e separadores de milhar. Ajustes de validação de tarefas e vereditos citados.
+- Voz e web: descarta áudio pré-admissão sem repetir a leitura, valida CRC das páginas Ogg, limita o tempo de upload e mantém citações intercaladas separadas por mensagem.
+- Operação: scripts locais exigem loopback e bloqueiam redirects, o menu Windows evita encerrar processos por porta, a regeneração usa aleatoriedade do sistema e a rota de depuração exige `MUSE_DEBUG_ROUTES=1`.
+
+## [0.11.3] - 2027-01-01
+
+- Compactação: separa até duas conexões de resumo das vagas de conversa, inclusive quando o resumo começa antes do último agente. A espera por resumo tem aviso próprio.
+
+## [0.11.2] - 2027-01-01
+
+- Retomada após ferramenta: detecta anúncios informais de cópia em português e aplica a conferência de destino em caso de timeout.
+
+## [0.11.1] - 2027-01-01
+
+- Compactação concorrente: a espera pela conexão temporária exclusiva passa de 10 para 60 segundos. Os turnos comuns mantêm a espera anterior e nenhum pedido é reenviado.
+- Permissões: reconhece mais formas explícitas de revogar somente leitura e dispensar espera por aprovação em português e inglês, preservando restrições adicionais.
+
+## [0.11.0] - 2027-01-01
+
+- Compactação: uma conexão temporária extra, exclusiva para resumos quando as vagas estão ocupadas, sem registro de ferramentas. O corte preserva a instrução final e reserva espaço para indicar omissões e manter o fim de evidências extensas.
+- Autorizações: notificações de tarefas não substituem o pedido do usuário. A política distingue restrições revogadas explicitamente de restrições ainda ativas, recusas e condições.
+- Retomada: novos casos de anúncios informais após ferramentas, preservação de diagnósticos, filtros de voz e web, JSON estrito e proteção contra vereditos citados.
+- Contexto: pedidos repetidos e fragmentos iniciais de assistente em Responses, erros de ferramenta Anthropic e estimativa de tokens antes do corte incluindo ferramentas.
+- Histórico: preserva a ordem dos blocos de texto e ferramentas, sinaliza cortes após 200 partes, mantém a abertura diante de um bloco intermediário excessivo e remove apenas a sobreposição entre o fim do histórico e o início do novo turno em Responses.
+- Retomada em oito idiomas com testes de negações e resultados concluídos. A revisão diferencia um conflito real de um `next_step` vazio ou ausente.
+
 ## [0.10.4] - 2027-01-01
 
 - Corrigido o registro de parâmetros `array` em ferramentas como `AskUserQuestion`, `question` e `TodoWrite` (#15). Listas usam o código nativo 6 e objetos continuam com 5. O Gateway preserva listas aninhadas e rejeita objetos no lugar de listas declaradas antes de encaminhar a chamada ao cliente.

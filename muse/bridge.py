@@ -1019,13 +1019,37 @@ def _anthropic_inner_to_text(inner) -> str:
             elif t in ("image", "document", "file", "audio",
                        "input_audio"):
                 parts.append(f"[{t} unavailable: tool output]")
+            else:
+                parts.append("[unsupported tool output part]")
+    if len(inner) > 200:
+        parts.append("[content truncated: too many parts]")
     return "\n".join(parts)
 
 # ---------- normalizacao do historico ----------
 
-def openai_messages_to_norm(messages: list) -> list[dict]:
+def _active_attachment_message(messages):
+    """Only the latest real user turn may materialize media."""
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") in ("assistant", "tool"):
+            break
+        if msg.get("role", "user") != "user":
+            continue
+        if _synthetic_message(msg):
+            continue
+        blocks = msg.get("content")
+        if isinstance(blocks, list) and all(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+            continue
+        return msg
+    return None
+
+
+def openai_messages_to_norm(messages: list, *, media=True) -> list[dict]:
     """[{role, content, tool_calls?, tool_call_id?}] -> norm."""
     norm = []
+    active = _active_attachment_message(messages) if media else None
     for m in messages or []:
         if not isinstance(m, dict):
             continue
@@ -1034,14 +1058,16 @@ def openai_messages_to_norm(messages: list) -> list[dict]:
         attachments: list[dict] = []
         if isinstance(content, list):  # conteudo multimodal
             content, attachments = _content_parts_to_text(
-                content, native=(role == "user"))
+                content, native=(role == "user" and m is active))
         entry = {"role": role, "text": content if isinstance(content, str) else ""}
         if role == "user" and attachments:
             entry["attachments"] = attachments
             entry["images"] = [a for a in attachments if a.get("type") == "image"]
-        if role == "assistant" and m.get("tool_calls"):
+        if role == "assistant" and isinstance(m.get("tool_calls"), list) and m["tool_calls"]:
             calls = []
             for tc in m["tool_calls"]:
+                if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+                    continue
                 fn = tc.get("function", {})
                 args = fn.get("arguments", "{}")
                 if isinstance(args, str):
@@ -1058,14 +1084,16 @@ def openai_messages_to_norm(messages: list) -> list[dict]:
     return norm
 
 
-def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
+def anthropic_messages_to_norm(system, messages: list, *, media=True) -> list[dict]:
     """system + [{role, content: str | blocks}] -> norm."""
     norm = []
     if system:
         if isinstance(system, list):
-            system = "\n".join(b.get("text", "") for b in system
-                               if isinstance(b, dict))
+            system = "\n".join(b if isinstance(b, str) else b["text"] for b in system
+                               if isinstance(b, str) or (isinstance(b, dict)
+                                                        and isinstance(b.get("text"), str)))
         norm.append({"role": "system", "text": str(system)})
+    active = _active_attachment_message(messages) if media else None
     for m in messages or []:
         if not isinstance(m, dict):
             continue
@@ -1078,6 +1106,9 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
             entry["text"] = content
         elif isinstance(content, list):
             text_parts, tool_calls, tool_results = [], [], []
+            # Track where each tool block appeared among text and attachment
+            # placeholders. Preserve the normalized fields for the policy.
+            positions = []
             for b in content[:200]:
                 if not isinstance(b, dict):
                     continue
@@ -1086,7 +1117,7 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
                     if isinstance(b.get("text"), str):
                         text_parts.append(b["text"])
                 elif btype in ("image", "document", "audio") \
-                        and role != "user":
+                        and (role != "user" or m is not active):
                     text_parts.append(f"[{btype} unavailable]")
                 elif btype in ("image", "document", "audio"):
                     if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
@@ -1108,14 +1139,21 @@ def anthropic_messages_to_norm(system, messages: list) -> list[dict]:
                     else:
                         text_parts.append(ph)
                 elif btype == "tool_use":
+                    positions.append(len(text_parts))
                     tool_calls.append({"id": b.get("id", ""),
                                        "name": b.get("name", ""),
                                        "arguments": b.get("input", {})})
                 elif btype == "tool_result":
+                    positions.append(len(text_parts))
                     tool_results.append({
                         "tool_use_id": b.get("tool_use_id", ""),
                         "text": _anthropic_inner_to_text(b.get("content")),
                         "is_error": bool(b.get("is_error"))})
+            if len(content) > 200:
+                text_parts.append("[content truncated: too many parts]")
+            blocks = tool_calls if role == "assistant" else tool_results
+            if text_parts and blocks and len(positions) == len(blocks):
+                entry["block_order"] = (positions, text_parts)
             if role == "assistant":
                 if tool_calls:
                     entry["tool_calls"] = tool_calls
@@ -1146,6 +1184,18 @@ def flatten(norm: list[dict], tools_by_id: dict | None = None,
     return result
 
 
+def _keep_edges(text: str, budget: int) -> str:
+    """Preserve the start of an instruction and its most recent constraints."""
+    if len(text) <= budget:
+        return text
+    marker = "\n[… omitted …]\n"
+    if budget <= len(marker) + 2:
+        return text[:budget]
+    available = budget - len(marker)
+    head = (available + 1) // 2
+    return text[:head] + marker + text[-(available - head):]
+
+
 def _flatten(norm: list[dict], tools_by_id: dict | None = None,
              max_chars: int = 500_000,
              stats: dict | None = None, *, summary: bool = False) -> str:
@@ -1156,6 +1206,24 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
     for e in norm:
         role = e.get("role", "user")
         text = e.get("text", "")
+        if "block_order" in e and role in ("assistant", "user"):
+            positions, parts = e["block_order"]
+            key = "tool_calls" if role == "assistant" else "tool_results"
+            start = 0
+            for end, block in zip(positions, e[key]):
+                if end > start:
+                    body_parts.append(f"[{role}]\n" + "\n".join(parts[start:end]))
+                if role == "assistant":
+                    ident = f" [{block['id']}]" if block.get("id") else ""
+                    body_parts.append(f"[assistant tool calls] {block['name']}"
+                                      f"({_json(block.get('arguments', {}))}){ident}")
+                else:
+                    err = " error=true" if block.get("is_error") else ""
+                    body_parts.append(f"[Tool Result name={block['tool_use_id']}{err}]\n{block['text']}")
+                start = end
+            if start < len(parts):
+                body_parts.append(f"[{role}]\n" + "\n".join(parts[start:]))
+            continue
         if role in ("system", "developer"):
             # developer (OpenAI) e instrucao de sistema, nao fala do
             # usuario: mapeia para system em vez de descartar.
@@ -1230,7 +1298,7 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
             if len(sys_text) + 2 + reserve > max_chars:
                 raise ValueError("summary instructions exceed context")
         sys_budget = max(0, max_chars - 2 - reserve)
-        sys_keep = sys_text[:sys_budget]
+        sys_keep = _keep_edges(sys_text, sys_budget)
         body_budget = max(0, max_chars - len(sys_keep) - 2)
     elif sys_text:
         return sys_text[:max_chars]
@@ -1241,13 +1309,52 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
             raise ValueError("summary instructions exceed context")
     instruction = body_clean[-1] if body_clean else ""
     real_parts = body_clean[:-1]
+    if summary and len(real_parts) > 1:
+        # The last request and protocol footer are indivisible. Reserve a
+        # visible gap *before* filling the rest with recent evidence.
+        contract = "\n\n".join((real_parts[-1], instruction))
+        room = body_budget - len(contract) - 2
+        gap = "[Earlier conversation omitted in part; do not infer missing results.]"
+        if room < len(gap):
+            if room >= len("[omitted]"):
+                contract = "[omitted]\n\n" + contract
+            elif room >= 1:
+                contract = "…\n\n" + contract
+            if stats is not None:
+                stats["summary_omitted"] = True
+            return "\n\n".join(filter(None, (sys_keep, contract)))
+        room -= len(gap)
+        earlier = real_parts[:-1]
+        recent = []
+        while earlier and len(earlier[-1]) + 2 <= room:
+            block = earlier.pop()
+            room -= len(block) + 2
+            recent.append(block)
+        opening = ""
+        if earlier and earlier[0].startswith("[user]\n") and room >= 128:
+            budget = room if len(earlier) == 1 else room // 2
+            opening = _keep_edges(earlier.pop(0), budget - 2)
+            room -= len(opening) + 2
+        if earlier:
+            # Keep the role with the suffix: a tool output must never look
+            # like a new user instruction after truncation.
+            block = earlier[-1]
+            label, sep, content = block.partition("\n")
+            # An incomplete block is only an excerpt. Avoid spending the
+            # entire summary budget on a single obsolete log or padding.
+            count = min(16384, room - len(label) - len("\n…") - 2)
+            if sep and count > 0:
+                excerpt = re.sub(r"(.)\1{255,}", "[repetition omitted]", content[-count:])
+                if excerpt.strip() != "[repetition omitted]":
+                    recent.append(label + "\n…" + excerpt)
+        return "\n\n".join(filter(None, (sys_keep, opening, gap, *reversed(recent), contract)))
     kept: list[str] = []
     if body_budget > 0:
         instr_cost = len(instruction) + 2 if instruction else 0
         real_budget = body_budget - instr_cost
         if real_budget <= 0 and real_parts:
             # Sem espaco para instrucao + fala: a fala recente vence.
-            kept = [real_parts[-1][-body_budget:]]
+            kept = [_keep_edges(real_parts[-1], body_budget)]
             instruction = ""
         else:
             used = 0
@@ -1258,19 +1365,23 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
                     used += sep + len(p)
                 else:
                     if not kept and real_budget > 0:
-                        kept.append(p[-real_budget:])
+                        kept.append(_keep_edges(p, real_budget))
+                    elif kept:
+                        gap = "[Earlier conversation omitted in part.]"
+                        spare = real_budget - used - len(gap) - 2
+                        while spare < 0 and len(kept) > 1:
+                            spare += len(kept.pop()) + 2
+                        if spare < 0 and real_budget > len(gap) + 32:
+                            kept[0] = _keep_edges(kept[0], real_budget - len(gap) - 2)
+                            spare = 0
+                        if spare >= 0:
+                            kept.append(gap)
+                            opening = real_parts[0]
+                            if (len(p) > real_budget and opening.startswith("[user]\n")
+                                    and len(opening) + 2 <= spare):
+                                kept.append(opening)
                     break
             kept.reverse()
-            if summary and len(kept) < len(real_parts):
-                # A large intermediate block can leave room for the opening
-                # request. Never evict recent evidence or split the contract.
-                gap = "[Earlier conversation omitted in part; do not infer missing results.]"
-                remaining = real_budget - used - len(gap) - 2
-                if remaining >= 0:
-                    kept.insert(0, gap)
-                    opening = real_parts[0]
-                    if opening.startswith("[user]\n") and len(opening) + 2 <= remaining:
-                        kept.insert(0, opening)
             if instruction:
                 kept.append(instruction)
     body_keep = "\n\n".join(kept)[:body_budget]
@@ -1597,8 +1708,11 @@ def trailing_tool_results_anthropic(messages: list) -> list[dict]:
         fala_real = False
         for b in content:
             if isinstance(b, dict) and b.get("type") == "tool_result":
-                out.append({"id": b.get("tool_use_id", ""),
-                            "text": _anthropic_inner_to_text(b.get("content"))})
+                result = {"id": b.get("tool_use_id", ""),
+                          "text": _anthropic_inner_to_text(b.get("content"))}
+                if b.get("is_error") is True:
+                    result["is_error"] = True
+                out.append(result)
             elif (isinstance(b, dict) and b.get("type") == "text"
                     and _synthetic_text(str(b.get("text", "")))):
                 continue  # system-reminder etc junto do result: ok

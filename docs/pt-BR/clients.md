@@ -66,6 +66,14 @@ model_max_output_tokens = 16384
 
 Execute `codex --profile muse`. Os limites de contexto e de saída acima são escolhas do cliente. Para acompanhar a execução, consulte o [contrato de tarefas](../TASK_STATE.md).
 
+## Histórico de Responses
+
+Em `/v1/responses`, o Gateway guarda por padrão o histórico convertido em SQLite local. `store: false` desativa essa gravação para o turno, sem apagar turnos anteriores nem controlar a retenção do provedor. Anexos antigos ficam representados por marcadores. `muse-web` não oferece continuação por ID.
+
+Para usar `previous_response_id`, envie nova entrada com a mesma chave, `user` e `metadata.user_id`. Repita as `instructions` que ainda valem. Use chaves distintas para clientes que precisam de isolamento: os campos de usuário são declarados pelo cliente. A troca de chave e a atualização de versões anteriores à 0.11.6 invalidam o vínculo; reenvie o histórico completo sem o ID.
+
+O prazo é de uma hora desde o último uso autorizado. O limite de 200 registros e 2 MiB no total pode provocar descarte antecipado, priorizando versões antigas da mesma conversa. Se `gateway_history_available` for `false`, guarde e reenvie o histórico no próximo pedido. Um resumo só é persistido após o envio do evento final; falhas de gravação posteriores não podem atualizar esse evento.
+
 ## Ferramentas
 
 O [exemplo com catálogo fictício](../exemplos/tool_call.py) usa o SDK OpenAI. Ele aceita apenas um código de produto, devolve um preço fixo e limita a conversa a duas requisições. Rode `python docs/exemplos/tool_call.py` na raiz. As requisições feitas pelo exemplo usam sua conta Muse.

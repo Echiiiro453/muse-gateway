@@ -27,6 +27,7 @@ _SINGLE_QUOTED_RE = re.compile(r"(?<!\w)'[^']+'(?!\w)|\u2018[^\u2019]+\u2019")
 # letter/digit/quote (lowercase continuations like file extensions
 # parser.py do NOT split), or a hard newline. Conservative on purpose.
 _SENT_BOUNDARY_RE = re.compile(
+    r"(?<=[.!?])\s+(?=(?:vou|vamos|estou verificando|i will|let me)\s)|"
     r'(?<=[.!?])\s+(?=["\'`\[(]|\d|[A-Z\u00c0-\u00d6\u00d8-\u00de\u3040-\u30ff\u4e00-\u9fff])'
     r"|\n+|(?<=[。！？])\s*(?=\S)"
 )
@@ -211,6 +212,7 @@ def _strip_non_prose(text: str, *, inline: str = " ") -> str:
 
 
 _WAIT_NOTICE = re.compile(
+    r"(?:obrigad[oa]|um momento,? por favor|já volto|thanks|thank you|one moment,? please)[.!…]*|"
     r"(?:(?:(?:isso|isto|essa operação)\s+)?(?:pode|vai)\s+(?:levar|demorar)\s+"
     r"(?:um pouco|um instante|(?:alguns|uns|\d+)\s+(?:segundos|minutos))"
     r"|(?:por favor,?\s+)?aguarde(?:\s+(?:um instante|um momento|um pouco))?"
@@ -449,6 +451,8 @@ def _file_operation(text: str) -> bool:
 
 
 def pending_file_work(text: str) -> bool:
+    if _COPY_COMMITMENT.search(text):
+        return True
     last, _ = _last_sentence_with_punct(_strip_non_prose(text, inline=" <code> "))
     return file_announcement_pt(last)
 
@@ -459,6 +463,8 @@ _FILES_PT = r"(?:(?:os?|as?)\s+)?(?:arquivos?|pastas?|diretórios?|lotes?|cópia
 _BATCH_PT = r"(?:em\s+)?(?:lotes?|partes?|blocos?)(?:\s+(?:menores|pequenos|de\s+\d+))?"
 _DOCUMENT_PT = r"(?:[ií]ndices?|relat[oó]rios?|manifestos?|invent[aá]rios?|checksums?)"
 _FILE_STEP_PT = re.compile(
+    r"(?:já já (?:eu )?copio|partindo (?:agora )?para a cópia (?:de|dos|das))\s+"
+    + _FILES_PT + r"(?: (?:para|pra) (?:a |uma )?pasta(?: nova)?)?[.!…]*|"
     r"(?:(?:agora|em seguida|depois)[,:]?\s+(?:(?:os?|as?)\s+)?"
     + _DOCUMENT_PT + r"(?:\s+e\s+(?:os?\s+)?" + _DOCUMENT_PT + r")?"
     r"(?:\s+(?:para|pra) (?:voc[eê] )?(?:achar|localizar|encontrar|consultar)"
@@ -516,6 +522,76 @@ def _implicit_file_step(text: str, user: str) -> bool:
     return bool(_FILE_STEP_PT.fullmatch(scope[0]))
 
 
+_COPY_COMMITMENT = re.compile(
+    r"(?:^|(?<=[.!?])\s+)(?:agora é só copiar " + _FILES_PT +
+    r"(?: para a pasta nova)?\.\s+vou fazer isso já|"
+    r"(?:(?:bora|deixa eu|partiu|vou já|ok, vou) copiar|copio já|"
+    r"(?:já|agora) copio|(?:tô|beleza,) copiando) " + _FILES_PT +
+    r"(?: para a pasta nova)?(?: agora)?)[.!…]*\s*$", re.I)
+COURTESY_OPENERS = ("claro", "entendido", "perfeito", "sure", "of course", "got it")
+_COURTESY = re.compile(r"^(?:" + "|".join(COURTESY_OPENERS) + r")[,!:.]\s+", re.I)
+_DEFERRED = re.compile(
+    r"^i(?: will|['’]ll)\s+(?:not|never)\b|"
+    r"\b(?:if you (?:approve|authorize|allow)|when you approve|"
+    r"mas não (?:agora|tenho permissão)|só (?:se|quando) você (?:aprovar|autorizar))\b", re.I)
+_SHORT_PROGRESS = re.compile(
+    r"(?:um instante,? estou pesquisando|só um segundo,? já te respondo|"
+    r"(?:agora )?(?:estou )?(?:gravando|salvando|escrevendo|finalizando) (?:os? |uns |um )?"
+    r"(?:relat[oó]rio|arquivo|documento)s?(?: completos?| detalhados?| fina(?:l|is))?(?: da parte \d+)?"
+    r"(?: agora(?: mesmo)?| (?:no|em) disco| com (?:os )?(?:achados|resultados)(?:, severidade)?(?: e reproduções)?)?|"
+    r"(?:estou )?(?:verificando|analisando|analisarei) (?:o |os )?(?:arquivos?|logs?|testes?)"
+    r"(?: agora)?|executarei (?:os )?testes(?: agora)?|"
+    r"(?:(?:i am|i['’]m) )?(?:writing|editing|creating|saving) "
+    r"(?:(?:the |a )?(?:full |final )?(?:report|file|test suite)|[\w./\\-]+\.[a-z0-9]{1,8})(?: now)?|"
+    r"(?:(?:i am|i['’]m) )?checking (?:the )?(?:file|log|tests?) now|"
+    r"(?:voy a (?:revisar|verificar)|estoy (?:revisando|verificando)) (?:el )?(?:archivo|registro)(?: ahora)?|"
+    r"je (?:vais vérifier|vérifie) le fichier(?: maintenant)?|"
+    r"ich (?:werde die datei prüfen|prüfe die datei)|"
+    r"(?:verificherò|sto verificando) il file|我来检查文件|ファイルを確認します)[.!…。！]*", re.I)
+
+
+_ARTIFACT_WRITE = re.compile(
+    r"(?:escrevendo|gravando|i will write|writing) (?:`[^`\n]{1,200}`|[\w./\\-]+\.[a-z0-9]{1,8})"
+    r" (?:na cópia isolada|in the isolated copy)[.!…]*|"
+    r"(?:writing|creating|saving) (?:the |a )?(?:new )?(?:matrix|report|test suite|script)"
+    r"(?: \(offline (?:fake|mock) provider\))? (?:in|to) "
+    r"(?:`[^`\n]{1,200}`|[\w./\\-]+\.[a-z0-9]{1,8})(?: in copy \d+)?[.!…]*|"
+    r"(?:estou )?(?:escrevendo|criando|gravando|salvando|montando) "
+    r"(?:(?:a|o|uma?) )?(?:nov[ao] )?(?:matriz|relatório|suíte|bateria|script)"
+    r"(?: de (?:testes|regressão|cenários|validação))?(?: nov[ao]| final| complet[ao])?"
+    r"(?: \((?:provedor|backend) (?:falso|simulado)(?: offline)?\))?"
+    r" (?:em|no arquivo|na pasta) (?:`[^`\n]{1,200}`|[\w./\\-]+\.[a-z0-9]{1,8})"
+    r"(?: na cópia \d+)?[.!…]*", re.I)
+_RESUMED_STEP = re.compile(
+    r"checking (?:the )?(?:gateway|state|progress|environment)|"
+    r"(?:creating|writing|editing) (?:the )?(?:tests?|matrix|file|report)(?: in smaller parts)?|"
+    r"running (?:pytest|the tests)|"
+    r"(?:verificando|conferindo) (?:o )?(?:gateway|estado|progresso|ambiente)|"
+    r"(?:criando|escrevendo|editando) (?:o |os |a )?(?:testes?|arquivo|matriz)(?: em partes menores)?|"
+    r"(?:rodando|executando) (?:pytest|os testes|a suíte)|"
+    r"(?:gravando|salvando|escrevendo) (?:o )?relatório", re.I)
+
+
+def progress_notice(text: str) -> bool:
+    plain = _COURTESY.sub("", text.strip(), count=1)
+    if re.fullmatch(r"(?:gravando|salvando|escrevendo) (?:o )?(?:`[^`\n]{1,180}`|"
+                    r"[\w./\\-]+\.(?:md|txt|json|csv|py)) e (?:conferindo|verificando)"
+                    r"(?: (?:em|no) disco)?[.!…]*", plain, re.I):
+        return True
+    if _ARTIFACT_WRITE.fullmatch(plain):
+        return True
+    resume = re.fullmatch(r"(?:retomando (?:do ponto salvo|a tarefa|o trabalho)|"
+                          r"resuming from the saved checkpoint): (.{1,450})", plain, re.I)
+    if resume:
+        steps = re.split(r",\s+|\s+(?:e|and)\s+", resume[1].rstrip(".!…"), flags=re.I)
+        return all(_RESUMED_STEP.fullmatch(step) for step in steps)
+    if re.fullmatch(r"(?:verificando|conferindo) (?:as |os )?(?:conftest/fixtures|fixtures|testes|arquivos)"
+                    r" antes de (?:escrever|criar|rodar) (?:a |os )?(?:matriz(?: sintética)?|testes|suíte)[.!…]*",
+                    plain, re.I):
+        return True
+    return bool(_SHORT_PROGRESS.fullmatch(plain) or _COPY_COMMITMENT.fullmatch(plain))
+
+
 def detect_promise(text: str) -> bool:
     """Return True if the last relevant sentence announces a pending action.
 
@@ -525,12 +601,19 @@ def detect_promise(text: str) -> bool:
     """
     if not text or not text.strip():
         return False
+    if _ARTIFACT_WRITE.fullmatch(text.strip()) or ("`" in text and progress_notice(text)):
+        return True  # preserve a backtick-delimited destination
     cleaned = _strip_non_prose(text).replace("**", "").replace("__", "")
     last, punct = _last_sentence_with_punct(cleaned)
     if not last:
         return False
     if "?" in punct or last.endswith("?"):
         return False
+    last = _COURTESY.sub("", last, count=1)
+    if _DEFERRED.search(last):
+        return False
+    if progress_notice(last):
+        return True
     if _COPY_CONDITION_PT.match(last):
         return False
     if file_locale.step(last) == "copy" or ("`" in text and file_locale.step(
@@ -633,8 +716,14 @@ def is_explicit_echo(response_text: str, user_text: str) -> bool:
 
 
 _NO_ACTION = re.compile(
+    r"\b(?:(?:revogo|retiro|cancelo) (?:a )?(?:minha )?(?:autoriza[çc][ãa]o|permiss[ãa]o)|"
+    r"deixo de autorizar|(?:ap[oó]s|aguarde|espere)(?: pela)? (?:a )?(?:minha )?confirma[çc][ãa]o|"
+    r"(?:after|wait for) (?:my )?confirmation|"
+    r"n[ãa]o (?:autorizo|continue|prossiga)|i (?:revoke|withdraw) (?:my )?(?:authorization|permission)|"
+    r"(?:authorization|permission) (?:is |has been )?(?:revoked|withdrawn)|i (?:do not|don't) authorize|"
+    r"do not continue)\b|"
     r"\b(?:sem executar|(?:s[oó]|apenas) planej(?:e|ar)|n[aã]o (?:execute|rode|"
-    r"aja|use ferramentas|fa[çc]a nada)|aguarde (?:minha )?(?:aprovação|autorização)|"
+    r"aja|use ferramentas|fa[çc]a nada)|aguarde (?:minha )?(?:aprova|autoriza)[çc][ãa]o|"
     r"do not (?:execute|run|use tools|act)|don['’]t (?:execute|run|use tools)|plan only)\b", re.I)
 _AWAIT_APPROVAL = re.compile(
     r"\b(?:(?:ap[oó]s|com|mediante|aguardando|preciso d[ae]) (?:a )?(?:sua )?"
@@ -648,18 +737,49 @@ _NO_CHANGES = re.compile(
     r"(?:altere|modifique)\b)|(?:somente|apenas)\s+leitura|read-only)\b", re.I)
 
 
-def changes_forbidden(user: str) -> bool:
+def _current_restrictions(user: str) -> str:
     prompt = file_locale.restriction_text(user or "", _strip_non_prose(user or ""))
+    # Only remove an explicitly revoked, historical clause. A generic
+    # "autorizo" must never cancel a separate restriction in the same request.
+    prompt = re.sub(
+        r"(?:^|(?<=[.!;]))\s*(?:a restrição de somente leitura (?:foi (?:removida|revogada)|acabou)|"
+        r"revogo (?:a )?restrição de somente leitura|"
+        r"não é mais somente leitura|somente leitura não vale mais|"
+        r"não vale mais a restrição de somente leitura|deixo de exigir somente leitura|"
+        r"the read-only restriction has been lifted|read-only is lifted|"
+        r"i revoke the read-only restriction)[.!;,]\s*"
+        r"(?=(?:agora )?(?:autorizo (?:a edição(?: dos arquivos)?|alterações|o uso de ferramentas|editar(?: os arquivos)?)|"
+        r"pode (?:editar(?: os arquivos)?|fazer alterações)|edite os arquivos|(?:you may )?edit files|"
+        r"i authorize (?:edits|changes|tool use))(?: agora| now)?\s*(?:[.!;]|$))", " ", prompt)
+    prompt = re.sub(
+        r"(?:^|(?<=[.!;]))\s*(?:autorizo alterações e revogo a restrição de somente leitura|"
+        r"autorizo executar;\s*não aguarde minha aprovação)(?=[.!;]|$)", " ", prompt)
+    return re.sub(r"^após (?:a )?minha aprovação anterior,\s*(?=execute agora\b)", "", prompt)
+
+
+def changes_forbidden(user: str) -> bool:
+    prompt = _current_restrictions(user)
     return bool(_NO_CHANGES.search(prompt) or file_locale.READ_ONLY.search(prompt))
 
 
 def requires_permission(user: str, answer: str) -> bool:
-    prompt = file_locale.restriction_text(user or "", _strip_non_prose(user or ""))
+    prompt = _current_restrictions(user)
     reply = file_locale.normalize(_strip_non_prose(answer or ""))
     return bool(_NO_ACTION.search(prompt) or _NO_CHANGES.search(prompt) or
                 file_locale.READ_ONLY.search(prompt) or file_locale.NO_EXEC.search(prompt) or
                 file_locale.APPROVAL.search(prompt) or file_locale.APPROVAL.search(reply) or
                 _AWAIT_APPROVAL.search(reply))
+
+
+def redundant_confirmation(user: str, answer: str) -> bool:
+    """Only an unconditional go-ahead and a bare repeat of the same question."""
+    return bool(re.fullmatch(
+        r"(?:autorizo (?:explicitamente )?(?:executar(?: os testes(?: e editar arquivos)?)?|a execução(?: dos testes)?)|"
+        r"pode executar|i authorize (?:execution|you to run the tests))(?: agora| now)?[.!]*",
+        user.strip(), re.I)
+        and re.fullmatch(r"(?:posso (?:executar|prosseguir)\s*\?|aguardando sua (?:autorização|confirmação)[.…]*|"
+                         r"may i execute\s*\?|waiting for your authorization[.…]*)",
+                         answer.strip(), re.I))
 
 
 def _is_pending_promise(a: Attempt) -> bool:
@@ -708,6 +828,10 @@ def decide(a: Attempt, attempts_used: int) -> tuple[str, str]:
         return ("blocked", "blocked")
     if a.truncated or a.status not in _VALID_RUN_STATUSES:
         return ("incomplete", "truncated_or_failed")
+    if (a.tools_available and not a.saw_media and not a.saw_tool_result
+            and redundant_confirmation(a.user_text, a.text)):
+        return (("recover", "pending_promise") if attempts_used == 0
+                else ("incomplete", "orcamento esgotado"))
     if (a.tools_available and requires_permission(a.user_text, a.text)
             and (not a.text.strip() or detect_promise(a.text) or a.status == "interrupted"
                  or _is_missing_proof(a))):

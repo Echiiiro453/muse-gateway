@@ -104,12 +104,15 @@ async def handle(request, connection, error):
     # Bound chunked bodies before parsing multipart or invoking the provider.
     try:
         data = bytearray()
-        async for chunk in request.stream():
-            if len(data) + len(chunk) > limit:
-                return error(413, "Audio request too large", "invalid_request_error")
-            data.extend(chunk)
+        async with asyncio.timeout(60):
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > limit:
+                    return error(413, "Audio request too large", "invalid_request_error")
+                data.extend(chunk)
         item, fmt = await _parse(request, speech, bytes(data))
         del data
+    except TimeoutError:
+        return error(408, "Audio upload timed out", "invalid_request_error")
     except Exception:
         return error(400, "Invalid audio input, model, voice or format", "invalid_request_error")
     headers = {"Cache-Control": "no-store"}

@@ -138,7 +138,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def _is_conn_refused(exc: BaseException) -> bool:
@@ -2546,7 +2546,7 @@ def main(argv: list[str] | None = None) -> int:
         "rss_delta_mb": report["process"]["rss_delta_mb"],
     }), flush=True)
     return 1 if report["errors"] or report["meta"]["stop_reason"] \
-        not in (None, "planned_requests_completed") else 0
+        not in (None, "completed", "planned_requests_completed") else 0
 
 
 if __name__ == "__main__":

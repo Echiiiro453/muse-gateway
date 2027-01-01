@@ -282,9 +282,15 @@ def test_no_fake_final(client, monkeypatch, mode):
 
 
 def page(n, flags, pos, payload):
-    return (b"OggS\x00" + bytes([flags]) + pos.to_bytes(8, "little")
+    raw = (b"OggS\x00" + bytes([flags]) + pos.to_bytes(8, "little")
             + b"abcd" + n.to_bytes(4, "little") + bytes(4)
             + bytes([1, len(payload)]) + payload)
+    crc = 0
+    for b in raw:
+        crc ^= b << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ (0x04C11DB7 if crc & 0x80000000 else 0)) & 0xffffffff
+    return raw[:22] + crc.to_bytes(4, "little") + raw[26:]
 
 
 PAGES = [page(0, 2, 0, b"OpusHead\x01\x01" + bytes(9)),
@@ -304,6 +310,7 @@ def test_ogg(client):
 
 
 @pytest.mark.parametrize("pages", [[b"bad"], [PAGES[1]], [PAGES[0][:-1]],
+                                   [PAGES[0][:22] + bytes(4) + PAGES[0][26:]],
                                    PAGES[:2] + [page(2, 0, 96000, b"x")],
                                    PAGES + [page(3, 0, 5000, b"x")]])
 def test_invalid_ogg(pages):

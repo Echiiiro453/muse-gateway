@@ -65,6 +65,8 @@ class NoiseFrameDecoder:
             self._assemblies.pop(chunk_id, None)
             raise ValueError("totalChunks inconsistente")
         if index in a["chunks"]:
+            if a["chunks"][index] == payload:
+                return None
             self._assemblies.pop(chunk_id, None)
             raise ValueError(f"chunkIndex duplicado {index}")
         a["total_bytes"] += len(payload)

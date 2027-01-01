@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections import deque
+import hashlib
 from urllib.parse import urlencode, urlparse
 
 import requests
@@ -283,6 +284,22 @@ class _CommentaryGate:
             rem = self.comm_since + self.hold_s - time.monotonic()
             return min(wait_t, max(0.001, rem))
         return wait_t
+
+    async def receive(self, queue, wait_t):
+        # A timer for buffered prose can wake just before its deadline.
+        # Only the original transport deadline can signal an idle timeout.
+        deadline = time.monotonic() + wait_t
+        while True:
+            window = self.cap_wait(wait_t)
+            try:
+                return await asyncio.wait_for(queue.get(), timeout=window)
+            except asyncio.TimeoutError:
+                if window >= wait_t or not self.comm_buf or self.comm_since is None:
+                    raise
+                now = time.monotonic()
+                if now >= deadline or now - self.comm_since >= self.hold_s:
+                    raise
+                wait_t = deadline - now
 
     def safety_flush(self) -> list[dict]:
         if (self.enabled and self.comm_buf
@@ -1041,11 +1058,52 @@ def _ws_alive(ws) -> bool:
     return bool(getattr(ws, "open", False)) and getattr(ws, "close_code", None) is None
 
 
-def _ndjson_lines(leftovers: dict, stream_id: int, body: bytes) -> list[str]:
-    data = leftovers.pop(stream_id, b"") + body
+def _ndjson_lines(leftovers: dict, stream_id: int, body: bytes, *, presence=False) -> list[str]:
+    partial = leftovers.pop(stream_id, b"")
+    data = partial + body
     parts = data.split(b"\n")
-    leftovers[stream_id] = parts[-1]
-    return [p.decode("utf-8", "replace") for p in parts[:-1]]
+    if len(data) > 16 * 1024**2 and any(len(p) > 16 * 1024**2 for p in parts):
+        raise MuseError("NDJSON line limit", status=502, kind="stream_limit")
+    if parts[-1]:
+        if len(leftovers) >= 64 or len(parts[-1]) + sum(map(len, leftovers.values())) > 16 * 1024**2:
+            raise MuseError("NDJSON buffer limit", status=502, kind="stream_limit")
+        leftovers[stream_id] = parts[-1]
+    lines = []
+    for i, p in enumerate(parts[:-1]):
+        if not presence and i and p == parts[i - 1]:
+            if b'"delta.text_append"' not in p:
+                continue
+            # A complete sentence replayed immediately after a split is
+            # ambiguous. Keep repeated token fragments, including punctuation.
+            if i == 1 and partial:
+                try:
+                    text = json.loads(p)["payload"]["text"]
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    text = None
+                if (isinstance(text, str) and len(text.split(None, 1)) == 2
+                        and text.rstrip().endswith((".", "!", "?", "。", "！", "？"))):
+                    continue
+        lines.append(p.decode("utf-8", "replace"))
+    return lines
+
+
+class _SubscriptionEvents:
+    """Count identical text occurrences per subscription, emitting each ordinal once."""
+    def __init__(self):
+        self.counts = {}
+
+    def accept(self, line, stream, event):
+        key = hashlib.sha256(line.encode()).digest()
+        if key not in self.counts and len(self.counts) >= 65536:
+            raise MuseError("event limit", status=502, kind="stream_limit")
+        counts = self.counts.setdefault(key, {})
+        if counts and event != "delta.text_append":
+            return False
+        if stream not in counts and len(counts) >= 8:
+            raise MuseError("subscription limit", status=502, kind="stream_limit")
+        emitted = max(counts.values(), default=0)
+        counts[stream] = counts.get(stream, 0) + 1
+        return counts[stream] > emitted
 
 
 class _Waiter:
@@ -1127,6 +1185,14 @@ class MuseClient:
     # CURTO de graca — se o running chegar durante ele, o deadline sobe
     # pro teto cheio. Nao fica 120s pendurado num falso positivo.
     MEDIA_TAIL_GRACE_S = 8.0
+    TOOL_TAIL_GRACE_S = 60.0
+
+    def _commentary_grace(self, idle_timeout):
+        # A tool call can arrive tens of seconds after the commentary.
+        # Keep the same subscription; never submit a second generation.
+        if self._reg_commands:
+            return max(self.MEDIA_TAIL_GRACE_S, min(self.TOOL_TAIL_GRACE_S, idle_timeout))
+        return self.MEDIA_TAIL_GRACE_S
 
     # open_session: o cancel do turno throwaway ("ok") emite um
     # delta.message_done residual (interrupted, texto vazio) que, sem
@@ -1996,6 +2062,7 @@ class MuseClient:
             self._session_chat_stream.clear()
             self._global_sub_stream = None
             self._routed_invokes.clear()
+            self._orphan_leftovers.clear()
             self._gen = getattr(self, "_gen", 0) + 1
             self._global_subscribed = False
             self._reader_task = asyncio.create_task(self._reader_loop())
@@ -2011,11 +2078,13 @@ class MuseClient:
         lock = getattr(self, "_lock", None)
         if lock is None:
             lock = self._lock = asyncio.Lock()
+        cancelled = []
         async with lock:
             atual = asyncio.current_task()
             for t in (self._reader_task, self._heartbeat_task):
                 if t and t is not atual:
                     t.cancel()
+                    cancelled.append(t)
             self._reader_task = None
             self._heartbeat_task = None
             if self.ws:
@@ -2034,6 +2103,9 @@ class MuseClient:
                         http.close()  # requests.Session
                     except Exception:
                         pass
+        # The reader takes this same lock in its disconnect handler.
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
 
     async def _disconnect(self, gen: int | None = None) -> bool:
         if gen is not None and gen != self._gen:
@@ -2093,8 +2165,8 @@ class MuseClient:
                 raw = bytes(await ws.recv())
                 try:
                     resp = transport.decrypt_frame(raw)
-                except Exception as e:
-                    resp = Response("reset", 0, reset_reason=f"decode: {e}")
+                except Exception:
+                    break  # finally disconnects and wakes all waiters
                 if resp is not None:
                     matched = 0
                     for w in list(self._waiters):
@@ -2103,13 +2175,17 @@ class MuseClient:
                         # (invoke descartado cai no orphan capture).
                         if w.matches(resp) and w.offer(resp):
                             matched += 1
-                    if (matched == 0 and resp.kind == "body_chunk"
-                            and b'"client.invoke"' in resp.body):
+                    if (matched == 0 and resp.kind == "body_chunk" and resp.body
+                            and (resp.stream_id in self._orphan_leftovers
+                                 or not resp.body.endswith(b"\n") or b'"client.invoke"' in resp.body)):
                         # invoke chegou sem nenhum waiter casando: fora da
                         # janela de grace (multi-invoke atrasado) ou
                         # generator ja fechado. NAO descarta mais: enfileira
                         # pra o continue_turn seguinte drenar e responder.
-                        self._orphan_capture(resp.stream_id, resp.body)
+                        try:
+                            self._orphan_capture(resp.stream_id, resp.body)
+                        except (MuseError, RecursionError):
+                            self._orphan_leftovers.pop(resp.stream_id, None)
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
@@ -2137,6 +2213,7 @@ class MuseClient:
                 and self._orphan_seen[iid] != ts):
             return  # marca e de uma recaptura posterior — nao limpar
         self._orphan_seen.pop(iid, None)
+        self._routed_invokes.pop(iid, None)
         print(f"[{_now()}] [client.orphan] {motivo}: release de {iid[:8]} "
               f"falhou — removido do dedup (reenvio recapturavel)",
               flush=True)
@@ -2165,8 +2242,10 @@ class MuseClient:
                 continue
             if ev.get("type") != "event" or ev.get("event") != "client.invoke":
                 continue
-            p = ev.get("payload") or {}
-            iid = str(p.get("invoke_id") or "")
+            p = ev.get("payload")
+            if not isinstance(p, dict) or not isinstance(p.get("invoke_id"), str):
+                continue
+            iid = p["invoke_id"]
             if not iid:
                 # sem id nao ha como responder nem dedupar; registrar no
                 # log so pra nao sumir do forense
@@ -2175,7 +2254,7 @@ class MuseClient:
                       f"stream={stream_id}", flush=True)
                 continue
             now = time.monotonic()
-            if iid in self._orphan_seen:
+            if iid in self._orphan_seen or iid in self._routed_invokes:
                 continue  # reenvio de invoke ja enfileirado/liberado
             self._orphan_seen[iid] = now
             while len(self._orphan_seen) > 100:
@@ -2236,9 +2315,16 @@ class MuseClient:
             return []
         now = time.monotonic()
         fresh, stale = [], []  # ambos guardam (ts, ev)
-        while self._orphan_invokes:
+        for _ in range(len(self._orphan_invokes)):
             ts, ev = self._orphan_invokes.popleft()
-            if now - ts <= self.ORPHAN_TTL_S:
+            owner = (ev.get("payload") or {}).get("session_id")
+            if owner and str(owner) != session_id:
+                self._orphan_invokes.append((ts, ev))
+            elif now - ts <= self.ORPHAN_TTL_S:
+                iid = ev["payload"]["invoke_id"]
+                if iid in self._routed_invokes:
+                    continue
+                self._mark_routed(iid)
                 fresh.append((ts, ev))
             else:
                 stale.append((ts, ev))
@@ -2332,7 +2418,7 @@ class MuseClient:
                 if resp.kind != "body_chunk" or not resp.body:
                     continue
                 for line in _ndjson_lines(leftovers, resp.stream_id,
-                                          resp.body):
+                                          resp.body, presence=True):
                     line = line.strip()
                     if not line.startswith("{"):
                         continue
@@ -2389,8 +2475,10 @@ class MuseClient:
     async def request(self, method: str, path: str, body: bytes = b"",
                       timeout: float = 60.0, _retry: bool = True):
         """Request/response unico (usa waiter por stream_id)."""
-        status, data, _complete = await self.request_full(
+        status, data, complete = await self.request_full(
             method, path, body, timeout, _retry=_retry)
+        if not complete and 200 <= status < 300:
+            raise MuseError("incomplete response body", status=502, kind="incomplete_response")
         return status, data
 
     async def request_full(self, method: str, path: str,
@@ -2655,7 +2743,9 @@ class MuseClient:
         session_id proprio, tem que bater com a sessao do turno atual —
         invoke de outra sessao (web) e REJEITADO.
         """
-        inv_id = payload.get("invoke_id") or ""
+        inv_id = payload.get("invoke_id", "")
+        if not isinstance(inv_id, str):
+            return False
         if inv_id and inv_id in self._routed_invokes:
             return False
         psid = payload.get("session_id")
@@ -2664,23 +2754,19 @@ class MuseClient:
                   f"{str(psid)[:8]} != {session_id[:8]} cmd="
                   f"{payload.get('command_id')})", flush=True)
             return False
-        if self.dedicated or len(self._subscribed) <= 1:
-            # conn dedicada: invoke na conn = invoke da sessao. O flag
-            # dedicated (pool auto) cobre o caso da conn ter 2+
-            # subscriptions residuais (standby sid descartado, global):
-            # antes, o caminho estrito rejeitava invokes que cafram na
-            # subscription errada — drop silencioso e timeout de ~125s
-            # no cliente (takes 2-3 de 14/12, log: mine=False no
-            # stream=3 com turno na sessao certa).
-            if inv_id:
-                self._routed_invokes[inv_id] = None
-                while len(self._routed_invokes) > 1000:
-                    self._routed_invokes.pop(next(iter(self._routed_invokes)))
-            return True
-        if own_stream is not None and frame_stream == own_stream:
-            return True
-        owner = self._frame_session(frame_stream)
-        return owner is not None and owner == session_id
+        if not self.dedicated and len(self._subscribed) > 1:
+            if own_stream is None or frame_stream != own_stream:
+                owner = self._frame_session(frame_stream)
+                if owner is None or owner != session_id:
+                    return False
+        if inv_id:
+            self._mark_routed(inv_id)
+        return True
+
+    def _mark_routed(self, inv_id):
+        self._routed_invokes[inv_id] = None
+        while len(self._routed_invokes) > 1000:
+            self._routed_invokes.pop(next(iter(self._routed_invokes)))
 
     def _is_open_session_residual(self, ev: dict, sid: str,
                                   stream_id: int,
@@ -2906,7 +2992,7 @@ class MuseClient:
                 outcome = ""
                 got_text = False
                 reconnect = False
-                seen: set = set()
+                seen = _SubscriptionEvents()
                 leftovers: dict[int, bytes] = {}
                 # tail de media (ver MEDIA_TAIL_MAX_S): task.status e o
                 # sinal de geracao em andamento; commentary done = preambulo
@@ -2968,7 +3054,8 @@ class MuseClient:
                                 td = tail_deadline or (time.monotonic()
                                                        + self.MEDIA_TAIL_GRACE_S)
                                 rem = min(td,
-                                          last_ev_at + self.TAIL_QUIET_S,
+                                          last_ev_at + (self.TAIL_QUIET_S if tail_full or not self._reg_commands
+                                                        else self._commentary_grace(idle_timeout)),
                                           deadline) - time.monotonic()
                                 if rem <= 0:
                                     # backend morreu na geracao ou teto
@@ -2981,10 +3068,8 @@ class MuseClient:
                                 wait_t = min(idle_timeout,
                                              max(0.1,
                                                  deadline - time.monotonic()))
-                            wait_t = comm.cap_wait(wait_t)
                             try:
-                                resp = await asyncio.wait_for(
-                                    w.queue.get(), timeout=wait_t)
+                                resp = await comm.receive(w.queue, wait_t)
                             except asyncio.TimeoutError:
                                 _safety = comm.safety_flush()
                                 if _safety:
@@ -3071,14 +3156,14 @@ class MuseClient:
                                 continue
                             for line in _ndjson_lines(leftovers, resp.stream_id, resp.body):
                                 line = line.strip()
-                                if not line.startswith("{") or line in seen:
+                                if not line.startswith("{"):
                                     continue
-                                # dedupe: 2 subscriptions entregam linhas
-                                # byte-identicas
-                                seen.add(line)
                                 try:
                                     ev = json.loads(line)
                                 except json.JSONDecodeError:
+                                    continue
+                                if not isinstance(ev, dict) or (ev.get("event") != "client.invoke"
+                                        and not seen.accept(line, resp.stream_id, ev.get("event"))):
                                     continue
                                 if ev.get("type") != "event":
                                     continue
@@ -3194,7 +3279,7 @@ class MuseClient:
                                                          + (self.MEDIA_TAIL_MAX_S
                                                             if is_full
                                                             else
-                                                            self.MEDIA_TAIL_GRACE_S))
+                                                            self._commentary_grace(idle_timeout)))
                                         print(f"[{_now()}] [client.chat] done "
                                               f"de comentario (media) — tail "
                                               f"{'cheio' if is_full else 'grace'} "
@@ -3348,7 +3433,7 @@ class MuseClient:
             outcome = ""
             got_text = False
             last_done_text = ""
-            seen: set = set()
+            seen = _SubscriptionEvents()
             leftovers: dict[int, bytes] = {}
             task_state: str | None = None  # tail de media (ver chat())
             saw_media_task = False  # sticky (review gemini, media 5)
@@ -3482,7 +3567,8 @@ class MuseClient:
                         td = tail_deadline or (time.monotonic()
                                                + self.MEDIA_TAIL_GRACE_S)
                         rem = min(td,
-                                  last_ev_at + self.TAIL_QUIET_S,
+                                  last_ev_at + (self.TAIL_QUIET_S if tail_full or not self._reg_commands
+                                                else self._commentary_grace(idle_timeout)),
                                   deadline) - time.monotonic()
                         if rem <= 0:
                             outcome = "done"
@@ -3491,10 +3577,8 @@ class MuseClient:
                     else:
                         wait_t = min(idle_timeout,
                                      max(0.1, deadline - time.monotonic()))
-                    wait_t = comm.cap_wait(wait_t)
                     try:
-                        resp = await asyncio.wait_for(
-                            w.queue.get(), timeout=wait_t)
+                        resp = await comm.receive(w.queue, wait_t)
                     except asyncio.TimeoutError:
                         _safety = comm.safety_flush()
                         if _safety:
@@ -3527,12 +3611,14 @@ class MuseClient:
                         continue
                     for line in _ndjson_lines(leftovers, resp.stream_id, resp.body):
                         line = line.strip()
-                        if not line.startswith("{") or line in seen:
+                        if not line.startswith("{"):
                             continue
-                        seen.add(line)
                         try:
                             ev = json.loads(line)
                         except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict) or (ev.get("event") != "client.invoke"
+                                and not seen.accept(line, resp.stream_id, ev.get("event"))):
                             continue
                         if ev.get("type") != "event":
                             continue
@@ -3639,7 +3725,7 @@ class MuseClient:
                                                  + (self.MEDIA_TAIL_MAX_S
                                                     if is_full
                                                     else
-                                                    self.MEDIA_TAIL_GRACE_S))
+                                                    self._commentary_grace(idle_timeout)))
                                 print(f"[{_now()}] [client.continue] done de "
                                       f"comentario (media) — tail "
                                       f"{'cheio' if is_full else 'grace'} "

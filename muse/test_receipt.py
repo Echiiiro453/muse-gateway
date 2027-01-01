@@ -119,11 +119,11 @@ def _valid_json_receipt(obj) -> dict | None:
     present = {key: obj[key] for key in _JSON_KEYS if key in obj}
     if not present:
         return None
-    for value in present.values():
+    for key, value in present.items():
         # bool e subclasse de int: rejeitar explicitamente. Contagens
         # gigantes tambem nao sao recibo confiavel.
         if (isinstance(value, bool) or not isinstance(value, int)
-                or value < 0 or value > _MAX_COUNT):
+                or (value < 0 and key != "exit_code") or abs(value) > _MAX_COUNT):
             return None
     return present
 
@@ -182,6 +182,12 @@ def parse_details(text: str) -> tuple[bool, bool, int | None,
             exit_codes.add(fields["exit_code"])
 
     normalized = _normalize(remainder)
+    # Grouping is locale-specific. Only normalize a whole grouped count
+    # immediately followed by an unambiguous result label.
+    normalized = re.sub(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?=\s+(?:passed|failed|skipped|errors?)\b)",
+                        lambda m: m[0].replace(",", ""), normalized)
+    normalized = re.sub(r"(?<![\d.,])\d{1,3}(?:\.\d{3})+(?=\s+(?:testes?\s+)?(?:passaram|aprovados|falharam|ignorados)\b)",
+                        lambda m: m[0].replace(".", ""), normalized)
     # NFKD pode criar digitos que a guarda do texto original nao viu
     # (ex.: sobrescrito repetido vira sequencia longa de digitos).
     if len(normalized) > _MAX_TEXT or re.search(r"\d{10}", normalized):
@@ -221,7 +227,9 @@ def parse_details(text: str) -> tuple[bool, bool, int | None,
 
     # Nao somar (nem escolher entre) totais conflitantes.
     if (len(passed_counts) > 1 or len(failed_counts) > 1
-            or len(skipped_counts) > 1):
+            # A JSON test result and its wrapper process can legitimately
+            # have different exit codes. Either failure still takes priority.
+            or len(skipped_counts) > 1 or len(error_counts) > 1 or len(text_exit) > 1):
         return (True, True, None, None, None)
 
     approved = next(iter(passed_counts)) if passed_counts else 0

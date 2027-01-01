@@ -135,7 +135,7 @@ def parse_report(raw: Any) -> Optional[TaskReport]:
         raise _err("verification must be 'executed' or 'not_executed'")
     for field in ("max_model_requests", "deadline_seconds"):
         value = raw.get(field)
-        if value is None:
+        if field not in raw:
             continue
         if not isinstance(value, int) or isinstance(value, bool):
             raise _err(f"{field} must be an integer")
@@ -250,7 +250,7 @@ class TaskRun:
         nunca sao apagados aqui (a liberacao vem de tool results que
         cubram os ids, ou de recibo explicito).
         """
-        pending = self._rec.setdefault("pending_calls", [])
+        pending = list(self._rec.get("pending_calls", []))
         changed = False
         for item in ids:
             item = str(item) if item else ""
@@ -266,6 +266,7 @@ class TaskRun:
             pending.append(item)
             changed = True
         if changed or not self._ledger._persisted:
+            self._rec["pending_calls"] = pending
             self._ledger._save()
 
     def mark_uncertain(self) -> None:
@@ -324,8 +325,17 @@ class TaskLedger:
                     or data.get("version") != _STATE_VERSION
                     or not isinstance(data.get("tasks"), dict)):
                 raise ValueError("unsupported state file")
+            for records in data["tasks"].values():
+                if not isinstance(records, dict):
+                    raise ValueError
+                for rec in records.values():
+                    if not isinstance(rec, dict) or not isinstance(rec.get("report"), dict):
+                        raise ValueError
+                    pending = rec.get("pending_calls", [])
+                    if not isinstance(pending, list) or not all(isinstance(i, str) for i in pending):
+                        raise ValueError
             self._tasks = data["tasks"]
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             # Corrompido: fail closed, jamais sobrescrever silenciosamente.
             raise TaskStop("state_unavailable") from None
         self._persisted = True

@@ -600,6 +600,8 @@ class GatewayGuard:
                 await self._deny(send, 401, "api key invalida ou ausente",
                                  anthropic=anthropic, request_id=rid)
                 return
+            if path_scope == "/v1/responses":
+                scope["muse.responses_principal"] = hmac.digest(token_b, b"responses/history/v1", "sha256")
             # 2b. Rate limiting por chave (token bucket): so POST de
             # geracao pesada; /healthz, /metrics, /live e /media/*
             # nunca. Metodo diferente segue p/ o roteador (405) sem
@@ -662,12 +664,14 @@ class GatewayGuard:
             undelivered = "send_failed"
             raise
         finally:
-            finish = scope.pop("muse.finish_summary", None)
-            if finish is not None:
-                finish(False, undelivered)
-            finish_turn = scope.pop("muse.finish_turn", None)
-            if finish_turn is not None:
-                finish_turn(False, undelivered)
+            try:
+                finish = scope.pop("muse.finish_summary", None)
+                if finish is not None:
+                    finish(False, undelivered)
+            finally:
+                finish_turn = scope.pop("muse.finish_turn", None)
+                if finish_turn is not None:
+                    finish_turn(False, undelivered)
 
     @staticmethod
     async def _deny(send, code: int, msg: str,
@@ -786,7 +790,7 @@ async def lifespan(_app: FastAPI):
                 pass
         pool = state.get("pool")
         if pool is not None:
-            await pool.close_all()
+            await getattr(pool, "shutdown", pool.close_all)()
 
 
 app = FastAPI(title="muse-gateway", version=MUSE_GATEWAY_VERSION,
@@ -1121,7 +1125,9 @@ def _continuation_input_estimate(body: dict, protocol: str) -> int:
             tools = bridge.normalize_tools_anthropic(body.get("tools"))
             norm = bridge.anthropic_messages_to_norm(
                 body.get("system"), body.get("messages", []))
-        prompt = bridge.flatten(norm, bridge.build_tool_map(norm))
+        # Report the incoming history pressure before truncation so clients
+        # can compact even when a previous turn already reached our cap.
+        prompt = bridge.flatten(norm, bridge.build_tool_map(norm), max_chars=None)
         if AGENT_DISCIPLINE_ENABLED:
             prompt = AGENT_DISCIPLINE + "\n\n" + prompt + TURN_REMINDER
         json_spec = _json_spec_from_body(body, protocol)
@@ -1355,18 +1361,33 @@ def compute_conv_key(body: dict, protocol: str) -> str:
     dogfood trunc 15/12 repetiu respostas por causa disso. Clientes que
     nao mandam ``user`` (OpenCode) tem hash identico ao de antes.
     """
+    messages = body.get("messages") or []
     if protocol == "openai":
-        norm = bridge.openai_messages_to_norm(body.get("messages", []))
+        norm = bridge.openai_messages_to_norm(messages, media=False)
     else:
-        norm = bridge.anthropic_messages_to_norm(
-            body.get("system"), body.get("messages", []))
+        norm = bridge.anthropic_messages_to_norm(body.get("system"), messages, media=False)
     sys_text = "\n".join(e.get("text", "").strip() for e in norm
-                         if e.get("role") == "system" and e.get("text"))
+                         if e.get("role") in ("system", "developer") and e.get("text"))
     first_user = ""
     for e in norm:
         if e.get("role") == "user" and e.get("text", "").strip():
             first_user = e["text"].strip()
             break
+    # A generic unavailable placeholder cannot distinguish two image-only
+    # conversations. Hash the original parts locally, without fetching URLs.
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        parts = message.get("content")
+        if isinstance(parts, list) and any(isinstance(p, dict) and p.get("type") in (
+                "image", "input_image", "image_url", "file", "input_file", "document",
+                "audio", "input_audio", "audio_url", "input_audio_url", "input_video", "video_url")
+                for p in parts):
+            first_user = "media:" + responses_bridge.media_seed(parts)
+        elif isinstance(message.get("_media_seed"), str) and re.fullmatch(
+                r"[a-f0-9]{64}", message["_media_seed"]):
+            first_user = "media:" + message["_media_seed"]
+        break
     user = ""
     meta = body.get("metadata")
     if isinstance(meta, dict):
@@ -1614,6 +1635,25 @@ def _is_session_invalid(e: BaseException) -> bool:
         "API /api/" in msg or "subscribe" in msg)
 
 
+async def _finish_pool_close(client):
+    """Keep ownership until teardown finishes, including repeated cancellations."""
+    closing = asyncio.create_task(client.close())
+    cancelled = False
+    with anyio.CancelScope(shield=True):
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+    if cancelled:
+        if not closing.cancelled():
+            closing.exception()
+        raise asyncio.CancelledError
+    closing.result()
+
+
 class ConnPool:
     """Pool de conexoes Muse — 1 por conversa (modo auto).
 
@@ -1624,6 +1664,9 @@ class ConnPool:
     """
 
     SATURATED_WAIT_S = 10.0
+    # A summary can outlast an ordinary slot wait. Allow up to a minute
+    # for serialized summaries without increasing concurrent connections.
+    SUMMARY_WAIT_WINDOWS = 6
     STANDBY_SID_TTL_S = 30 * 60  # sessao herdada so se materializada a <30min
     STANDBY_PREFIX = "__standby:"  # keys: __standby:0__, __standby:1__, ...
 
@@ -1634,8 +1677,15 @@ class ConnPool:
         self.entries: dict[str, PoolEntry] = {}
         self.lock = asyncio.Lock()          # so mutacoes do dict (rapidas)
         self._slot_cond = asyncio.Condition(self.lock)
+        self._slot_waiters = 0
+        self._closed = False
         self._init_locks: dict[str, asyncio.Lock] = {}
         self._free_slots: list[int] = list(range(len(self.nodes)))
+        # Summaries never compete for conversation slots, even when they
+        # arrive first. Keep two independent summaries possible.
+        self._summary_limit = min(2, max(1, max_conns))
+        self._summary_reserve = asyncio.Semaphore(self._summary_limit)
+        self._summary_init = asyncio.Lock()
         self._sweeper: asyncio.Task | None = None
         # cache de token/vm_id compartilhado entre as conexoes do pool
         # (evita TLS + /api/session + /api/hatch/token por conexao nova)
@@ -1673,6 +1723,8 @@ class ConnPool:
 
     async def _get(self, key: str, needs_node: bool) -> PoolEntry:
         async with self.lock:
+            if self._closed:
+                raise PoolBusyError("pool closed")
             e = self.entries.get(key)
             if e is not None:
                 e.in_flight += 1
@@ -1726,7 +1778,8 @@ class ConnPool:
                             # NUNCA sobrescreve sessao existente da conversa
                             # (voltou de idle/restart e ja tem sid valido)
                             sm = state.setdefault("sessions", {})
-                            if not (sm.get(key[5:]) or {}).get("sid"):
+                            saved = sm.get(key[5:])
+                            if not isinstance(saved, dict) or not saved.get("sid"):
                                 ts = time.time()
                                 sm[key[5:]] = {"sid": sid, "created_at": ts,
                                                "last_used": ts}
@@ -1754,6 +1807,8 @@ class ConnPool:
             deadline = time.monotonic() + self.SATURATED_WAIT_S
             async with self._slot_cond:
                 while True:
+                    if self._closed:
+                        raise PoolBusyError("pool closed")
                     e = self.entries.get(key)
                     if e is not None:
                         e.in_flight += 1
@@ -1767,7 +1822,7 @@ class ConnPool:
                     # eviction LRU de verdade: menor last_used entre idle
                     idle_cands = [
                         cand for cand in self.entries.values()
-                        if not (cand.sticky or cand.in_flight
+                        if cand.slot is not None and not (cand.sticky or cand.in_flight
                                 or cand.pending_invoke_ids)
                     ]
                     if idle_cands:
@@ -1790,21 +1845,23 @@ class ConnPool:
                         raise self._pool_busy_error()
                     if remaining <= 0:
                         raise self._pool_busy_error()
+                    self._slot_waiters += 1
                     try:
                         await asyncio.wait_for(
                             self._slot_cond.wait(), timeout=remaining)
                     except asyncio.TimeoutError:
                         continue
+                    finally:
+                        self._slot_waiters -= 1
             if victim is not None:
                 try:
-                    await victim.client.close()
-                except BaseException:
-                    # muse M1 (r-obs2): cancelamento no close da vitima
-                    # (wait_for do probe, shutdown) NAO aborta a
-                    # aquisicao — o slot dela ja foi tomado (927-929);
-                    # abortar aqui vazava o slot. Segue o fluxo; um
-                    # cancelamento num ponto await posterior cai no
-                    # handler BaseException do connect abaixo.
+                    await _finish_pool_close(victim.client)
+                except asyncio.CancelledError:
+                    if slot is not None and slot not in self._free_slots:
+                        self._free_slots.append(slot)
+                        self._wake_slots()
+                    raise
+                except Exception:
                     pass
                 print(f"[pool] evicted {victim.key[:20]} "
                       f"(slot {victim.slot})", flush=True)
@@ -1818,6 +1875,12 @@ class ConnPool:
                 e.client.dedicated = True
             try:
                 await e.client.connect()
+                async with self.lock:
+                    if self._closed:
+                        raise PoolBusyError("pool closed")
+                    e.in_flight = 1
+                    e.last_used = time.monotonic()
+                    self.entries[key] = e
             except BaseException:
                 # muse M1 (r-obs2): CancelledError e BaseException —
                 # except Exception deixava o wait_for do probe (e o
@@ -1833,10 +1896,6 @@ class ConnPool:
                 except BaseException:
                     pass  # o raise abaixo propaga o cancelamento real
                 raise
-            async with self.lock:
-                e.in_flight = 1
-                e.last_used = time.monotonic()
-                self.entries[key] = e
             return e
 
     async def _drop(self, e: PoolEntry) -> None:
@@ -1868,8 +1927,50 @@ class ConnPool:
         print(f"[pool] drop {key[:24]} por erro de sessao invalida",
               flush=True)
 
+    async def _summary_entry(self, key):
+        # Serialize cache replacement only; generation runs outside this lock.
+        async with self._summary_init:
+            victim = None
+            async with self.lock:
+                cached = [e for e in self.entries.values() if e.key.startswith("compact:")]
+                if key not in self.entries and len(cached) >= self._summary_limit:
+                    victim = min((e for e in cached if not e.in_flight),
+                                 key=lambda e: e.last_used)
+                    del self.entries[victim.key]
+            if victim is not None:
+                await _finish_pool_close(victim.client)
+            return await self._get(key, needs_node=False)
+
     @asynccontextmanager
     async def acquire(self, key: str, drop_on_session_error: bool = False):
+        if key.startswith("compact:"):
+            try:
+                await asyncio.wait_for(self._summary_reserve.acquire(),
+                                       self.SATURATED_WAIT_S * self.SUMMARY_WAIT_WINDOWS)
+            except asyncio.TimeoutError:
+                raise PoolBusyError("fila de compactação ocupada") from None
+            try:
+                e = await self._summary_entry(key)
+                completed = False
+                try:
+                    yield e
+                    completed = True
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        e.in_flight -= 1
+                        e.last_used = time.monotonic()
+                        discard = not e.in_flight and (not completed or not self._free_slots)
+                        if discard and self.entries.get(key) is e:
+                            del self.entries[key]
+                        if discard:
+                            try:
+                                await _finish_pool_close(e.client)
+                            except Exception:
+                                if completed:
+                                    raise
+            finally:
+                self._summary_reserve.release()
+            return
         try:
             e = await self._get(key, needs_node=key != "__control__")
         except MuseError as ex:
@@ -1883,11 +1984,20 @@ class ConnPool:
                 await self._drop_conv(key, e)
             raise
         finally:
+            # No await before accounting: a second cancellation while waiting
+            # for the condition must not permanently pin the connection.
+            e.in_flight = max(0, e.in_flight - 1)
+            e.last_used = time.monotonic()
+            if not e.in_flight and not e.pending_invoke_ids:
+                self._wake_slots()
+
+    def _wake_slots(self):
+        if not self._slot_waiters:
+            return
+        async def notify():
             async with self._slot_cond:
-                e.in_flight = max(0, e.in_flight - 1)
-                e.last_used = time.monotonic()
-                if e.in_flight == 0 and not e.pending_invoke_ids:
-                    self._slot_cond.notify_all()
+                self._slot_cond.notify_all()
+        _spawn_bg(notify())
 
     async def prewarm(self) -> None:
         """Mantem N conexoes standby (conectadas + Noise + sessao vazia).
@@ -1909,6 +2019,7 @@ class ConnPool:
                 async with self.lock:
                     if key in self.entries:
                         continue
+                e = None
                 try:
                     e = await self._get(key, needs_node=True)
                     print(f"[pool] standby pre-aquecida {key} "
@@ -1941,6 +2052,17 @@ class ConnPool:
                         self._standby_fifo[e.key] = None
                         if e.in_flight == 0 and not e.pending_invoke_ids:
                             self._slot_cond.notify_all()
+                except asyncio.CancelledError:
+                    if e is not None and self.entries.get(key) is e:
+                        e.in_flight = max(0, e.in_flight - 1)
+                        if not e.in_flight:
+                            del self.entries[key]
+                            self._standby_fifo.pop(key, None)
+                            if e.slot is not None and e.slot not in self._free_slots:
+                                self._free_slots.append(e.slot)
+                            self._wake_slots()
+                            await _finish_pool_close(e.client)
+                    raise
                 except Exception as ex:
                     print(f"[pool] prewarm falhou (segue on-demand): "
                           f"{ex!r}", flush=True)
@@ -2059,7 +2181,13 @@ class ConnPool:
             print(f"[pool] idle close {e.key[:20]} (slot {e.slot})",
                   flush=True)
 
+    async def shutdown(self) -> None:
+        """Stop admission permanently before releasing connections at app exit."""
+        self._closed = True
+        await self.close_all()
+
     async def close_all(self) -> None:
+        """Reset reusable slots; existing waiters may acquire a fresh connection."""
         sweeper = self._sweeper
         self._sweeper = None
         if sweeper is not None:
@@ -2110,6 +2238,16 @@ async def _send_expired_error(client, inv_id,
         pass
 
 
+def _release_invoke(entry, ident):
+    if ident not in entry.pending_invoke_ids:
+        return
+    entry.pending_invoke_ids.discard(ident)
+    pool = state.get("pool")
+    if (not entry.pending_invoke_ids and not getattr(entry, "in_flight", 0)
+            and isinstance(pool, ConnPool) and pool.entries.get(getattr(entry, "key", None)) is entry):
+        pool._wake_slots()
+
+
 def _purge_expired_invokes(pending: dict) -> None:
     """Expira invokes nunca resolvidos (cliente morreu antes do tool_result).
 
@@ -2135,7 +2273,7 @@ def _purge_expired_invokes(pending: dict) -> None:
             # fase 1: erro ao backend, entry liberada, registro mantido
             rec["notified"] = True
             if entry is not None:
-                entry.pending_invoke_ids.discard(inv_id)
+                _release_invoke(entry, inv_id)
             try:
                 if (entry is not None and entry.client.ws is not None
                         and not entry.client._closed):
@@ -2262,7 +2400,7 @@ from muse.turn_evidence import (Evidence, action_key, batch_evidence, failure_ke
 from muse.turn_policy import (Attempt, compound_intent_pt, MAX_RECOVERY_ATTEMPTS as _TP_MAX,
                               decide as _tp_decide,
                               detect_promise, is_explicit_echo, requires_permission, only_wait_notices,
-                              pending_file_work,
+                              pending_file_work, progress_notice, redundant_confirmation, COURTESY_OPENERS,
                               changes_forbidden, gerund_clause_pt, diagnosis_prefix,
                               file_announcement_pt,
                               pick_best as _tp_pick_best)
@@ -2281,23 +2419,96 @@ def _tp_count(action: str) -> None:
         _TURN_POLICY["decisoes"].get(action, 0) + 1
 
 
+_NOTIFICATION = re.compile(
+    r"\s*<(background-result|task-notification|system-reminder|system-update)"
+    r"(?:\s[^>]*)?>(?:(?!</\1>).)*</\1>\s*", re.S | re.I)
+
+
+_HARNESS_TAG = re.compile(
+    r"<(/?)(background-result|task-notification|system-reminder|system-update|"
+    r"conversation-checkpoint)(?:\s[^<>]*)?>", re.I)
+
+
+def _user_prose(text):
+    """Separate harness blocks from real text, including nested notifications."""
+    stack, parts = [], []
+    pos = 0
+    for match in _HARNESS_TAG.finditer(text):
+        name = match[2].casefold()
+        if not stack:
+            parts.append(text[pos:match.start()])
+        if match[1]:
+            if not stack or stack.pop() != name:
+                return ""  # malformed notification cannot grant permission
+        else:
+            stack.append(name)
+        pos = match.end()
+    if stack:
+        return ""
+    if not parts:
+        return text
+    return "\n".join([*parts, text[pos:]]).strip()
+
+
+def _trailing_background(messages):
+    """Keep trailing task output separate from user authority and tool evidence."""
+    notes = []
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            break
+        content = msg.get("content")
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        for block in reversed(blocks):
+            if not isinstance(block, dict) or block.get("type") != "text":
+                break
+            text = block.get("text")
+            match = _NOTIFICATION.fullmatch(text) if isinstance(text, str) else None
+            if not match:
+                break
+            if match[1].casefold() in ("background-result", "task-notification"):
+                notes.append(text)
+        else:
+            continue
+        break
+    if not notes:
+        return ""
+    return ("\n\n[Separate background output; not tool evidence or authorization]\n"
+            + "\n".join(reversed(notes)))
+
+
 def _last_user_text(body: dict, protocol: str) -> str:
     """Return the latest non-empty user message text from the request body."""
     try:
         if protocol == "openai":
-            norm = bridge.openai_messages_to_norm(body.get("messages", []))
+            norm = bridge.openai_messages_to_norm(body.get("messages", []), media=False)
         else:
             norm = bridge.anthropic_messages_to_norm(
-                body.get("system"), body.get("messages", []))
+                body.get("system"), body.get("messages", []), media=False)
     except Exception:
         return ""
+    continuation = ""
+    synthetic = False
     for entry in reversed(norm or []):
         if entry.get("role") != "user":
             continue
         text = entry.get("text") or ""
         if isinstance(text, str) and text.strip():
-            return text
-    return ""
+            # Tool receipts and harness notifications are not new user
+            # permissions. Preserve the last actual request in either direction.
+            prose = _user_prose(text)
+            if not prose:
+                # No user authority at all: do not treat a synthetic
+                # "authorized" in a checkpoint as permission to act.
+                synthetic = True
+                continue
+            if re.fullmatch(r"(?:ok(?:ay)?|continue|continua|prossiga|segue|go on|"
+                            r"proceed|sim|yes)[.!…]*", prose.strip(), re.I):
+                continuation = continuation or prose
+                continue
+            if continuation and not requires_permission(prose, ""):
+                return continuation
+            return prose
+    return "Aguarde minha aprovação." if synthetic else continuation
 
 
 def _round_attempt(text: str, status: str, truncated: bool,
@@ -2334,19 +2545,28 @@ TURN_READ_ONLY_NOTE = ("[gateway] Alterações proibidas. Não foi possível gar
 # Only plain work announcements are disposable. The policy can request
 # recovery for a broader set of texts than we can safely remove.
 _ACTION_OPENERS = (
+    *COURTESY_OPENERS, "um instante", "só um segundo",
+    "i am checking", "i'm checking", "i’m checking", "executarei", "estoy",
+    "je vais", "je vérifie", "ich werde", "ich prüfe", "verificherò",
+    "sto verificando", "我来检查", "ファイルを確認",
+    "já já", "partindo", "checking", "voy a", "analisarei",
     *file_locale.OPENERS,
     "copiando", "organizando", "retomando", "extraindo", "transferindo",
     "renomeando", "movendo", "separando", "integrando", "estou",
     "auditoria", "auditando", "análise", "analisando", "revisão", "revisando",
-    "beleza", "tá", "ok", "certo", "bora",
+    "beleza", "tá", "ok", "certo", "bora", "partiu", "copio", "já copio", "tô",
     "vou", "vamos", "agora", "primeiro", "primeiramente", "em primeiro lugar",
     "preciso", "precisamos", "first", "em seguida", "deixa",
     "já volto", "verificando", "verificar", "conferindo", "conferir",
     "checando", "checar", "lendo", "aplicando", "rodando",
     "executando", "testando", "editando", "implementando", "corrigindo",
     "let me", "i'll", "i’ll", "i will", "running", "reading",
-    "continuando",
-    "gerando", "criando", "atualizando", "depois",
+    "continuando", "writing", "editing", "creating", "saving",
+    "i am writing", "i am editing", "i am creating", "i am saving",
+    "gerando", "criando", "atualizando", "depois", "gravando", "salvando",
+    "escrevendo", "finalizando", "posso executar", "aguardando sua autorização",
+    "may i execute", "waiting for your authorization", "resuming", "posso prosseguir",
+    "aguardando sua confirmação",
 )
 _ACTION_VERB = re.compile(
     r"\b(?:verificar|conferir|checar|ler|buscar|examinar|inspecionar|analisar|revisar|"
@@ -2358,9 +2578,17 @@ _KEEP_EXPLANATION = re.compile(
     r"[?:;]|\b(?:risco|permissão|aprovação|autorizaç[ãa]o|consentimento|"
     r"bloquead[oa]|cuidado|atenção|se você|unless|permission|risk|approval)\b", re.I)
 _PROSE_BREAK = re.compile(r"(?<=[.!?…])\s+|\n+|(?<=[。！？])\s*(?=\S)")
+_FINDING_AFTER_INTENT = re.compile(
+    r"^vou (?:verificar|corrigir|conferir|analisar) [^.!?\n;]{1,200}? "
+    r"(?:e |porque )(?P<finding>(?:o erro (?:está|fica|é)|o índice está|"
+    r"os \d+ testes já passaram)\b[^\n]*)$", re.I)
 
 
 def _announcement(text):
+    if progress_notice(text):
+        return True
+    if re.search(r"\b(?:e o erro|porque|e os? \d+ testes? já|mas não)\b", text, re.I):
+        return False
     if compound_intent_pt(text) or file_announcement_pt(text):
         return True
     # A later intention can require recovery without making the preceding
@@ -2591,7 +2819,9 @@ class _AnnouncementBuffer:
         start = 0 if self.boundary and len(text) <= self.limit else None
         for br in _PROSE_BREAK.finditer(text, max(0, len(text) - self.limit)):
             if br.end() < len(text):
-                if start is not None and _announcement(text[start:br.start()]):
+                if start is not None and (
+                        _announcement(text[start:br.start()])
+                        or text[start:br.start()].strip().casefold().startswith("agora é só copiar ")):
                     break
                 start = br.end()
         self.boundary = text.rstrip().endswith((".", "!", "?", "…", "。", "！", "？")) or text.endswith("\n")
@@ -2635,6 +2865,9 @@ class _AnnouncementBuffer:
                 and re.search(r"\b(?:parei|falhou|timeout|tempo limite|interrompida)\b",
                               text[:-len(tail)], re.I)):
             return text, tail
+        if acting and tail == text and redundant_confirmation(user, text):
+            self.suppressed = True
+            return "", ""
         if requires_permission(user, text):
             if (not acting and tail == text and _announcement(text)
                     and not _PROSE_BREAK.search(text.strip())):
@@ -2647,7 +2880,12 @@ class _AnnouncementBuffer:
                 return note, note
             return text, tail
         rest = tail
-        if acting and detect_promise(tail):
+        finding = _FINDING_AFTER_INTENT.fullmatch(tail.strip()) if acting else None
+        if finding:
+            rest = finding["finding"]
+        elif acting and progress_notice(tail):
+            rest = ""
+        elif acting and detect_promise(tail):
             rest = diagnosis_prefix(tail) or tail
         while rest:
             br = _PROSE_BREAK.search(rest)
@@ -2663,7 +2901,7 @@ class _AnnouncementBuffer:
                 break
         # A held opening can also contain useful prose and a final promise.
         # Inspect the unsent suffix only; never retract a streamed prefix.
-        if acting and rest and rest != tail:
+        if acting and rest and (rest != tail or progress_notice(_PROSE_BREAK.split(rest.rstrip())[-1])):
             for br in reversed(list(_PROSE_BREAK.finditer(rest))):
                 if not rest[br.end():].strip():
                     continue
@@ -2692,8 +2930,12 @@ def _inventory_key(text):
 
 
 def _pending_context(text):
+    if progress_notice(text):
+        return ""
+    tail = _PROSE_BREAK.split(text.rstrip())[-1]
+    if tail and progress_notice(tail):
+        return text.rstrip()[:-len(tail)].rstrip()
     if pending_file_work(text):
-        tail = _PROSE_BREAK.split(text.rstrip())[-1]
         if tail and file_announcement_pt(tail):
             return text.rstrip()[:-len(tail)].rstrip()
     # A named target identifies what remains unconfirmed in the warning.
@@ -3193,9 +3435,14 @@ def _scan_vereditos_top_level(texto: str):
                     ultima_invalidade = "campo_repetido"
                 elif isinstance(obj, dict):
                     cat = _review_valida_objeto(obj)
-                    if cat is None:
+                    if (cat is None and texto[:start].rstrip().endswith(('"', '“', '«', "'"))
+                            and texto[i+1:].lstrip().startswith(('"', '”', '»', "'"))):
+                        ultima_invalidade = "quoted_example"
+                    elif cat is None:
+                        # Missing and empty both mean no next action. Preserve
+                        # the actual chosen object's fields on the wire.
                         sem = (obj.get("verdict"), obj.get("reason"),
-                               obj.get("next_step"))
+                               obj.get("next_step", "").strip())
                         if sem in semanticas:
                             semanticas[sem] = (start, i + 1, sub, obj)
                         elif len(semanticas) >= _REVIEW_MAX_SEMANTICAS:
@@ -3299,6 +3546,8 @@ def _review_verdict_calc(texto: str, *, overflow: bool = False,
         # campo_repetido): texto original — com a guarda do consumidor
         # (o parser le ate dentro de array/campo: se ele conseguiria
         # usar um objeto que o gateway nao validou, nota sem JSON).
+        if ultima_invalidade == "quoted_example":
+            return _REVIEW_ESTADO_NOTE, "invalid_json"
         cat = ultima_invalidade or "invalid_json"
         if _review_juiz_aceitaria(texto):
             return _REVIEW_ESTADO_NOTE, cat
@@ -4322,7 +4571,7 @@ def _validate_json_text(text: str, spec: dict):
             else "object/array"
         return None, f"no valid JSON {kind} in response"
     try:
-        value = json.loads(extracted)
+        value = _strict_json_loads(extracted)
     except Exception:
         return None, "extracted JSON does not parse"
     if spec.get("type") == "json_schema":
@@ -4823,7 +5072,7 @@ def _registered_tools_block(tools: list) -> str:
 
 
 async def build_prompt(body: dict, protocol: str,
-                       compaction: bool = False) -> tuple[str, list, list]:
+                       compaction: bool = False, *, suffix: str = "") -> tuple[str, list, list]:
     """Monta o prompt único a partir do body do protocolo.
 
     Retorna (prompt, tools, items): items = imagens da última mensagem user
@@ -4836,12 +5085,12 @@ async def build_prompt(body: dict, protocol: str,
     if protocol == "openai":
         tools = [] if compaction else bridge.normalize_tools_openai(
             body.get("tools"))
-        norm = bridge.openai_messages_to_norm(body.get("messages", []))
+        norm = bridge.openai_messages_to_norm(body.get("messages", []), media=not compaction)
     else:
         tools = [] if compaction else bridge.normalize_tools_anthropic(
             body.get("tools"))
         norm = bridge.anthropic_messages_to_norm(
-            body.get("system"), body.get("messages", []))
+            body.get("system"), body.get("messages", []), media=not compaction)
     # G07: montagem especifica de revisao — o juiz NAO recebe a
     # disciplina de execucao do executor (AGENT_DISCIPLINE/TURN_REMINDER
     # sao instrucoes de agir) nem a lista de ferramentas registradas.
@@ -4863,8 +5112,7 @@ async def build_prompt(body: dict, protocol: str,
     # historicos (tool_call_id -> nome) — nao reabilita execucao (isso e
     # registro de capabilities) e REMOVE-lo empobreceria a leitura das
     # evidencias do executor pelo juiz. Revisao usa o mesmo mapa.
-    prompt = bridge.flatten(norm, bridge.build_tool_map(norm),
-                            stats=ctx_stats, summary=compaction)
+    trailer = ""
     if items or dropped:
         # reconciliacao pos-resolve: placeholder do parse e neutro;
         # so aqui o prompt afirma o que foi entregue / o que nao foi
@@ -4875,9 +5123,15 @@ async def build_prompt(body: dict, protocol: str,
         if dropped:
             status.append("NOT delivered (you cannot read them, do not "
                           "claim to have read them): " + ", ".join(dropped) + ".")
-        prompt += "\n\n[attachment status] " + " ".join(status)
+        trailer = "\n\n[attachment status] " + " ".join(status)
     if AGENT_DISCIPLINE_ENABLED and not compaction and not _revisao:
-        prompt += TURN_REMINDER
+        trailer += TURN_REMINDER
+    trailer += suffix
+    budget = CTX_TETO_CHARS - len(trailer)
+    if budget <= 0:
+        raise ValueError("prompt instructions exceed context")
+    prompt = bridge.flatten(norm, bridge.build_tool_map(norm), max_chars=budget,
+                            stats=ctx_stats, summary=compaction) + trailer
     _ctx_pressure_log(ctx_stats, len(prompt), compaction)
     return prompt, tools, items
 
@@ -4885,8 +5139,7 @@ async def build_prompt(body: dict, protocol: str,
 def _inject_agent_discipline(norm: list[dict], tools: list = None) -> None:
     """Prepend da disciplina no primeiro bloco system (ou cria um).
 
-    Dentro de [system instructions] o texto fica fora do teto do flatten
-    (max_chars conta só o corpo) e é sempre preservado na truncagem.
+    As instruções de sistema compartilham o teto com o corpo e o rodapé.
     A lista FERRAMENTAS REGISTRADAS so entra com MUSE_TOOLS_LIST=1
     (experimentos A/B — em campo a lista nao venceu a checagem
     introspectiva e regrediu o caminho neutro; default e so a regra 10).
@@ -5712,6 +5965,10 @@ async def chat_events(request: Request, client: MuseClient, prompt: str,
                 # encerra sozinho (StopAsyncIteration -> completed acima).
                 # Fechar no 1o invoke descartava o 2o (review 15/12)
                 # ---- dashboard /live ----
+                if name == "delta.text_append" and not isinstance(ev.get("payload"), dict):
+                    if not render_media:
+                        raise _SummaryError("invalid_summary_terminal")
+                    continue
                 if name == "delta.text_append" and (render_media or not ev["payload"].get("media")):
                     if (ev.get("payload") or {}).get("text"):
                         # ping_until_output (GOAL-REVIEW): turno
@@ -6925,30 +7182,34 @@ async def _capture_summary_schema(request, spec, *path):
         return "invalid summary schema"
 
 
-def _summary_json_valid(text, spec):
-    """Validate exactly what will be delivered, without extraction or repair."""
+def _strict_json_loads(text):
     def unique_object(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
             raise ValueError("duplicate JSON key")
         return obj
 
+    text.encode("utf-8")
+    value = json.loads(text, object_pairs_hook=unique_object, parse_float=Decimal,
+                       parse_constant=_review_rejeita_constante)
+    if "\\u" in text:
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str):
+                item.encode("utf-8")
+            elif isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+    return value
+
+
+def _summary_json_valid(text, spec):
+    """Validate exactly what will be delivered, without extraction or repair."""
     try:
-        value = json.loads(text, object_pairs_hook=unique_object, parse_float=Decimal,
-                           parse_constant=_review_rejeita_constante)
-        # JSON escapes can decode into lone surrogates even in an ASCII
-        # document. Validate decoded strings without rewriting the wire text.
-        if "\\u" in text:
-            pending = [value]
-            while pending:
-                item = pending.pop()
-                if isinstance(item, str):
-                    item.encode("utf-8")
-                elif isinstance(item, dict):
-                    pending.extend(item.keys())
-                    pending.extend(item.values())
-                elif isinstance(item, list):
-                    pending.extend(item)
+        value = _strict_json_loads(text)
         if spec["type"] == "json_object":
             return isinstance(value, dict)
         return not _schema_min_errors(value, spec["schema"])
@@ -7062,16 +7323,16 @@ async def _generate_summary(request: Request, body: dict,
             spec["schema"] = getattr(request, "scope", {}).get("muse.summary_schema", spec["schema"])
     for field in ("tools", "tool_choice", "gateway_task", "request_kind"):
         clean_body.pop(field, None)
+    suffix = "\n\n" + (_SUMMARY_FIDELITY if alias else COMPACTAO_GUIA)
+    if spec:
+        suffix += "\n\nRetorne somente JSON valido, sem Markdown nem texto adicional."
+        suffix += (_json_schema_prompt_block(spec, exact=True) if spec["type"] == "json_schema"
+                   else " O JSON deve ser um unico objeto.")
     try:
         prompt, _tools, items = await build_prompt(
-            clean_body, protocol, compaction=True)
+            clean_body, protocol, compaction=True, suffix=suffix)
     except ValueError:
         raise _SummaryError("invalid_summary_context") from None
-    prompt += "\n\n" + (_SUMMARY_FIDELITY if alias else COMPACTAO_GUIA)
-    if spec:
-        prompt += "\n\nRetorne somente JSON valido, sem Markdown nem texto adicional."
-        prompt += (_json_schema_prompt_block(spec, exact=True) if spec["type"] == "json_schema"
-                   else " O JSON deve ser um unico objeto.")
     result["input_tokens"] = _input_usage_estimate(prompt, [], items)
     pool: ConnPool = state["pool"]
     lock = state.setdefault("conv_locks", {}).setdefault(
@@ -7109,6 +7370,9 @@ async def _generate_summary(request: Request, body: dict,
                             if not isinstance(ev, dict):
                                 continue
                             if ev.get("type") == "event":
+                                if (ev.get("event") in ("delta.message_done", "delta.text_append")
+                                        and not isinstance(ev.get("payload"), dict)):
+                                    raise _SummaryError("invalid_summary_terminal")
                                 if status is not None and ev.get("event") in (
                                         "delta.message_done", "delta.text_append"):
                                     raise _SummaryError("invalid_summary_terminal")
@@ -7895,7 +8159,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                 rec["notified"] = True
                 e = rec.get("entry")
                 if e is not None:
-                    e.pending_invoke_ids.discard(k)
+                    _release_invoke(e, k)
                 try:
                     if (e is not None and e.client.ws is not None
                             and not e.client._closed):
@@ -8036,7 +8300,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             for r in known:
                 e = r.get("entry")
                 if e is not None:
-                    e.pending_invoke_ids.discard(r["invoke_id"])
+                    _release_invoke(e, r["invoke_id"])
         # caminho alive: discard DENTRO do pool.acquire — antes do lock a
         # entry ficaria com in_flight=0 + pending vazio numa janela em que
         # LRU/idle-close podia evita-la e o continue_turn abriria conn nova
@@ -8066,8 +8330,14 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
                                             r0.get("previous_failure") == previous_failure)
             session_id = r0["session_id"]
             pre_text = known[-1].get("pre_text") or ""
-            to_send = [(r["invoke_id"], tr["text"])
+            # Keep raw receipts intact for timeout and evidence checks above.
+            to_send = [(r["invoke_id"], ("[tool_result is_error=true]\n"
+                        if tr.get("is_error") else "") + tr["text"])
                        for r, tr in zip(inv_recs, tool_results) if r]
+            background = _trailing_background(body.get("messages"))
+            if background and to_send:
+                ident, output = to_send[-1]
+                to_send[-1] = (ident, output + background)
             print(f"[{_now()}] [round] tool_results={[i[:8] for i, _ in to_send]} "
                   f"session={session_id[:8]} conn={r0['key'][:16]}", flush=True)
             result["input_tokens"] = _continuation_input_estimate(
@@ -8075,7 +8345,7 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
             async with pool.acquire(r0["key"],
                                     drop_on_session_error=True) as entry:
                 for r in known:
-                    entry.pending_invoke_ids.discard(r["invoke_id"])
+                    _release_invoke(entry, r["invoke_id"])
                 # A04: evidencia local so e associada a instancia resolvida
                 # DESTA perna, revalidada depois do await do pool. Nao
                 # basta sid igual: mesmo sid pode ser reintroduzido em
@@ -11042,7 +11312,7 @@ async def _discard_responses_invokes(calls, reason: str) -> None:
         entry = record.get("entry") if isinstance(record, dict) else None
         if entry is None:
             continue
-        entry.pending_invoke_ids.discard(invoke_id)
+        _release_invoke(entry, invoke_id)
         client = entry.client
         if client.ws is not None and not client._closed:
             await _send_expired_error(client, invoke_id, reason)
@@ -11084,6 +11354,8 @@ def _is_responses_call_event(payload: dict) -> bool:
 
 @app.post("/v1/responses")
 async def responses_api(request: Request):
+    if not request.scope.get("muse.responses_principal"):
+        return _oa_err(401, "authentication required", "authentication_error")
     try:
         body = await request.json()
     except Exception:
@@ -11107,10 +11379,20 @@ async def responses_api(request: Request):
     if tool_error:
         return _oa_err(400, tool_error, "invalid_request_error")
     try:
-        chat = responses_bridge.responses_request_to_openai(conversion_body)
+        chat = responses_bridge.responses_request_to_openai(
+            conversion_body, principal=request.scope["muse.responses_principal"])
     except ValueError as e:
         return _oa_err(400, str(e), "invalid_request_error")
     meta = chat.pop("_responses_meta")
+    if _web_mode(body):
+        meta["save_history"] = False
+    else:
+        # Keep pool identity separate across API keys even for matching prompts.
+        label = meta["history_owner"] + ":" + chat["user"]
+        chat["user"] = hmac.digest(request.scope["muse.responses_principal"],
+                                   label.encode(), "sha256").hex()
+        if "metadata" in chat:
+            chat["metadata"].pop("user_id", None)
     if _web_mode(body):
         for option in ("web_url", "web_quote", "web_offset", "web_links"):
             if option in body:
@@ -11217,25 +11499,28 @@ async def responses_api(request: Request):
     _mark_responses_truncated(response, result)
     _apply_responses_text_format(response, meta, result)
     response.update(_gateway_turn_fields(result))
+    if not meta["save_history"]:
+        response["gateway_history_available"] = False
+        return _after_summary_send(request, response)
     if compaction:
         # JSONResponse chama o callback somente depois que send(body) retorna.
         # Cancelamento ou erro de envio não deve publicar previous_response_id.
         return JSONResponse(response, background=BackgroundTask(
-            _remember_sent_summary, request.scope, meta["response_id"], chat["messages"], text, calls))
+            _remember_sent_summary, request.scope, meta, chat["messages"], text, calls))
     if _web_mode(chat):
         return _after_summary_send(request, response)
-    responses_bridge.remember_response(
-        meta["response_id"],
-        responses_bridge.messages_for_store(chat["messages"], text, calls))
+    stored = responses_bridge.save_history(meta, chat["messages"], text, calls)
+    if stored is False:
+        response["store"] = False
+        response["gateway_history_available"] = False
     return _after_summary_send(request, response)
 
 
-async def _remember_sent_summary(scope, response_id, messages, text, calls):
+async def _remember_sent_summary(scope, meta, messages, text, calls):
     """Grava após aceite pelo ASGI, sem inferir confirmação de leitura remota."""
     await _summary_sent(scope)
     try:
-        responses_bridge.remember_response(
-            response_id, responses_bridge.messages_for_store(messages, text, calls))
+        responses_bridge.save_history(meta, messages, text, calls)
     except Exception:
         # O terminal já saiu. Nunca emitir outro evento ou expor dados do turno.
         _responses_warn("falha ao persistir resumo após envio")
@@ -11254,10 +11539,7 @@ async def _resp_stream(request: Request, chat: dict, meta: dict, prepared=None):
         # continuavel com calls que ele nao viu.
         if _responses_tool_call_violation(meta, calls, result.get("rejected_tool")):
             return
-        responses_bridge.remember_response(
-            meta["response_id"],
-            responses_bridge.messages_for_store(
-                chat["messages"], text, calls))
+        return responses_bridge.save_history(meta, chat["messages"], text, calls)
 
     compaction = _compaction_signal(chat) is not None
     # O bridge chama on_complete ANTES do yield do terminal. Conserve essa
@@ -11318,7 +11600,7 @@ async def _resp_stream(request: Request, chat: dict, meta: dict, prepared=None):
                     # retornar. Cancelamento, aclose e falha pulam a gravação.
                     if compaction and not truncado and response.get("status") == "completed":
                         await _remember_sent_summary(
-                            request.scope, meta["response_id"], chat["messages"],
+                            request.scope, meta, chat["messages"],
                             meta["final_text"], calls)
                     elif not compaction:
                         await _summary_sent(getattr(request, "scope", {}))
@@ -11600,12 +11882,28 @@ async def count_tokens(request: Request):
     if not isinstance(body, dict):
         return _anth_err(400, "body invalido: objeto esperado",
                          "invalid_request_error")
+    # Count without resolving URLs, decoding media, or clipping the input to
+    # the outbound prompt budget. Include tool registration in the estimate.
     parts: list[str] = []
+    items = []
     _collect_text_blocks(body.get("system"), parts)
     for msg in body.get("messages") or []:
-        if isinstance(msg, dict):
-            _collect_text_blocks(msg.get("content"), parts)
-    return {"input_tokens": estimate_tokens("\n".join(parts))}
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        _collect_text_blocks(content, parts)
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("image", "audio", "document"):
+                    source = block.get("source")
+                    if isinstance(source, dict):
+                        items.append({"type": block["type"], "mime_type": source.get("media_type"),
+                                      "data_base64": source.get("data")})
+    if AGENT_DISCIPLINE_ENABLED:
+        parts.extend([AGENT_DISCIPLINE, TURN_REMINDER])
+    raw_tools = body.get("tools")
+    tools = bridge.normalize_tools_anthropic(raw_tools if isinstance(raw_tools, list) else [])
+    return {"input_tokens": _input_usage_estimate("\n".join(parts), tools, items)}
 
 
 # ---------------- infra ----------------
@@ -11847,7 +12145,7 @@ async def debug_tasks():
     S10 do review seguranca: expoe caminhos absolutos (co_filename) —
     desligado por padrao; ligar com MUSE_DEBUG_ROUTES=1 quando diagnosticar.
     """
-    if not os.environ.get("MUSE_DEBUG_ROUTES"):
+    if os.environ.get("MUSE_DEBUG_ROUTES") != "1":
         return {"error": "rota desativada; ligue com MUSE_DEBUG_ROUTES=1",
                 "enabled": False}
     import asyncio
