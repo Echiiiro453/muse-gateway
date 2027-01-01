@@ -5,6 +5,10 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.2] - 2027-01-01
+
+- Retomada após ferramenta: detecta anúncios informais de cópia em português e aplica a conferência de destino em caso de timeout.
+
 ## [0.11.1] - 2027-01-01
 
 - Compactação concorrente: a espera pela conexão temporária exclusiva passa de 10 para 60 segundos. Os turnos comuns mantêm a espera anterior e nenhum pedido é reenviado.

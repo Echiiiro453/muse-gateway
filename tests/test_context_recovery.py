@@ -102,6 +102,10 @@ def test_no_recovery_on_refusal(p0, route, answer):
 
 @pytest.mark.parametrize("tail", [
     "Já já eu copio os arquivos para a pasta nova.",
+    "Bora copiar os arquivos.", "Deixa eu copiar os arquivos.",
+    "Copio já os arquivos.", "Partiu copiar os arquivos.", "Tô copiando os arquivos.",
+    "Ok, vou copiar os arquivos.", "Vou já copiar os arquivos.",
+    "Já copio os arquivos.", "Agora copio os arquivos.", "Beleza, copiando os arquivos agora.",
     "Partindo agora para a cópia dos arquivos.",
     "Agora é só copiar os arquivos para a pasta nova. Vou fazer isso já.",
 ])

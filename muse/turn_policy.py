@@ -523,8 +523,11 @@ def _implicit_file_step(text: str, user: str) -> bool:
 
 
 _COPY_COMMITMENT = re.compile(
-    r"(?:^|(?<=[.!?])\s+)agora é só copiar " + _FILES_PT +
-    r"(?: para a pasta nova)?\.\s+vou fazer isso já[.!…]*\s*$", re.I)
+    r"(?:^|(?<=[.!?])\s+)(?:agora é só copiar " + _FILES_PT +
+    r"(?: para a pasta nova)?\.\s+vou fazer isso já|"
+    r"(?:(?:bora|deixa eu|partiu|vou já|ok, vou) copiar|copio já|"
+    r"(?:já|agora) copio|(?:tô|beleza,) copiando) " + _FILES_PT +
+    r"(?: para a pasta nova)?(?: agora)?)[.!…]*\s*$", re.I)
 COURTESY_OPENERS = ("claro", "entendido", "perfeito", "sure", "of course", "got it")
 _COURTESY = re.compile(r"^(?:" + "|".join(COURTESY_OPENERS) + r")[,!:.]\s+", re.I)
 _DEFERRED = re.compile(

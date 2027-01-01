@@ -2410,7 +2410,7 @@ _ACTION_OPENERS = (
     "copiando", "organizando", "retomando", "extraindo", "transferindo",
     "renomeando", "movendo", "separando", "integrando", "estou",
     "auditoria", "auditando", "análise", "analisando", "revisão", "revisando",
-    "beleza", "tá", "ok", "certo", "bora",
+    "beleza", "tá", "ok", "certo", "bora", "partiu", "copio", "já copio", "tô",
     "vou", "vamos", "agora", "primeiro", "primeiramente", "em primeiro lugar",
     "preciso", "precisamos", "first", "em seguida", "deixa",
     "já volto", "verificando", "verificar", "conferindo", "conferir",
