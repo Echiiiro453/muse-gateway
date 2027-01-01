@@ -61,3 +61,29 @@ def test_array_hint_excludes_examples_and_bounds_recursion():
     hint = bridge._array_description(spec, {"Item": item})
     assert "private-example" not in hint and "options" in hint
     assert len(hint) <= 500
+
+
+@pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
+@pytest.mark.parametrize("nullable", [True, False])
+@pytest.mark.parametrize("count", [1, 2])
+def test_array_only_alternatives(keyword, nullable, count):
+    branches = [{"type": "array", "items": {"type": typ}}
+                for typ in ("integer", "string")[:count]]
+    if nullable:
+        branches.insert(0, {"type": "null"})
+    schema = {"properties": {"ids": {keyword: branches}}}
+    assert bridge.invalid_array_argument(schema, {"ids": {"0": 1}})
+    assert bridge.invalid_array_argument(schema, {"ids": None}) is not nullable
+    assert not bridge.invalid_array_argument(schema, {"ids": [1]})
+    assert not bridge.invalid_array_argument(schema, {})
+    branches.append({"type": "object"})
+    assert not bridge.invalid_array_argument(schema, {"ids": {"0": 1}})
+
+
+def test_large_scalar_list_does_not_exhaust_nested_array_budget():
+    schema = {"properties": {"ids": {"type": "array", "items": {"type": "integer"}},
+                             "tags": {"type": "array"}}}
+    args = {"ids": list(range(25000)), "tags": []}
+    assert not bridge.invalid_array_argument(schema, args)
+    args["tags"] = {}
+    assert bridge.invalid_array_argument(schema, args)

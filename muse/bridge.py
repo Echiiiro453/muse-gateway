@@ -1367,11 +1367,23 @@ def invalid_array_argument(params, arguments):
                 return True
         for key in ("oneOf", "anyOf"):
             choices = spec.get(key)
-            if isinstance(choices, list) and len(choices) == 2:
-                for i, branch in enumerate(choices):
+            if isinstance(choices, list) and choices:
+                # Reject only if every applicable branch rejects the shape.
+                # A null alternative permits None, not an arbitrary object.
+                checked = False
+                for branch in choices:
                     if isinstance(branch, dict) and branch.get("type") == "null":
-                        if value is not None and invalid(choices[1-i], value, depth + 1):
-                            return True
+                        if value is None:
+                            break
+                        continue
+                    checked = True
+                    if not invalid(branch, value, depth + 1):
+                        break
+                    if budget < 0:
+                        return True
+                else:
+                    if checked:
+                        return True
         typ = spec.get("type")
         if isinstance(typ, list):
             if value is None and "null" in typ:
@@ -1379,8 +1391,14 @@ def invalid_array_argument(params, arguments):
             typ = "array" if [t for t in typ if t != "null"] == ["array"] else None
         if typ == "array" and not isinstance(value, list):
             return True
-        if isinstance(value, list) and isinstance(spec.get("items"), dict) and spec["items"]:
-            return any(invalid(spec["items"], v, depth + 1) for v in value)
+        items = spec.get("items")
+        if isinstance(value, list) and isinstance(items, dict):
+            # A scalar leaf cannot impose further array constraints.
+            if (items.get("type") in ("integer", "number", "boolean", "string", "null")
+                    and not any(k in items for k in ("$ref", "oneOf", "anyOf", "items", "properties"))):
+                return False
+            if items:
+                return any(invalid(items, v, depth + 1) for v in value)
         props = spec.get("properties")
         if isinstance(value, dict) and isinstance(props, dict):
             return any(invalid(props[k], v, depth + 1) for k, v in value.items() if k in props)

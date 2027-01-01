@@ -222,7 +222,8 @@ _QUESTION_SCHEMA = {
 }
 
 
-@pytest.mark.parametrize("api", ["anthropic", "anthropic-sse", "chat", "responses"])
+@pytest.mark.parametrize("api", ["anthropic", "anthropic-sse", "chat", "responses",
+                                 "chat-sse", "responses-sse"])
 def test_question_array_roundtrip(gateway_env, api):
     name = "AskUserQuestion" if api.startswith("anthropic") else "question"
     args = {"questions": [
@@ -259,6 +260,28 @@ def test_question_array_roundtrip(gateway_env, api):
         else:
             fn = {"name": name, "parameters": _QUESTION_SCHEMA}
             async with _make_openai()[1] as client:
+                if api == "chat-sse":
+                    stream = await client.chat.completions.create(
+                        model="muse", messages=messages, stream=True,
+                        tools=[{"type": "function", "function": fn}])
+                    calls = [tc async for chunk in stream for choice in chunk.choices
+                             for tc in choice.delta.tool_calls or []]
+                    assert [tc.id for tc in calls if tc.id] == ["inv-list"]
+                    assert [tc.function.name for tc in calls if tc.function.name] == [name]
+                    assert json.loads("".join(tc.function.arguments or "" for tc in calls)) == args
+                    return
+                if api == "responses-sse":
+                    stream = await client.responses.create(
+                        model="muse", input=messages, stream=True, store=False,
+                        tools=[{"type": "function", **fn}])
+                    events = [event async for event in stream]
+                    done, = [ev for ev in events if ev.type == "response.completed"]
+                    call, = [o for o in done.response.output if o.type == "function_call"]
+                    assert call.name == name
+                    assert json.loads(call.arguments) == args
+                    assert json.loads("".join(ev.delta for ev in events
+                        if ev.type == "response.function_call_arguments.delta")) == args
+                    return
                 if api == "chat":
                     reply = await client.chat.completions.create(
                         model="muse", messages=messages, tools=[{"type": "function", "function": fn}])
