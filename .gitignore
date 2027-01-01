@@ -1,5 +1,13 @@
 # secrets / dados de conta (NUNCA comitar)
-cookies*.txt
+cookie*.txt
+*.key
+*.pem
+*.bak
+*.tmp
+opencode.json
+opencode.jsonc
+inicializador-*.json
+portatil.json
 gateway-api-key.txt
 gateway-tokens.json
 sessions.json
@@ -16,6 +24,11 @@ venv/
 *.egg-info/
 .mypy_cache/
 .ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
 
 # ide / so
 .vscode/
@@ -29,6 +42,8 @@ Thumbs.db
 
 # estado transitório
 sessions.*.tmp
+watchdog_state.json
+watchdog.jsonl*
 responses_store.db*
 turns_journal.jsonl*
 presence-node.json

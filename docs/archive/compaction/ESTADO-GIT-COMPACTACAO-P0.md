@@ -279,7 +279,7 @@ anthropic SSE done_nested_payload_interrupted_quota 200 overloaded_error - insuf
 
 ### Demais critérios do patch
 
-Linhas literais sem recuo: P = patch; S = server.py aplicado. [Migração e reversão](COMPACTION.md#opencode-v2).
+Linhas literais sem recuo: P = patch; S = server.py aplicado. [Migração e reversão](../../COMPACTION.md#opencode-v2).
 
 ```text
 

@@ -1,4 +1,6 @@
-# Ditado em tempo real com Voyager
+# Voz ao vivo, OpenCode e ditado com Voyager
+
+[Documentação](README.md) · [Guia de instalação](pt-BR/setup.md) · [Áudio por HTTP](audio-web.md)
 
 ## Chamada direta em Python (experimental)
 
@@ -92,7 +94,7 @@ Não há troca automática de provedor, repetição nem retomada após desconex�
 
 ## Exemplo em Python 3.11+
 
-Com a candidata 0.10.0 rodando localmente e as dependências do Gateway instaladas:
+Com o Gateway rodando localmente e suas dependências instaladas:
 
 ```console
 python scripts/dictation.py --wav fala.wav

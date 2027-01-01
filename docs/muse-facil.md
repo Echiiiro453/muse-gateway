@@ -1,8 +1,8 @@
 # Muse Gateway no Windows
 
-**Para testar agora**, extraia o pacote do assistente na raiz de uma cópia do projeto. `Muse.cmd` deve ficar ao lado de `server.py`. O ZIP do assistente contém somente os arquivos novos. Nenhuma mudança no servidor é necessária.
+[Documentação](README.md) · [Configuração](pt-BR/configuration.md) · [Conectar um cliente](pt-BR/clients.md)
 
-**Para distribuir depois**, gere a versão portátil descrita abaixo. Essa é a opção planejada para quem quer abrir o gateway sem preparar Python ou dependências.
+Extraia o [código-fonte da última versão](https://github.com/Echiiiro453/muse-gateway/releases/latest) ou clone o repositório. `Muse.cmd` e `server.py` já vêm na mesma pasta. A versão portátil tem um processo de compilação separado, descrito abaixo.
 
 ## Primeira execução
 
@@ -28,7 +28,7 @@ Para abrir novamente, use o mesmo `Muse.cmd` e clique em **Iniciar**. Para encer
 | Chave | A chave nova é gerada pelo gateway. O assistente usa `gateway-api-key.txt` ou `MUSE_API_KEY` e não exibe seu valor. O arquivo de configuração aponta para a fonte da chave. |
 | OpenCode | Ação opcional. Usa `~/.config/opencode` ou `XDG_CONFIG_HOME/opencode`. Cria `opencode.json` somente se não detectar configuração anterior. Caso contrário, grava um exemplo separado: `.exemplo.json` na V1 e `.exemplo.jsonc` na V2. |
 
-O arquivo de sessão e a chave dão acesso à sua conta e à API. Não os anexe a issues, commits ou pacotes. Confira também o [guia de segurança do repositório](https://github.com/Echiiiro453/muse-gateway/blob/main/SECURITY.md). A janela não coleta dados do navegador nem pede que a chave seja colada em um terminal.
+O arquivo de sessão e a chave dão acesso à sua conta e à API. Não os anexe a issues, commits ou pacotes. Confira também o [guia de segurança do repositório](../SECURITY.md). A janela não coleta dados do navegador nem pede que a chave seja colada em um terminal.
 
 ## Se já houver OpenCode configurado
 

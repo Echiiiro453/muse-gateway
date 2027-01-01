@@ -6,7 +6,7 @@ Because this project handles your personal session cookies and exposes an API th
 
 ## What Is Stored Locally and Where
 
-All persistent state lives in the repository root (unless overridden via CLI flags or environment variables), plus optional Windows logs in `%LOCALAPPDATA%`:
+The source installation defaults to the project root for gateway state. Use `MUSE_STATE_DIR` for a private state directory. Docker Compose uses `/app/state`. Cookies, the media cache and some logs have separate paths. See [configuration](docs/en/configuration.md) and the [operator threat model in Portuguese](docs/SECURITY.md).
 
 | File / Location | Sensitivity | Purpose |
 |---|---|---|
@@ -14,7 +14,10 @@ All persistent state lives in the repository root (unless overridden via CLI fla
 | `gateway-api-key.txt` | **High** | Plaintext random API key (`secrets.token_urlsafe(24)`) auto-generated on first boot unless `--api-key` or `MUSE_API_KEY` is provided. Grants access to the local gateway. |
 | `gateway-nodes.json` (and legacy `gateway-node.json`) | **Medium** | Persistent `node_id` UUIDs registered as paired devices on your Muse account for connection-pool isolation. |
 | `sessions.json` | **Low–Medium** | Maps truncated SHA-256 conversation hashes to Muse `session_id` UUIDs and timestamps. |
-| `%LOCALAPPDATA%\muse-gateway\gateway.log` (and `.old`) | **Medium** | Captured stdout/stderr when launched via `scripts/start_gateway.cmd`. The startup no longer prints the API key (it only points to the key file), but **log files created before this fix may still contain a plaintext key** — delete/rotate old logs if unsure. |
+| `responses_store.db*`, `gateway-tasks.json`, `turns_journal.jsonl*`, `metrics_history.jsonl*` | **High** | May contain conversation history, tool data, task state or activity metadata. |
+| `media_map.json`, media cache and `/media/{token}` links | **High** | Generated files and capability URLs. Anyone reaching the listener with a valid link can fetch its contents. |
+| State backups | **Critical** | Can contain the original credentials and history. Keep outside shared folders. |
+| `%LOCALAPPDATA%\muse-gateway\gateway.log` (and `.old`) | **Medium** | Output captured by `scripts/start_gateway.cmd`. A fresh key may appear in an interactive terminal. Redact transcripts and rotate any exposed key. |
 
 Short-lived Muse WebSocket tokens (`auth_token` and `notary_token`, ~25 min TTL) are kept in memory only and are not written to disk.
 
@@ -35,7 +38,8 @@ Keep the working directory inside a user-private location (e.g. your OS user pro
 `muse-gateway` is designed strictly for **single-user, local loopback use**:
 
 - **Loopback-only binding:** Binds to `127.0.0.1` by default (port `18081`). Do not expose it to a LAN or the internet (`--host 0.0.0.0` is unsupported for untrusted networks and can bypass the `Host` header check if a remote client spoofs `Host: localhost`).
-- **Mandatory API key:** Every HTTP request requires `Authorization: Bearer <key>` or `x-api-key: <key>`, verified in constant time via `hmac.compare_digest`. Auth **fails closed**: if no API key is configured, every request is rejected with `503` (this covers importing `server:app` directly into ASGI runners without running the startup path).
+- **Local credentials:** Send `Authorization: Bearer <key>` or `x-api-key: <key>`. A valid `GET /media/{token}` link is its own credential. The live dashboard also accepts a query key; prefer headers to avoid storing secrets in URLs. OpenCode voice uses a short-lived, single-use credential. The HTTP guard fails closed if authentication is uninitialized.
+- **Remote processing:** Prompts, tool results, files and audio can reach Meta and remain in account history. Conversation isolation does not isolate account memory. Direct calls stream microphone input, including pauses. Enable voice and the read-only presence node only when you trust the clients and understand what they expose.
 - **Browser isolation:** `GatewayGuard` enforces a strict `Host` allowlist (`127.0.0.1`, `localhost`, `[::1]`, `::1`) to mitigate DNS rebinding and sends no CORS headers, preventing arbitrary websites from reading responses.
 - **User's own cookies:** The gateway acts solely with the cookies you export from your own browser session; it does not store passwords or perform OAuth flows.
 - **No local tool execution in the gateway:** When the model emits `client.invoke` for a registered `device_command`, the gateway **does not execute anything locally**. It only translates the event into an OpenAI `tool_calls` or Anthropic `tool_use` payload and returns it to the calling client (e.g., OpenCode or Claude Code), which owns all tool execution and user approval policies. Idle connections are closed automatically (`MUSE_IDLE_CLOSE`, default 900s) to limit cross-client invoke windows on the same account.

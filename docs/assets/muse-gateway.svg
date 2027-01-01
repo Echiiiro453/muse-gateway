@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="216" viewBox="0 0 1200 216" role="img" aria-labelledby="title">
+  <title id="title">Muse Gateway</title>
+  <defs>
+    <linearGradient id="base" x2="1" y2=".3">
+      <stop stop-color="#0c1628"/><stop offset=".6" stop-color="#101f37"/><stop offset="1" stop-color="#181b39"/>
+    </linearGradient>
+    <linearGradient id="signal">
+      <stop stop-color="#50eed0"/><stop offset=".52" stop-color="#6bbdff"/><stop offset="1" stop-color="#c09cff"/>
+    </linearGradient>
+    <linearGradient id="fade">
+      <stop stop-color="#50eed0" stop-opacity="0"/><stop offset=".55" stop-color="#70c8ff"/>
+      <stop offset="1" stop-color="#b39bff" stop-opacity=".7"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#4980ee" stop-opacity=".32"/><stop offset="1" stop-color="#5373ee" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#a8c6ff" opacity=".18"/>
+    </pattern>
+    <clipPath id="edges"><rect width="1200" height="216" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#edges)">
+    <rect width="1200" height="216" fill="url(#base)"/>
+    <ellipse cx="989" cy="108" rx="270" ry="200" fill="url(#halo)"/>
+    <path d="M710 216 842 0h358v216z" fill="url(#grid)"/>
+    <g fill="none" stroke-linecap="round">
+      <path d="M67 148V86a21 21 0 0 1 42 0v40a21 21 0 0 0 42 0V66" stroke="url(#signal)" stroke-width="14"/>
+      <path d="M88 148v-22m42-40V66" stroke="#daedff" stroke-width="14"/>
+      <g stroke="url(#fade)" stroke-width="2">
+        <path d="M765 16h41c69 0 75 92 175 92s108-62 185-62h42"/>
+        <path d="M727 52h63c86 0 115 56 191 56s110-32 173-32h54"/>
+        <path d="M727 164h63c86 0 115-56 191-56s110 32 173 32h54"/>
+        <path d="M765 200h41c69 0 75-92 175-92s108 62 185 62h42"/>
+        <path d="M720 108c140 0 144 .1 272 .1s150-.1 225-.1" stroke-width="3"/>
+      </g>
+      <g transform="translate(989 108) rotate(22)" stroke-width="2.5">
+        <ellipse rx="45" ry="102" cx="-30" stroke="#54edd1" opacity=".6"/>
+        <ellipse rx="45" ry="102" stroke="#8bd7ff"/>
+        <ellipse rx="45" ry="102" cx="30" stroke="#b09afa" opacity=".8"/>
+      </g>
+    </g>
+    <circle cx="989" cy="108" r="21" fill="#84dcff" opacity=".18"/>
+    <circle cx="989" cy="108" r="9" fill="#e1faff"/>
+    <circle cx="832" cy="108" r="5" fill="#59e8da"/>
+    <circle cx="1140" cy="108" r="5" fill="#c19cff"/>
+    <text x="192" y="132" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="76" letter-spacing="-2.5" fill="#f4f8ff" font-weight="700">Muse <tspan font-weight="400" fill="#c3d6f5">Gateway</tspan></text>
+  </g>
+</svg>

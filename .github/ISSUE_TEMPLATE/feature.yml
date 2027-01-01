@@ -1,0 +1,26 @@
+name: Feature request / Sugerir melhoria
+description: Describe a workflow that Muse Gateway could support. English or Portuguese.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use fictional examples only. Use exemplos fictícios, sem chaves, cookies ou dados de sessão.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do? / O que você quer fazer?
+      description: Include the client or protocol if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Desired behavior / Comportamento desejado
+      description: How would you verify the change? Como você verificaria a melhoria?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and constraints / Alternativas e restrições
+      description: Mention any privacy or compatibility requirements.

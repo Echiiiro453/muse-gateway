@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security / Segurança
+    url: https://github.com/Echiiiro453/muse-gateway/blob/main/SECURITY.md#reporting-a-vulnerability
+    about: Report vulnerabilities privately. Comunique vulnerabilidades em privado.
+  - name: Documentation / Documentação
+    url: https://github.com/Echiiiro453/muse-gateway/tree/main/docs
+    about: Installation, clients and troubleshooting. Instalação, clientes e diagnóstico.

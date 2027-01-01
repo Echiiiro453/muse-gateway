@@ -6,7 +6,7 @@
       "name": "Muse Gateway",
       "options": {
         "baseURL": "http://127.0.0.1:18081/v1",
-        "apiKey": "REPLACE_WITH_CONTENTS_OF_gateway-api-key.txt"
+        "apiKey": "{env:MUSE_API_KEY}"
       },
       "models": {
         "muse": {

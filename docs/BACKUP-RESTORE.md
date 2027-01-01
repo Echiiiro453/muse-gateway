@@ -110,5 +110,5 @@ não uma afirmação de que nada foi escrito.
 
 Os contratos de caminhos, publicação, externos e exit codes desta revisão,
 com suas evidências e limites, estão em
-[VALIDACAO-5dfed77.md](VALIDACAO-5dfed77.md). Consulte também
+[VALIDACAO-5dfed77.md](archive/reviews/VALIDACAO-5dfed77.md). Consulte também
 `python scripts/backup_state.py --help` para a CLI implementada.

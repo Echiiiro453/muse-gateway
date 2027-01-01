@@ -77,7 +77,7 @@ TOKEN_TTL_S = 25 * 60
 HEARTBEAT_S = 20
 
 
-# COOKIE-01..04 (docs/PENDENCIAS.md): o jar e do dominio muse.ai;
+# COOKIE-01..04 (docs/archive/reviews/PENDENCIAS.md): o jar e do dominio muse.ai;
 # linhas de outro dominio nunca entram nele nem sao sobrescritas pela
 # rotacao, e #HttpOnly_ e cookie (nao comentario).
 _COOKIE_DOMAIN = "muse.ai"
@@ -360,7 +360,7 @@ def needs_one_tap_renewal(expires: dict | None, now=None,
 # distintos apontando pro mesmo arquivo compartilham o lock e arquivos
 # distintos nao se bloqueiam. NAO resolve cross-process nem alias por
 # hardlink (caminhos reais distintos) — limitacao registrada em
-# docs/PENDENCIAS.md. O registro cresce 1 entrada por caminho distinto
+# docs/archive/reviews/PENDENCIAS.md. O registro cresce 1 entrada por caminho distinto
 # ja visto (na pratica, o unico cookie file do gateway). RLock: load
 # dentro de um trecho ja travado nao deadlocka.
 _COOKIE_FILE_LOCKS: dict[str, threading.RLock] = {}
@@ -765,7 +765,7 @@ def write_cookies_atomic(path: str, updates: dict, removals=None,
     O ciclo leitura-merge-escrita inteiro roda sob o lock de threads
     do arquivo (_cookie_file_lock): escritores concorrentes do mesmo
     processo serializam e nenhum update se perde; cross-process segue
-    last-writer-wins (docs/PENDENCIAS.md, LIMITACOES).
+    last-writer-wins (docs/archive/reviews/PENDENCIAS.md, LIMITACOES).
 
     ``expected`` (CAS do renew): snapshot nome->valor de antes do GET
     (sem o lock do arquivo durante a rede). Update/removal cujo valor
