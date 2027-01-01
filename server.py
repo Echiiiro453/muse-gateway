@@ -1633,6 +1633,25 @@ def _is_session_invalid(e: BaseException) -> bool:
         "API /api/" in msg or "subscribe" in msg)
 
 
+async def _finish_pool_close(client):
+    """Keep ownership until teardown finishes, including repeated cancellations."""
+    closing = asyncio.create_task(client.close())
+    cancelled = False
+    with anyio.CancelScope(shield=True):
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+    if cancelled:
+        if not closing.cancelled():
+            closing.exception()
+        raise asyncio.CancelledError
+    closing.result()
+
+
 class ConnPool:
     """Pool de conexoes Muse — 1 por conversa (modo auto).
 
@@ -1834,14 +1853,13 @@ class ConnPool:
                         self._slot_waiters -= 1
             if victim is not None:
                 try:
-                    await victim.client.close()
-                except BaseException:
-                    # muse M1 (r-obs2): cancelamento no close da vitima
-                    # (wait_for do probe, shutdown) NAO aborta a
-                    # aquisicao — o slot dela ja foi tomado (927-929);
-                    # abortar aqui vazava o slot. Segue o fluxo; um
-                    # cancelamento num ponto await posterior cai no
-                    # handler BaseException do connect abaixo.
+                    await _finish_pool_close(victim.client)
+                except asyncio.CancelledError:
+                    if slot is not None and slot not in self._free_slots:
+                        self._free_slots.append(slot)
+                        self._wake_slots()
+                    raise
+                except Exception:
                     pass
                 print(f"[pool] evicted {victim.key[:20]} "
                       f"(slot {victim.slot})", flush=True)
@@ -1945,7 +1963,7 @@ class ConnPool:
                             del self.entries[key]
                         if discard:
                             try:
-                                await e.client.close()
+                                await _finish_pool_close(e.client)
                             except Exception:
                                 if completed:
                                     raise
@@ -2000,6 +2018,7 @@ class ConnPool:
                 async with self.lock:
                     if key in self.entries:
                         continue
+                e = None
                 try:
                     e = await self._get(key, needs_node=True)
                     print(f"[pool] standby pre-aquecida {key} "
@@ -2032,6 +2051,17 @@ class ConnPool:
                         self._standby_fifo[e.key] = None
                         if e.in_flight == 0 and not e.pending_invoke_ids:
                             self._slot_cond.notify_all()
+                except asyncio.CancelledError:
+                    if e is not None and self.entries.get(key) is e:
+                        e.in_flight = max(0, e.in_flight - 1)
+                        if not e.in_flight:
+                            del self.entries[key]
+                            self._standby_fifo.pop(key, None)
+                            if e.slot is not None and e.slot not in self._free_slots:
+                                self._free_slots.append(e.slot)
+                            self._wake_slots()
+                            await _finish_pool_close(e.client)
+                    raise
                 except Exception as ex:
                     print(f"[pool] prewarm falhou (segue on-demand): "
                           f"{ex!r}", flush=True)
@@ -2530,7 +2560,8 @@ _ACTION_OPENERS = (
     "checando", "checar", "lendo", "aplicando", "rodando",
     "executando", "testando", "editando", "implementando", "corrigindo",
     "let me", "i'll", "i’ll", "i will", "running", "reading",
-    "continuando",
+    "continuando", "writing", "editing", "creating", "saving",
+    "i am writing", "i am editing", "i am creating", "i am saving",
     "gerando", "criando", "atualizando", "depois", "gravando", "salvando",
     "escrevendo", "finalizando", "posso executar", "aguardando sua autorização",
     "may i execute", "waiting for your authorization",

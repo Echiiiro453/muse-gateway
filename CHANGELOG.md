@@ -5,6 +5,14 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.5] - 2027-01-01
+
+- Corrige cancelamento durante troca de conexão, pré-aquecimento e encerramento de resumo. Preserva trecho do objetivo extenso na compactação.
+- Transporte: isola invocações órfãs inválidas, deduplica após roteamento, limita linhas completas e preserva deltas iguais completos no mesmo frame.
+- Responses: compara mídia e argumentos ao reconhecer histórico reenviado e recusa continuação vazia.
+- Bloqueia chamadas após revogação explícita em português e inglês, inclusive com confirmação genérica posterior. Reconhece dispensas de somente leitura com autorização explícita e anúncios de escrita em inglês.
+- Retoma anúncios de escrita de artefatos com destino explícito e sequências de ações após “Retomando do ponto salvo”, mantendo os controles de autorização.
+
 ## [0.11.4] - 2027-01-01
 
 - Transporte: encerra a conexão após falha de decodificação, limita buffers de eventos, preserva deltas idênticos em frames distintos e tolera reenvio de fragmento idêntico durante montagem. O cancelamento de uma leitura de presença mantém a vaga ocupada até o fim da leitura.

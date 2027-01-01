@@ -614,6 +614,34 @@ def _normalize_tool_choice(raw):
 
 # ---------- request ----------
 
+def _unique_arguments(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate argument")
+    return obj
+
+
+def _replay_key(message):
+    """Compare stored and replayed media without restoring inline data."""
+    if isinstance(message.get("content"), list):
+        message = messages_for_store([message], "", None)[0]
+    if message.get("tool_calls"):
+        calls = []
+        for call in message["tool_calls"]:
+            fn = call.get("function", {})
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    obj = json.loads(args, object_pairs_hook=_unique_arguments)
+                    args = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+                except (ValueError, RecursionError, OverflowError):
+                    pass
+                call = {**call, "function": {**fn, "arguments": args}}
+            calls.append(call)
+        message = {**message, "tool_calls": calls}
+    return message
+
+
 def _merge_history(stored, messages, has_history):
     """Remove only a contiguous replay at the boundary, never global matches."""
     prefix = []
@@ -631,7 +659,8 @@ def _merge_history(stored, messages, has_history):
                and (has_history or m.get("role") != "assistant")]
     # Prefix function: longest prefix of the replay matching the saved tail.
     # Linear even for thousands of identical "continue" messages.
-    sequence = incoming[:count] + [None] + history[-count:]
+    sequence = ([_replay_key(m) for m in incoming[:count]] + [None] +
+                [_replay_key(m) for m in history[-count:]])
     lengths = [0] * len(sequence)
     for i in range(1, len(sequence)):
         n = lengths[i - 1]
@@ -711,7 +740,7 @@ def responses_request_to_openai(body) -> dict:
                 has_history = True
             messages.extend(_item_to_messages(item))
     elif raw_input is None and body.get("previous_response_id"):
-        pass  # incremental puro: history vem do store
+        raise ValueError("previous_response_id exige nova mensagem ou resultado")
     else:
         raise ValueError("input obrigatorio: string ou lista de items")
 
@@ -725,6 +754,8 @@ def responses_request_to_openai(body) -> dict:
                            if m.get("role") not in ("system", "developer")), None)
         stored = _lookup_response(prev_id)
         if stored is not None:
+            if first_role is None:
+                raise ValueError("previous_response_id exige nova mensagem ou resultado")
             messages = _merge_history(stored, messages, has_history)
         elif not (has_history and first_role == "user"):
             raise ValueError(

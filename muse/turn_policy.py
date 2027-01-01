@@ -536,11 +536,13 @@ _DEFERRED = re.compile(
     r"mas não (?:agora|tenho permissão)|só (?:se|quando) você (?:aprovar|autorizar))\b", re.I)
 _SHORT_PROGRESS = re.compile(
     r"(?:um instante,? estou pesquisando|só um segundo,? já te respondo|"
-    r"(?:gravando|salvando|escrevendo|finalizando) (?:o |um )?"
-    r"(?:relat[oó]rio|arquivo|documento)(?: completo| final)?(?: da parte \d+)?"
-    r"(?: agora| no disco| com (?:achados|resultados)(?:, severidade)?(?: e reproduções)?)?|"
+    r"(?:agora )?(?:estou )?(?:gravando|salvando|escrevendo|finalizando) (?:os? |uns |um )?"
+    r"(?:relat[oó]rio|arquivo|documento)s?(?: completos?| detalhados?| fina(?:l|is))?(?: da parte \d+)?"
+    r"(?: agora(?: mesmo)?| (?:no|em) disco| com (?:os )?(?:achados|resultados)(?:, severidade)?(?: e reproduções)?)?|"
     r"(?:estou )?(?:verificando|analisando|analisarei) (?:o |os )?(?:arquivos?|logs?|testes?)"
     r"(?: agora)?|executarei (?:os )?testes(?: agora)?|"
+    r"(?:(?:i am|i['’]m) )?(?:writing|editing|creating|saving) "
+    r"(?:(?:the |a )?(?:full |final )?(?:report|file|test suite)|[\w./\\-]+\.[a-z0-9]{1,8})(?: now)?|"
     r"(?:(?:i am|i['’]m) )?checking (?:the )?(?:file|log|tests?) now|"
     r"(?:voy a (?:revisar|verificar)|estoy (?:revisando|verificando)) (?:el )?(?:archivo|registro)(?: ahora)?|"
     r"je (?:vais vérifier|vérifie) le fichier(?: maintenant)?|"
@@ -548,8 +550,28 @@ _SHORT_PROGRESS = re.compile(
     r"(?:verificherò|sto verificando) il file|我来检查文件|ファイルを確認します)[.!…。！]*", re.I)
 
 
+_ARTIFACT_WRITE = re.compile(
+    r"(?:estou )?(?:escrevendo|criando|gravando|salvando|montando) "
+    r"(?:(?:a|o|uma?) )?(?:nov[ao] )?(?:matriz|relatório|suíte|bateria|script)"
+    r"(?: de (?:testes|regressão|cenários|validação))?(?: nov[ao]| final| complet[ao])?"
+    r"(?: \((?:provedor|backend) (?:falso|simulado)(?: offline)?\))?"
+    r" (?:em|no arquivo|na pasta) (?:`[^`\n]{1,200}`|[\w./\\-]+\.[a-z0-9]{1,8})"
+    r"(?: na cópia \d+)?[.!…]*", re.I)
+_RESUMED_STEP = re.compile(
+    r"(?:verificando|conferindo) (?:o )?(?:gateway|estado|progresso|ambiente)|"
+    r"(?:criando|escrevendo|editando) (?:o |os |a )?(?:testes?|arquivo|matriz)(?: em partes menores)?|"
+    r"(?:rodando|executando) (?:pytest|os testes|a suíte)|"
+    r"(?:gravando|salvando|escrevendo) (?:o )?relatório", re.I)
+
+
 def progress_notice(text: str) -> bool:
     plain = _COURTESY.sub("", text.strip(), count=1)
+    if _ARTIFACT_WRITE.fullmatch(plain):
+        return True
+    resume = re.fullmatch(r"retomando (?:do ponto salvo|a tarefa|o trabalho): (.{1,450})", plain, re.I)
+    if resume:
+        steps = re.split(r",\s+|\s+e\s+", resume[1].rstrip(".!…"), flags=re.I)
+        return all(_RESUMED_STEP.fullmatch(step) for step in steps)
     return bool(_SHORT_PROGRESS.fullmatch(plain) or _COPY_COMMITMENT.fullmatch(plain))
 
 
@@ -562,6 +584,8 @@ def detect_promise(text: str) -> bool:
     """
     if not text or not text.strip():
         return False
+    if _ARTIFACT_WRITE.fullmatch(text.strip()):
+        return True  # preserve a backtick-delimited destination
     cleaned = _strip_non_prose(text).replace("**", "").replace("__", "")
     last, punct = _last_sentence_with_punct(cleaned)
     if not last:
@@ -675,6 +699,10 @@ def is_explicit_echo(response_text: str, user_text: str) -> bool:
 
 
 _NO_ACTION = re.compile(
+    r"\b(?:revogo (?:a |minha )?(?:autoriza[çc][ãa]o|permiss[ãa]o)|"
+    r"n[ãa]o (?:autorizo|continue|prossiga)|i (?:revoke|withdraw) (?:my )?(?:authorization|permission)|"
+    r"(?:authorization|permission) (?:is |has been )?revoked|i (?:do not|don't) authorize|"
+    r"do not continue)\b|"
     r"\b(?:sem executar|(?:s[oó]|apenas) planej(?:e|ar)|n[aã]o (?:execute|rode|"
     r"aja|use ferramentas|fa[çc]a nada)|aguarde (?:minha )?(?:aprova|autoriza)[çc][ãa]o|"
     r"do not (?:execute|run|use tools|act)|don['’]t (?:execute|run|use tools)|plan only)\b", re.I)
@@ -697,6 +725,7 @@ def _current_restrictions(user: str) -> str:
     prompt = re.sub(
         r"(?:^|(?<=[.!;]))\s*(?:a restrição de somente leitura (?:foi (?:removida|revogada)|acabou)|"
         r"revogo (?:a )?restrição de somente leitura|"
+        r"não é mais somente leitura|somente leitura não vale mais|"
         r"não vale mais a restrição de somente leitura|deixo de exigir somente leitura|"
         r"the read-only restriction has been lifted|read-only is lifted|"
         r"i revoke the read-only restriction)[.!;,]\s*"
@@ -726,8 +755,9 @@ def requires_permission(user: str, answer: str) -> bool:
 def redundant_confirmation(user: str, answer: str) -> bool:
     """Only an unconditional go-ahead and a bare repeat of the same question."""
     return bool(re.fullmatch(
-        r"(?:autorizo (?:explicitamente )?(?:executar|a execução)|pode executar|"
-        r"i authorize execution)(?: agora| now)?[.!]*", user.strip(), re.I)
+        r"(?:autorizo (?:explicitamente )?(?:executar(?: os testes(?: e editar arquivos)?)?|a execução)|"
+        r"pode executar|i authorize (?:execution|you to run the tests))(?: agora| now)?[.!]*",
+        user.strip(), re.I)
         and re.fullmatch(r"(?:posso executar\s*\?|aguardando sua autorização[.…]*|"
                          r"may i execute\s*\?|waiting for your authorization[.…]*)",
                          answer.strip(), re.I))

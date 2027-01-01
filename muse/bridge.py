@@ -1331,9 +1331,8 @@ def _flatten(norm: list[dict], tools_by_id: dict | None = None,
             room -= len(block) + 2
             recent.append(block)
         opening = ""
-        if (len(earlier) > 1 and earlier[0].startswith("[user]\n")
-                and len(earlier[0]) + 2 <= room // 2):
-            opening = earlier[0]
+        if len(earlier) > 1 and earlier[0].startswith("[user]\n") and room >= 128:
+            opening = _keep_edges(earlier[0], room // 2 - 2)
             room -= len(opening) + 2
         if earlier:
             # Keep the role with the suffix: a tool output must never look

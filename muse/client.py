@@ -1043,16 +1043,20 @@ def _ws_alive(ws) -> bool:
 
 
 def _ndjson_lines(leftovers: dict, stream_id: int, body: bytes) -> list[str]:
-    data = leftovers.pop(stream_id, b"") + body
+    partial = leftovers.pop(stream_id, b"")
+    data = partial + body
     parts = data.split(b"\n")
+    if len(data) > 16 * 1024**2 and any(len(p) > 16 * 1024**2 for p in parts):
+        raise MuseError("NDJSON line limit", status=502, kind="stream_limit")
     if parts[-1]:
         if len(leftovers) >= 64 or len(parts[-1]) + sum(map(len, leftovers.values())) > 16 * 1024**2:
             raise MuseError("NDJSON buffer limit", status=502, kind="stream_limit")
         leftovers[stream_id] = parts[-1]
-    # Preserve the existing replay guard within a single transport frame.
-    # Separate frames may legitimately repeat a token.
+    # A completed split line can be replayed at the frame boundary.
+    # Two complete text events within one frame can be legitimate syllables.
     return [p.decode("utf-8", "replace") for i, p in enumerate(parts[:-1])
-            if not i or p != parts[i - 1]]
+            if not i or p != parts[i - 1] or
+            (b'"delta.text_append"' in p and not (i == 1 and partial))]
 
 
 class _SubscriptionEvents:
@@ -2037,11 +2041,13 @@ class MuseClient:
         lock = getattr(self, "_lock", None)
         if lock is None:
             lock = self._lock = asyncio.Lock()
+        cancelled = []
         async with lock:
             atual = asyncio.current_task()
             for t in (self._reader_task, self._heartbeat_task):
                 if t and t is not atual:
                     t.cancel()
+                    cancelled.append(t)
             self._reader_task = None
             self._heartbeat_task = None
             if self.ws:
@@ -2060,6 +2066,9 @@ class MuseClient:
                         http.close()  # requests.Session
                     except Exception:
                         pass
+        # The reader takes this same lock in its disconnect handler.
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
 
     async def _disconnect(self, gen: int | None = None) -> bool:
         if gen is not None and gen != self._gen:
@@ -2135,7 +2144,10 @@ class MuseClient:
                         # janela de grace (multi-invoke atrasado) ou
                         # generator ja fechado. NAO descarta mais: enfileira
                         # pra o continue_turn seguinte drenar e responder.
-                        self._orphan_capture(resp.stream_id, resp.body)
+                        try:
+                            self._orphan_capture(resp.stream_id, resp.body)
+                        except (MuseError, RecursionError):
+                            self._orphan_leftovers.pop(resp.stream_id, None)
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
@@ -2163,6 +2175,7 @@ class MuseClient:
                 and self._orphan_seen[iid] != ts):
             return  # marca e de uma recaptura posterior — nao limpar
         self._orphan_seen.pop(iid, None)
+        self._routed_invokes.pop(iid, None)
         print(f"[{_now()}] [client.orphan] {motivo}: release de {iid[:8]} "
               f"falhou — removido do dedup (reenvio recapturavel)",
               flush=True)
@@ -2191,8 +2204,10 @@ class MuseClient:
                 continue
             if ev.get("type") != "event" or ev.get("event") != "client.invoke":
                 continue
-            p = ev.get("payload") or {}
-            iid = str(p.get("invoke_id") or "")
+            p = ev.get("payload")
+            if not isinstance(p, dict) or not isinstance(p.get("invoke_id"), str):
+                continue
+            iid = p["invoke_id"]
             if not iid:
                 # sem id nao ha como responder nem dedupar; registrar no
                 # log so pra nao sumir do forense
@@ -2201,7 +2216,7 @@ class MuseClient:
                       f"stream={stream_id}", flush=True)
                 continue
             now = time.monotonic()
-            if iid in self._orphan_seen:
+            if iid in self._orphan_seen or iid in self._routed_invokes:
                 continue  # reenvio de invoke ja enfileirado/liberado
             self._orphan_seen[iid] = now
             while len(self._orphan_seen) > 100:
@@ -2265,9 +2280,13 @@ class MuseClient:
         for _ in range(len(self._orphan_invokes)):
             ts, ev = self._orphan_invokes.popleft()
             owner = (ev.get("payload") or {}).get("session_id")
-            if now - ts <= self.ORPHAN_TTL_S and owner and str(owner) != session_id:
+            if owner and str(owner) != session_id:
                 self._orphan_invokes.append((ts, ev))
             elif now - ts <= self.ORPHAN_TTL_S:
+                iid = ev["payload"]["invoke_id"]
+                if iid in self._routed_invokes:
+                    continue
+                self._mark_routed(iid)
                 fresh.append((ts, ev))
             else:
                 stale.append((ts, ev))
@@ -2686,7 +2705,9 @@ class MuseClient:
         session_id proprio, tem que bater com a sessao do turno atual —
         invoke de outra sessao (web) e REJEITADO.
         """
-        inv_id = payload.get("invoke_id") or ""
+        inv_id = payload.get("invoke_id", "")
+        if not isinstance(inv_id, str):
+            return False
         if inv_id and inv_id in self._routed_invokes:
             return False
         psid = payload.get("session_id")
@@ -2701,10 +2722,13 @@ class MuseClient:
                 if owner is None or owner != session_id:
                     return False
         if inv_id:
-            self._routed_invokes[inv_id] = None
-            while len(self._routed_invokes) > 1000:
-                self._routed_invokes.pop(next(iter(self._routed_invokes)))
+            self._mark_routed(inv_id)
         return True
+
+    def _mark_routed(self, inv_id):
+        self._routed_invokes[inv_id] = None
+        while len(self._routed_invokes) > 1000:
+            self._routed_invokes.pop(next(iter(self._routed_invokes)))
 
     def _is_open_session_residual(self, ev: dict, sid: str,
                                   stream_id: int,
@@ -3101,7 +3125,8 @@ class MuseClient:
                                     ev = json.loads(line)
                                 except json.JSONDecodeError:
                                     continue
-                                if not isinstance(ev, dict) or not seen.accept(line, resp.stream_id, ev.get("event")):
+                                if not isinstance(ev, dict) or (ev.get("event") != "client.invoke"
+                                        and not seen.accept(line, resp.stream_id, ev.get("event"))):
                                     continue
                                 if ev.get("type") != "event":
                                     continue
@@ -3556,7 +3581,8 @@ class MuseClient:
                             ev = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        if not isinstance(ev, dict) or not seen.accept(line, resp.stream_id, ev.get("event")):
+                        if not isinstance(ev, dict) or (ev.get("event") != "client.invoke"
+                                and not seen.accept(line, resp.stream_id, ev.get("event"))):
                             continue
                         if ev.get("type") != "event":
                             continue
