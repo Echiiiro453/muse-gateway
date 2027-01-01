@@ -1626,6 +1626,9 @@ class ConnPool:
     """
 
     SATURATED_WAIT_S = 10.0
+    # A summary can outlast an ordinary slot wait. Allow up to a minute
+    # for serialized summaries without increasing concurrent connections.
+    SUMMARY_WAIT_WINDOWS = 6
     STANDBY_SID_TTL_S = 30 * 60  # sessao herdada so se materializada a <30min
     STANDBY_PREFIX = "__standby:"  # keys: __standby:0__, __standby:1__, ...
 
@@ -1884,7 +1887,8 @@ class ConnPool:
             if not key.startswith("compact:"):
                 raise
             try:
-                await asyncio.wait_for(self._summary_reserve.acquire(), self.SATURATED_WAIT_S)
+                await asyncio.wait_for(self._summary_reserve.acquire(),
+                                       self.SATURATED_WAIT_S * self.SUMMARY_WAIT_WINDOWS)
             except asyncio.TimeoutError:
                 raise self._pool_busy_error() from None
             try:

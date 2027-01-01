@@ -216,7 +216,7 @@ o retorno ao modelo da sessão se o agente não for resolvido.
   lugares estiverem ocupados, o processo pode abrir **uma conexão extra**
   temporária só para compactação, sem dispositivo nem ferramentas. Ela
   fecha ao fim do resumo, inclusive em caso de erro ou cancelamento.
-  Se a reserva também estiver em uso, a espera é limitada e ainda pode
+  Se a reserva também estiver em uso, a espera é de até 60 segundos e ainda pode
   ocorrer HTTP 429 `pool_busy`. Nenhum turno em andamento é reenviado.
 - Como cada resumo usa sessao nova, o pedido precisa trazer o historico
   que deve ser resumido; a rota nao le a sessao principal para completa-lo.

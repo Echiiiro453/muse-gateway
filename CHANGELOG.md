@@ -5,6 +5,10 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.1] - 2027-01-01
+
+- Compactação concorrente: a espera pela conexão temporária exclusiva passa de 10 para 60 segundos. Os turnos comuns mantêm a espera anterior e nenhum pedido é reenviado.
+
 ## [0.11.0] - 2027-01-01
 
 - Compactação: uma conexão temporária extra, exclusiva para resumos quando as vagas estão ocupadas, sem registro de ferramentas. O corte preserva a instrução final e reserva espaço para indicar omissões e manter o fim de evidências extensas.

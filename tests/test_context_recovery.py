@@ -145,6 +145,42 @@ def test_six_busy_slots_allow_one_summary(gateway_env, monkeypatch, mode):
     asyncio.run(scenario())
 
 
+def test_summary_queue_survives_long_first_summary_and_cancelled_waiter(gateway_env):
+    pool = server.ConnPool("dummy", max_conns=6)
+    assert pool.SATURATED_WAIT_S == 10
+    assert pool.SUMMARY_WAIT_WINDOWS * pool.SATURATED_WAIT_S == 60
+    pool.SATURATED_WAIT_S = .1
+
+    async def scenario():
+        entered = []
+        async def summary(key, started):
+            started.set()
+            async with pool.acquire("compact:" + key) as entry:
+                assert entry.slot is None
+                entered.append(key)
+        async with AsyncExitStack() as stack:
+            for n in range(6):
+                await stack.enter_async_context(pool.acquire(f"conv:{n}"))
+            async with pool.acquire("compact:first"):
+                started = asyncio.Event()
+                cancelled = asyncio.create_task(summary("cancelled", started))
+                await started.wait()
+                cancelled.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+                waiting = asyncio.Event()
+                second = asyncio.create_task(summary("second", waiting))
+                await waiting.wait()
+                await asyncio.sleep(.185)
+                assert not second.done() and not entered
+            await second
+            assert entered == ["second"]
+            assert not pool._summary_reserve.locked()
+            assert pool.stats()["in_flight"] == 6
+        await pool.close_all()
+    asyncio.run(scenario())
+
+
 def test_reserve_bounded_and_released_on_cancel_or_failure(gateway_env, monkeypatch):
     pool = server.ConnPool("dummy", max_conns=1)
     monkeypatch.setattr(pool, "SATURATED_WAIT_S", .05)
