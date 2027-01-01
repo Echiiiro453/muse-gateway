@@ -5,6 +5,12 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.11.7] - 2027-01-01
+
+- Mantém o início e o fim de uma instrução longa na compactação e conclui o fechamento da conexão substituída no cache de resumos mesmo sob cancelamento repetido.
+- Reconhece outras formas de revogação, confirmação e retomada de tarefas em português e inglês. Suprime anúncios de gravação pendente ao esgotar tentativas.
+- Recompõe invocações órfãs divididas entre frames e entrega repetições ao cache de presença.
+
 ## [0.11.6] - 2027-01-01
 
 - Responses: `store:false` desliga o histórico local da resposta. Cada continuação exige a mesma chave de API e identificação de usuário. IDs antigos sem vínculo exigem reenvio do histórico sem o ID.

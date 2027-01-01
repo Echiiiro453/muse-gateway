@@ -1042,7 +1042,7 @@ def _ws_alive(ws) -> bool:
     return bool(getattr(ws, "open", False)) and getattr(ws, "close_code", None) is None
 
 
-def _ndjson_lines(leftovers: dict, stream_id: int, body: bytes) -> list[str]:
+def _ndjson_lines(leftovers: dict, stream_id: int, body: bytes, *, presence=False) -> list[str]:
     partial = leftovers.pop(stream_id, b"")
     data = partial + body
     parts = data.split(b"\n")
@@ -1052,11 +1052,23 @@ def _ndjson_lines(leftovers: dict, stream_id: int, body: bytes) -> list[str]:
         if len(leftovers) >= 64 or len(parts[-1]) + sum(map(len, leftovers.values())) > 16 * 1024**2:
             raise MuseError("NDJSON buffer limit", status=502, kind="stream_limit")
         leftovers[stream_id] = parts[-1]
-    # A completed split line can be replayed at the frame boundary.
-    # Two complete text events within one frame can be legitimate syllables.
-    return [p.decode("utf-8", "replace") for i, p in enumerate(parts[:-1])
-            if not i or p != parts[i - 1] or
-            (b'"delta.text_append"' in p and not (i == 1 and partial))]
+    lines = []
+    for i, p in enumerate(parts[:-1]):
+        if not presence and i and p == parts[i - 1]:
+            if b'"delta.text_append"' not in p:
+                continue
+            # A complete sentence replayed immediately after a split is
+            # ambiguous. Keep repeated token fragments, including punctuation.
+            if i == 1 and partial:
+                try:
+                    text = json.loads(p)["payload"]["text"]
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    text = None
+                if (isinstance(text, str) and len(text.split(None, 1)) == 2
+                        and text.rstrip().endswith((".", "!", "?", "。", "！", "？"))):
+                    continue
+        lines.append(p.decode("utf-8", "replace"))
+    return lines
 
 
 class _SubscriptionEvents:
@@ -2026,6 +2038,7 @@ class MuseClient:
             self._session_chat_stream.clear()
             self._global_sub_stream = None
             self._routed_invokes.clear()
+            self._orphan_leftovers.clear()
             self._gen = getattr(self, "_gen", 0) + 1
             self._global_subscribed = False
             self._reader_task = asyncio.create_task(self._reader_loop())
@@ -2138,8 +2151,9 @@ class MuseClient:
                         # (invoke descartado cai no orphan capture).
                         if w.matches(resp) and w.offer(resp):
                             matched += 1
-                    if (matched == 0 and resp.kind == "body_chunk"
-                            and b'"client.invoke"' in resp.body):
+                    if (matched == 0 and resp.kind == "body_chunk" and resp.body
+                            and (resp.stream_id in self._orphan_leftovers
+                                 or not resp.body.endswith(b"\n") or b'"client.invoke"' in resp.body)):
                         # invoke chegou sem nenhum waiter casando: fora da
                         # janela de grace (multi-invoke atrasado) ou
                         # generator ja fechado. NAO descarta mais: enfileira
@@ -2380,7 +2394,7 @@ class MuseClient:
                 if resp.kind != "body_chunk" or not resp.body:
                     continue
                 for line in _ndjson_lines(leftovers, resp.stream_id,
-                                          resp.body):
+                                          resp.body, presence=True):
                     line = line.strip()
                     if not line.startswith("{"):
                         continue

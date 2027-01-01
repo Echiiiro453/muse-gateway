@@ -1938,8 +1938,7 @@ class ConnPool:
                                  key=lambda e: e.last_used)
                     del self.entries[victim.key]
             if victim is not None:
-                with anyio.CancelScope(shield=True):
-                    await victim.client.close()
+                await _finish_pool_close(victim.client)
             return await self._get(key, needs_node=False)
 
     @asynccontextmanager
@@ -2566,7 +2565,8 @@ _ACTION_OPENERS = (
     "i am writing", "i am editing", "i am creating", "i am saving",
     "gerando", "criando", "atualizando", "depois", "gravando", "salvando",
     "escrevendo", "finalizando", "posso executar", "aguardando sua autorização",
-    "may i execute", "waiting for your authorization",
+    "may i execute", "waiting for your authorization", "resuming", "posso prosseguir",
+    "aguardando sua confirmação",
 )
 _ACTION_VERB = re.compile(
     r"\b(?:verificar|conferir|checar|ler|buscar|examinar|inspecionar|analisar|revisar|"
@@ -2930,6 +2930,8 @@ def _inventory_key(text):
 
 
 def _pending_context(text):
+    if progress_notice(text):
+        return ""
     if pending_file_work(text):
         tail = _PROSE_BREAK.split(text.rstrip())[-1]
         if tail and file_announcement_pt(tail):
