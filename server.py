@@ -4396,7 +4396,7 @@ def _json_buffer_append(buf: str, chunk: str) -> tuple[str, bool]:
     return buf + chunk, False
 
 
-def _request_commands(body, protocol="openai"):
+def _request_commands(body, protocol="openai", *, schemas=None):
     """Resolve only tools declared for this request, including continuations."""
     commands = {}
     normalize = (bridge.normalize_tools_anthropic if protocol == "anthropic"
@@ -4406,6 +4406,8 @@ def _request_commands(body, protocol="openai"):
         if isinstance(name, str) and name.strip():
             # Match commands_from_tools: the first command wins a collision.
             commands.setdefault(bridge._command_id(name), name)
+            if schemas is not None:
+                schemas.setdefault(name, tool["parameters"])
     return commands
 
 
@@ -7679,7 +7681,8 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         return ""
 
     # The connection may still know commands from a previous request.
-    commands = _request_commands(body, protocol)
+    tool_schemas = {}
+    commands = _request_commands(body, protocol, schemas=tool_schemas)
     allowed_commands = _allowed_commands(body, commands)
     # Responses filters registration before this round. Excluded IDs must
     # still participate in ambiguity checks, never in authorization.
@@ -7687,7 +7690,10 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
     if isinstance(excluded, tuple):
         commands = {**dict.fromkeys(excluded), **commands}
 
+    array_error = None
+
     async def resolve_invoke(entry, event):
+        nonlocal array_error, denied_invoke
         cid = event["payload"].get("command_id")
         name = _resolve_command(cid, commands, allowed_commands)
         if forbid_action or choice_none or not name:
@@ -7698,6 +7704,19 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
         if forced:
             await reject_wrong_tool(entry, event, name, forced)
             return None
+        payload = event["payload"]
+        args = _parse_params(payload.get("params_json"))
+        if bridge.invalid_array_argument(tool_schemas.get(name), args):
+            denied_invoke = True
+            array_error = "[gateway] invalid_command_params: expected JSON array or array validation limit exceeded."
+            if payload.get("invoke_id"):
+                try:
+                    await asyncio.wait_for(_send_expired_error(
+                        entry.client, payload["invoke_id"], array_error), 1.0)
+                except asyncio.TimeoutError:
+                    pass
+            return None
+        payload["params_json"] = args
         return name
 
     returned_ids = {tr["id"] for tr in tool_results if isinstance(tr.get("id"), str)}
@@ -7763,6 +7782,10 @@ async def _run_chat_round_impl(request: Request, body: dict, protocol: str,
 
     def blocked_reply(text):
         _tp_count("blocked")
+        if array_error:
+            result["incomplete"] = {"reason": "invalid_command_params"}
+            error = json.dumps({"error": "invalid_command_params"}) if json_spec else array_error
+            return error, error
         if stalled and not denied_invoke:
             result["incomplete"] = ({"reason": "writing_uncertain", "side_effect_unknown": True}
                                     if timeout_blocked else {"reason": "no_progress"})

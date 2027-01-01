@@ -5,6 +5,11 @@ versionamento SemVer.
 
 ## [Não lançado]
 
+## [0.10.4] - 2027-01-01
+
+- Corrigido o registro de parâmetros `array` em ferramentas como `AskUserQuestion`, `question` e `TodoWrite` (#15). Listas usam o código nativo 6 e objetos continuam com 5. O Gateway preserva listas aninhadas e rejeita objetos no lugar de listas declaradas antes de encaminhar a chamada ao cliente.
+- A validação de listas considera alternativas `anyOf` e `oneOf` e evita percorrer cada elemento de listas de tipos escalares simples.
+
 ## [0.10.3] - 2027-01-01
 
 - Páginas iniciais em inglês e português com [guias por assunto](docs/README.md), exemplos de clientes, mídia, voz e diagnóstico. Os relatórios e patches antigos ficam no [arquivo histórico](docs/archive/README.md).

@@ -208,6 +208,118 @@ def gateway_env(monkeypatch, tmp_path):
         server.state.update(saved_state)
 
 
+_QUESTION_SCHEMA = {
+    "type": "object", "required": ["questions"],
+    "properties": {
+        "questions": {"type": "array", "items": {
+            "type": "object", "properties": {
+                "question": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "object"}},
+                "multiSelect": {"type": "boolean"},
+            }}},
+        "metadata": {"type": "object"},
+    },
+}
+
+
+@pytest.mark.parametrize("api", ["anthropic", "anthropic-sse", "chat", "responses",
+                                 "chat-sse", "responses-sse"])
+def test_question_array_roundtrip(gateway_env, api):
+    name = "AskUserQuestion" if api.startswith("anthropic") else "question"
+    args = {"questions": [
+        {"question": "Cor?", "options": [{"label": "Azul"}, {"label": "Verde"}],
+         "multiSelect": False},
+        {"question": "Itens?", "options": [{"label": "Preço"}, {"label": "Prazo"}],
+         "multiSelect": True},
+    ]}
+    gateway_env.chat_script.append(_invoke_events("inv-list", name.lower(), args))
+    messages = [{"role": "user", "content": "Pergunte a cor e os itens."}]
+
+    async def run():
+        if api.startswith("anthropic"):
+            gateway_env.continue_script.append(_text_events("Resposta recebida."))
+            async with _make_anthropic()[1] as client:
+                opts = dict(model="muse", max_tokens=256, tools=[
+                    {"name": name, "input_schema": _QUESTION_SCHEMA}])
+                if api == "anthropic-sse":
+                    async with client.messages.stream(messages=messages, **opts) as stream:
+                        reply = await stream.get_final_message()
+                else:
+                    reply = await client.messages.create(messages=messages, **opts)
+                block, = [b for b in reply.content if b.type == "tool_use"]
+                assert (block.name, block.id, block.input) == (name, "inv-list", args)
+                messages.extend([
+                    {"role": "assistant", "content": reply.content},
+                    {"role": "user", "content": [{"type": "tool_result",
+                     "tool_use_id": block.id, "content": "Azul, Prazo"}]},
+                ])
+                final = await client.messages.create(messages=messages, **opts)
+                assert final.content[0].text == "Resposta recebida."
+                assert gateway_env.recorded_continues[0]["invoke_results"] == [
+                    ("inv-list", "Azul, Prazo")]
+        else:
+            fn = {"name": name, "parameters": _QUESTION_SCHEMA}
+            async with _make_openai()[1] as client:
+                if api == "chat-sse":
+                    stream = await client.chat.completions.create(
+                        model="muse", messages=messages, stream=True,
+                        tools=[{"type": "function", "function": fn}])
+                    calls = [tc async for chunk in stream for choice in chunk.choices
+                             for tc in choice.delta.tool_calls or []]
+                    assert [tc.id for tc in calls if tc.id] == ["inv-list"]
+                    assert [tc.function.name for tc in calls if tc.function.name] == [name]
+                    assert json.loads("".join(tc.function.arguments or "" for tc in calls)) == args
+                    return
+                if api == "responses-sse":
+                    stream = await client.responses.create(
+                        model="muse", input=messages, stream=True, store=False,
+                        tools=[{"type": "function", **fn}])
+                    events = [event async for event in stream]
+                    done, = [ev for ev in events if ev.type == "response.completed"]
+                    call, = [o for o in done.response.output if o.type == "function_call"]
+                    assert call.name == name
+                    assert json.loads(call.arguments) == args
+                    assert json.loads("".join(ev.delta for ev in events
+                        if ev.type == "response.function_call_arguments.delta")) == args
+                    return
+                if api == "chat":
+                    reply = await client.chat.completions.create(
+                        model="muse", messages=messages, tools=[{"type": "function", "function": fn}])
+                    call, = reply.choices[0].message.tool_calls
+                    assert call.id == "inv-list"
+                    function = call.function
+                else:
+                    reply = await client.responses.create(
+                        model="muse", input=messages, store=False, tools=[{"type": "function", **fn}])
+                    function, = [o for o in reply.output if o.type == "function_call"]
+                assert function.name == name
+                assert json.loads(function.arguments) == args
+
+    asyncio.run(run())
+    cmd = gateway_env.recorded_registrations[0]["wanted"][name]
+    assert cmd["required"]["questions"]["type"] == 6
+    assert cmd["optional"]["metadata"]["type"] == 5
+
+
+@pytest.mark.parametrize("bad", [{"0": {}}, [{"options": {"0": {}}}], "[]", None])
+def test_invalid_question_arrays_never_pending(gateway_env, bad):
+    gateway_env.chat_script.append(_invoke_events("bad", "question", {"questions": bad}))
+
+    async def run():
+        async with _make_openai()[1] as client:
+            result = await client.chat.completions.create(
+                model="muse", messages=[{"role": "user", "content": "Pergunte a cor."}],
+                tools=[{"type": "function", "function": {
+                    "name": "question", "parameters": _QUESTION_SCHEMA}}])
+            message = result.choices[0].message
+            assert not message.tool_calls
+            assert "invalid_command_params" in message.content
+            assert not server.state["pending_invokes"]
+            assert len(gateway_env.recorded_chats) == 1
+
+    asyncio.run(run())
+
+
 def _make_openai(api_key: str = TEST_API_KEY):
     openai = pytest.importorskip("openai", reason="openai SDK nao instalado")
     hx = _import_httpx()
